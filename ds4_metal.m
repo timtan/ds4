@@ -13546,8 +13546,16 @@ static uint32_t ds4_gpu_stream_expert_cache_requested_budget(void) {
     return 0;
 }
 
+/* qwen_ios patch (G4): a runtime cap on the expert cache, set by
+ * ds4_gpu_qwen_ios_request_cache_cap() (memory warnings) and applied at the next
+ * Qwen4 MoE layer 0 after a full GPU sync.  0 = no cap. */
+static uint32_t g_qwen_ios_cache_cap;
+static _Atomic uint32_t g_qwen_ios_cache_cap_request;   /* 0 = none, UINT32_MAX = lift the cap */
+static _Atomic uint32_t g_qwen_ios_cache_cap_applied;   /* slots after the last apply, for the app */
+
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
     uint32_t budget = ds4_gpu_stream_expert_cache_requested_budget();
+    if (budget != 0 && g_qwen_ios_cache_cap != 0 && budget > g_qwen_ios_cache_cap) budget = g_qwen_ios_cache_cap;
     if (budget != 0 &&
         g_stream_expert_cache_mlock_budget_cap != 0 &&
         budget > g_stream_expert_cache_mlock_budget_cap) {
@@ -54360,6 +54368,37 @@ static int qwen4_hs_encode(
     return ok && !g_qwen4_hs_failed;
 }
 
+/* qwen_ios patch (G4).  Any thread: request a cap (in experts) on the
+ * streaming expert cache; UINT32_MAX lifts it.  Applied by the inference
+ * thread at the next layer-0 MoE: wait for the GPU, drop every cached expert,
+ * release the slabs (their memory returns to the system), and let the cache
+ * refill up to the new cap.  Output is unchanged (only residency changes). */
+void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts) {
+    g_qwen_ios_cache_cap_request = cap_experts ? cap_experts : UINT32_MAX;
+}
+
+uint32_t ds4_gpu_qwen_ios_cache_slots(void) {
+    return g_stream_expert_cache_slab_total_slots;
+}
+
+static int qwen_ios_apply_cache_cap(void) {
+    const uint32_t req = __c11_atomic_exchange(&g_qwen_ios_cache_cap_request, 0u, __ATOMIC_SEQ_CST);
+    if (!req) return 1;
+    const int had_batch = g_batch_cb != nil;
+    if (!ds4_gpu_synchronize()) return 0;
+    const uint32_t before = g_stream_expert_cache_slab_total_slots;
+    g_qwen_ios_cache_cap = req == UINT32_MAX ? 0u : req;
+    if (g_qwen_ios_cache_cap != 0 && before > g_qwen_ios_cache_cap) {
+        ds4_gpu_stream_expert_cache_clear_all(0);
+        g_qwen4_hs_slabs = nil;
+    }
+    g_qwen_ios_cache_cap_applied = g_stream_expert_cache_slab_total_slots;
+    fprintf(stderr, "ds4: qwen_ios cache cap %s: slots %u -> %u\n",
+            g_qwen_ios_cache_cap ? "set" : "lifted", before, g_stream_expert_cache_slab_total_slots);
+    if (had_batch && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
+    return 1;
+}
+
 int ds4_gpu_qwen4_moe_stream_tensor(
         ds4_gpu_tensor *mid, ds4_gpu_tensor *part, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *selected, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
@@ -54437,6 +54476,14 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         g_qwen4_decode_cbs0 = g_gpu_busy_cbs;
         if (hb && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
     }
+    if (table->layer == 0u && n_tokens <= 3u) {
+        /* test hook: DS4_QWEN_IOS_TEST_CAP=<experts> requests a cap after 16 decode steps */
+        static int test_steps = -1;
+        static uint32_t test_cap;
+        if (test_steps < 0) { const char *e = getenv("DS4_QWEN_IOS_TEST_CAP"); test_cap = e ? (uint32_t)atoi(e) : 0; test_steps = 0; }
+        if (test_cap && ++test_steps == 16) ds4_gpu_qwen_ios_request_cache_cap(test_cap);
+    }
+    if (table->layer == 0u && g_qwen_ios_cache_cap_request && !qwen_ios_apply_cache_cap()) return 0;
     if (n_tokens == 1u && table->layer == 0u) {
         /* qwen_ios diagnostic: DS4_QWEN4_DEBUG_SLEEP_US idles the host (and so
          * the GPU) once per decode token, to test whether added stalls cost
