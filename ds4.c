@@ -61182,6 +61182,89 @@ static bool qwen4_graph_attention_dispatch(ds4_qwen4_gpu_graph *g, uint32_t il,
 /* Dense-prefix + sparse-tail attention core for rows [0,T) of the given row
  * views at absolute position cpos0.  n_blocks_after covers the whole chunk
  * (the caller writes the pooled block keys once). */
+/* qwen_ios diagnostic (E4 design): DS4_QWEN4_SEL_STATS=1 reads back each
+ * decode row's selected KV blocks per full-attention layer and simulates an
+ * LRU block pool of several sizes, to size SSD paging.  Forces a GPU sync per
+ * layer: timing is meaningless while it is on. */
+enum { QSEL_LAYERS = 64, QSEL_POOLS = 4 };
+static const uint32_t qsel_pool_blocks[QSEL_POOLS] = { 1024u, 2048u, 4096u, 8192u };
+static struct {
+    int on;
+    uint64_t rows, selected, overlap_prev, new_blocks_last64;
+    uint64_t pool_miss[QSEL_POOLS];
+    uint32_t *prev[QSEL_LAYERS];
+    uint32_t prev_n[QSEL_LAYERS];
+    uint64_t *stamp[QSEL_LAYERS][QSEL_POOLS];   /* last-use time per block, 0 = absent */
+    uint32_t pool_n[QSEL_LAYERS][QSEL_POOLS];
+    uint32_t cap_blocks;
+    uint64_t clock;
+} g_qsel;
+
+static void qwen4_sel_stats_report(void) {
+    if (!g_qsel.rows) return;
+    fprintf(stderr, "ds4: qwen4 sel stats rows=%llu avg_selected=%.1f overlap_with_prev=%.3f "
+            "new_in_last64=%.2f/row pool_miss_per_row:",
+            (unsigned long long)g_qsel.rows, (double)g_qsel.selected / g_qsel.rows,
+            g_qsel.selected ? (double)g_qsel.overlap_prev / g_qsel.selected : 0.0,
+            (double)g_qsel.new_blocks_last64 / g_qsel.rows);
+    for (int p = 0; p < QSEL_POOLS; p++)
+        fprintf(stderr, " %u:%.2f", qsel_pool_blocks[p], (double)g_qsel.pool_miss[p] / g_qsel.rows);
+    fprintf(stderr, "\n");
+}
+
+static bool qwen4_sel_stats_note(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t n_blocks) {
+    if (g_qsel.on == 0) {
+        g_qsel.on = getenv("DS4_QWEN4_SEL_STATS") ? 1 : -1;
+        if (g_qsel.on > 0) atexit(qwen4_sel_stats_report);
+    }
+    if (g_qsel.on < 0 || il >= QSEL_LAYERS) return true;
+    const uint32_t k = g->k_blocks;
+    const bool had_batch = ds4_gpu_synchronize() != 0;
+    int32_t *sel = malloc((size_t)k * sizeof(*sel));
+    if (!sel || !ds4_gpu_tensor_read(g->sel_blocks, 0, sel, (uint64_t)k * sizeof(*sel))) { free(sel); return false; }
+    (void)had_batch;
+    if (!ds4_gpu_begin_commands()) { free(sel); return false; }
+    const uint32_t cap = g->ctx_cap / 4u + 4u;
+    if (!g_qsel.prev[il]) {
+        g_qsel.prev[il] = calloc(k, sizeof(uint32_t));
+        for (int p = 0; p < QSEL_POOLS; p++) g_qsel.stamp[il][p] = calloc(cap, sizeof(uint64_t));
+        g_qsel.cap_blocks = cap;
+    }
+    g_qsel.clock++;
+    uint32_t n = 0, ov = 0, recent = 0;
+    for (uint32_t i = 0; i < k; i++) {
+        const int32_t b = sel[i];
+        if (b < 0 || (uint32_t)b >= n_blocks || (uint32_t)b >= cap) continue;
+        n++;
+        if ((uint32_t)b + 16u >= n_blocks) recent++;
+        for (uint32_t j = 0; j < g_qsel.prev_n[il]; j++) if (g_qsel.prev[il][j] == (uint32_t)b) { ov++; break; }
+        for (int p = 0; p < QSEL_POOLS; p++) {
+            uint64_t *st = g_qsel.stamp[il][p];
+            if (!st[b]) {
+                g_qsel.pool_miss[p]++;
+                if (g_qsel.pool_n[il][p] >= qsel_pool_blocks[p]) {
+                    /* evict the least recently used block (linear scan: diagnostic only) */
+                    uint64_t best = UINT64_MAX; uint32_t vb = 0;
+                    for (uint32_t x = 0; x < cap; x++) if (st[x] && st[x] < best) { best = st[x]; vb = x; }
+                    st[vb] = 0;
+                    g_qsel.pool_n[il][p]--;
+                }
+                g_qsel.pool_n[il][p]++;
+            }
+            st[b] = g_qsel.clock;
+        }
+    }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < k; i++) if (sel[i] >= 0 && (uint32_t)sel[i] < n_blocks) g_qsel.prev[il][m++] = (uint32_t)sel[i];
+    g_qsel.prev_n[il] = m;
+    g_qsel.rows++;
+    g_qsel.selected += n;
+    g_qsel.overlap_prev += ov;
+    g_qsel.new_blocks_last64 += recent;
+    free(sel);
+    return true;
+}
+
 static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
                                        ds4_gpu_tensor *q_rows, ds4_gpu_tensor *gate_rows,
                                        ds4_gpu_tensor *iqn_rows, ds4_gpu_tensor *o_rows,
@@ -61213,6 +61296,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
                          n_blocks_after, n_sparse, g->k_blocks) &&
         ds4_gpu_qwen4_idx_expand_tensor(g->sel_tokens, g->n_sel, g->sel_blocks, n_sparse, g->k_blocks, ratio,
                                         sp0, g->sel_stride) &&
+        (n_sparse != 1u || qwen4_sel_stats_note(g, il, n_blocks_after)) &&
         qwen4_graph_attention_dispatch(g, il, o, q, gate, n_sparse, sp0, true, cT);
     ds4_gpu_tensor_free(iqn);
     ds4_gpu_tensor_free(o);
