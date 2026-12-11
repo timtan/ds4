@@ -61942,7 +61942,32 @@ static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m,
  * everything is causal by construction because the recurrent kernels walk
  * tokens in order and attention reads the caches written for the same
  * chunk.  g->R keeps the pre-mixer streams of every row afterwards. */
+static bool qwen4_graph_forward_tokens_body(ds4_qwen4_gpu_graph *g,
+        const ds4_model *m, const ds4_weights *w, const int *tokens, uint32_t T,
+        float *logits_out, bool all_rows, bool inputs_staged, double stage_start);
+
+#ifdef __APPLE__
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *);
+#endif
+/* qwen_ios patch: one autorelease pool per forward pass.  The server and CLI
+ * threads otherwise never drain one, so Metal objects returned autoreleased
+ * (command buffers, encoders, buffer references) pile up for the whole session
+ * and keep released expert-cache slabs alive (G4). */
 static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
+        const ds4_model *m, const ds4_weights *w, const int *tokens, uint32_t T,
+        float *logits_out, bool all_rows, bool inputs_staged, double stage_start) {
+#ifdef __APPLE__
+    void *pool = objc_autoreleasePoolPush();
+#endif
+    const bool ok = qwen4_graph_forward_tokens_body(g, m, w, tokens, T, logits_out, all_rows, inputs_staged, stage_start);
+#ifdef __APPLE__
+    objc_autoreleasePoolPop(pool);
+#endif
+    return ok;
+}
+
+static bool qwen4_graph_forward_tokens_body(ds4_qwen4_gpu_graph *g,
         const ds4_model *m, const ds4_weights *w, const int *tokens, uint32_t T,
         float *logits_out, bool all_rows, bool inputs_staged, double stage_start) {
     if (!g || T == 0 || T > g->cap_tokens || g->pos + T > g->ctx_cap) return false;

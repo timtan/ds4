@@ -13551,7 +13551,9 @@ static uint32_t ds4_gpu_stream_expert_cache_requested_budget(void) {
  * Qwen4 MoE layer 0 after a full GPU sync.  0 = no cap. */
 static uint32_t g_qwen_ios_cache_cap;
 static _Atomic uint32_t g_qwen_ios_cache_cap_request;   /* 0 = none, UINT32_MAX = lift the cap */
-static _Atomic uint32_t g_qwen_ios_cache_cap_applied;   /* slots after the last apply, for the app */
+static _Atomic uint32_t g_qwen_ios_cache_cap_applied;
+static int g_qwen_ios_cache_cap_debug_next;
+static __weak id<MTLBuffer> g_qwen_ios_dbg_weak_slab;   /* slots after the last apply, for the app */
 
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
     uint32_t budget = ds4_gpu_stream_expert_cache_requested_budget();
@@ -14414,7 +14416,22 @@ static id<MTLBuffer> ds4_gpu_stream_expert_alloc_slab_buffer(
         return nil;
     }
 
-    id<MTLBuffer> buffer = [g_device newBufferWithLength:(NSUInteger)len
+    id<MTLBuffer> buffer = nil;
+    /* qwen_ios patch (G4): own the slab memory (mmap + no-copy buffer, unmapped
+     * by the deallocator) so a trimmed cache really returns it; Metal-owned
+     * buffers keep their pages in the process footprint after release. */
+    if (!getenv("DS4_QWEN_IOS_METAL_SLABS")) {
+        const size_t page = (size_t)getpagesize();
+        const size_t mlen = ((size_t)len + page - 1) / page * page;
+        void *mem = mmap(NULL, mlen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (mem != MAP_FAILED) {
+            buffer = [g_device newBufferWithBytesNoCopy:mem length:mlen
+                                                options:MTLResourceStorageModeShared
+                                            deallocator:^(void *p, NSUInteger n) { munmap(p, n); }];
+            if (!buffer) munmap(mem, mlen);
+        }
+    }
+    if (!buffer) buffer = [g_device newBufferWithLength:(NSUInteger)len
                                                  options:MTLResourceStorageModeShared];
     if (!buffer) {
         fprintf(stderr,
@@ -54387,12 +54404,56 @@ static int qwen_ios_apply_cache_cap(void) {
     const int had_batch = g_batch_cb != nil;
     if (!ds4_gpu_synchronize()) return 0;
     const uint32_t before = g_stream_expert_cache_slab_total_slots;
-    g_qwen_ios_cache_cap = req == UINT32_MAX ? 0u : req;
+    {
+        task_vm_info_data_t vm; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &cnt) == KERN_SUCCESS)
+            fprintf(stderr, "ds4: qwen_ios cache cap: phys_footprint before %.0f MiB\n", vm.phys_footprint / 1048576.0);
+    }
+    g_qwen_ios_cache_cap = req == UINT32_MAX ? 0u : (req < 480u ? 480u : req);   /* never below one token's working set */
     if (g_qwen_ios_cache_cap != 0 && before > g_qwen_ios_cache_cap) {
-        ds4_gpu_stream_expert_cache_clear_all(0);
+        /* Unlock the old slabs first: their buffers may outlive this call
+         * briefly, and their locked pages would make the refill's mlock fail
+         * (which then caps the cache far below the request). */
+        /* Something inside Metal keeps the slab objects alive after the
+         * cache drops them, so release their memory directly: unlock, then
+         * mark them purgeable-empty (the GPU is idle and no entry uses them). */
+        for (uint32_t i = 0; i < g_stream_expert_cache_slab_count; i++) {
+            id<MTLBuffer> b = g_stream_expert_cache_slabs[i];
+            if (b && [b contents]) (void)munlock([b contents], (size_t)[b length]);
+        }
+        id<MTLBuffer> old_slabs[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
+        const uint32_t n_old = g_stream_expert_cache_slab_count;
+        for (uint32_t i = 0; i < n_old; i++) old_slabs[i] = g_stream_expert_cache_slabs[i];
+        g_stream_expert_cache_mlock_bytes = 0;
+        if (getenv("DS4_QWEN_IOS_CAP_DEBUG"))
+            for (uint32_t i = 0; i < g_stream_expert_cache_slab_count; i++)
+                fprintf(stderr, "ds4: slab %u len %.0f MiB retain %ld\n", i, [g_stream_expert_cache_slabs[i] length] / 1048576.0,
+                        (long)CFGetRetainCount((__bridge CFTypeRef)g_stream_expert_cache_slabs[i]));
+        __unsafe_unretained id<MTLBuffer> dbg0 = g_stream_expert_cache_slab_count ? g_stream_expert_cache_slabs[0] : nil;
+        id<MTLBuffer> hold0 = getenv("DS4_QWEN_IOS_CAP_DEBUG") ? dbg0 : nil;
+        g_qwen_ios_dbg_weak_slab = dbg0;
+        @autoreleasepool { ds4_gpu_stream_expert_cache_clear_all(0); }
+        if (hold0) fprintf(stderr, "ds4: slab 0 retain after clear %ld\n", (long)CFGetRetainCount((__bridge CFTypeRef)hold0) - 1);
+        hold0 = nil;
+        for (uint32_t i = 0; i < n_old; i++) {
+            if (old_slabs[i] && [old_slabs[i] contents]) {
+                /* Darwin: give the pages back now (footprint drops) even if
+                 * Metal keeps the object alive a while longer. */
+                const int rc = madvise([old_slabs[i] contents], (size_t)[old_slabs[i] length], MADV_FREE_REUSABLE);
+                if (rc != 0 && getenv("DS4_QWEN_IOS_CAP_DEBUG")) fprintf(stderr, "ds4: madvise failed: %s\n", strerror(errno));
+                (void)[old_slabs[i] setPurgeableState:MTLPurgeableStateEmpty];
+            }
+            old_slabs[i] = nil;
+        }
         g_qwen4_hs_slabs = nil;
     }
     g_qwen_ios_cache_cap_applied = g_stream_expert_cache_slab_total_slots;
+    g_qwen_ios_cache_cap_debug_next = 1;
+    {
+        task_vm_info_data_t vm; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &cnt) == KERN_SUCCESS)
+            fprintf(stderr, "ds4: qwen_ios cache cap: phys_footprint after release %.0f MiB\n", vm.phys_footprint / 1048576.0);
+    }
     fprintf(stderr, "ds4: qwen_ios cache cap %s: slots %u -> %u\n",
             g_qwen_ios_cache_cap ? "set" : "lifted", before, g_stream_expert_cache_slab_total_slots);
     if (had_batch && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
@@ -54482,6 +54543,14 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         static uint32_t test_cap;
         if (test_steps < 0) { const char *e = getenv("DS4_QWEN_IOS_TEST_CAP"); test_cap = e ? (uint32_t)atoi(e) : 0; test_steps = 0; }
         if (test_cap && ++test_steps == 16) ds4_gpu_qwen_ios_request_cache_cap(test_cap);
+    }
+    if (table->layer == 0u && g_qwen_ios_cache_cap_debug_next) {
+        g_qwen_ios_cache_cap_debug_next = 0;
+        task_vm_info_data_t vm; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &cnt) == KERN_SUCCESS)
+            fprintf(stderr, "ds4: qwen_ios cache cap: phys_footprint one step later %.0f MiB (slots %u) old slab alive=%d rc=%ld\n",
+                    vm.phys_footprint / 1048576.0, g_stream_expert_cache_slab_total_slots, g_qwen_ios_dbg_weak_slab != nil,
+                    g_qwen_ios_dbg_weak_slab ? (long)CFGetRetainCount((__bridge CFTypeRef)g_qwen_ios_dbg_weak_slab) : 0L);
     }
     if (table->layer == 0u && g_qwen_ios_cache_cap_request && !qwen_ios_apply_cache_cap()) return 0;
     if (n_tokens == 1u && table->layer == 0u) {
