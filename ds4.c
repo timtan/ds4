@@ -62053,6 +62053,31 @@ static bool qwen4_test_moe_route(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T
     return ok && qwen4_test_resume();
 }
 
+/* DS4_TEST_QWEN4_DUMP_ROUTE=<file>: append {i32 pos, i32 layer, i32 ids[k]}
+ * for every row of every MoE call (after any forcing). */
+static bool qwen4_test_route_dump(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
+    static int init;
+    static const char *path;
+    if (!init) {
+        init = 1;
+        path = getenv("DS4_TEST_QWEN4_DUMP_ROUTE");
+        if (path && !path[0]) path = NULL;
+    }
+    if (!path) return true;
+    if (!qwen4_test_sync()) return false;
+    const uint32_t K = DS4_N_EXPERT_USED;
+    int32_t *sel = xmalloc((size_t)T * K * sizeof(int32_t));
+    bool ok = ds4_gpu_tensor_read(g->selected, 0, sel, (uint64_t)T * K * sizeof(int32_t));
+    FILE *f = ok ? fopen(path, "ab") : NULL;
+    for (uint32_t t = 0; f && t < T; t++) {
+        const int32_t hdr[2] = {(int32_t)(g->pos + t), (int32_t)il};
+        ok = ok && fwrite(hdr, sizeof(hdr), 1, f) == 1 && fwrite(sel + (uint64_t)t * K, sizeof(int32_t), K, f) == K;
+    }
+    if (f) fclose(f);
+    free(sel);
+    return ok && qwen4_test_resume();
+}
+
 /* File layout (little endian): 16 u32 header
  *   magic 'QMOE', version 1, layer, pos0, T, embd, n_expert, k, ff, n_out,
  *   hc, flags (bit0 mid/part valid, bit1 ssd streaming, bit2 cached valid),
@@ -62152,6 +62177,7 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                                l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
                                                DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED) &&
               qwen4_test_moe_route(g, il, T) &&
+              qwen4_test_route_dump(g, il, T) &&
               qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
     /* test hooks: rows per token in mid/part, -1 = layout not dumpable */
     int test_n_out = -1;
@@ -71903,6 +71929,56 @@ static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, 
     free(p); free(sel); free(o); free(gate); free(q); free(qg);
 }
 
+/* qwen_ios T3 (S1): the CPU reference may follow the engine's expert choice
+ * where its own top-8 differs from it only by a near tie.
+ *   DS4_TEST_QWEN4_REF_ROUTE=<file>  records {i32 pos, i32 layer, i32 ids[k]}
+ *                                    (DS4_TEST_QWEN4_DUMP_ROUTE of a Metal run)
+ *   DS4_TEST_QWEN4_REF_TIE=<gap>     largest allowed router-logit gap between
+ *                                    the reference's k-th choice and the
+ *                                    engine's replacement (default 0.002).
+ * A difference larger than the gap keeps the reference's own choice, so a
+ * real routing bug still shows.  Overrides are counted and printed. */
+static struct {
+    int init;
+    int32_t *rec;
+    uint64_t n_rec;
+    float tie;
+    uint32_t cur_pos;
+    int cur_layer;
+    uint64_t overrides, refused;
+} g_qwen4_ref_route;
+
+static const int32_t *qwen4_ref_route_for(uint32_t pos, int layer) {
+    if (!g_qwen4_ref_route.init) {
+        g_qwen4_ref_route.init = 1;
+        g_qwen4_ref_route.tie = 0.002f;
+        const char *t = getenv("DS4_TEST_QWEN4_REF_TIE");
+        if (t && t[0]) g_qwen4_ref_route.tie = (float)atof(t);
+        const char *p = getenv("DS4_TEST_QWEN4_REF_ROUTE");
+        FILE *f = p && p[0] ? fopen(p, "rb") : NULL;
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            const long bytes = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            const uint64_t rs = (2u + DS4_N_EXPERT_USED) * sizeof(int32_t);
+            g_qwen4_ref_route.n_rec = (uint64_t)bytes / rs;
+            g_qwen4_ref_route.rec = xmalloc((size_t)(g_qwen4_ref_route.n_rec * rs));
+            if (fread(g_qwen4_ref_route.rec, rs, g_qwen4_ref_route.n_rec, f) != g_qwen4_ref_route.n_rec)
+                g_qwen4_ref_route.n_rec = 0;
+            fclose(f);
+            fprintf(stderr, "ds4: CPU reference follows engine routing on ties (%llu records, gap %g)\n",
+                    (unsigned long long)g_qwen4_ref_route.n_rec, (double)g_qwen4_ref_route.tie);
+        }
+    }
+    const uint32_t K = DS4_N_EXPERT_USED, stride = 2u + K;
+    const int32_t *hit = NULL;
+    for (uint64_t i = 0; i < g_qwen4_ref_route.n_rec; i++) {
+        const int32_t *r = g_qwen4_ref_route.rec + i * stride;
+        if (r[0] == (int32_t)pos && r[1] == layer) hit = r + 2;   /* the last record wins */
+    }
+    return hit;
+}
+
 static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const float *x, float *out) {
     const uint32_t E = DS4_N_EMBD, NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED, F = DS4_N_FF_EXP;
     float *logits = xmalloc(NE * sizeof(float));
@@ -71928,6 +72004,33 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
         if (best < 0) ds4_die("Qwen3.8 router selected more experts than available");
         sel[i] = best;
         wsum += prob[best];
+    }
+    const int32_t *eng = qwen4_ref_route_for(g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
+    if (eng) {
+        /* engine set vs reference set: accept the engine's only if every
+         * expert it adds is within the tie gap of the reference's k-th logit */
+        float kth = FLT_MAX;
+        for (uint32_t i = 0; i < K; i++) if (logits[sel[i]] < kth) kth = logits[sel[i]];
+        bool differs = false, ok = true;
+        for (uint32_t i = 0; i < K; i++) {
+            bool in = false;
+            for (uint32_t j = 0; j < K; j++) in |= eng[i] == sel[j];
+            if (!in) {
+                differs = true;
+                if (eng[i] < 0 || (uint32_t)eng[i] >= NE || kth - logits[eng[i]] > g_qwen4_ref_route.tie) ok = false;
+            }
+        }
+        if (differs && ok) {
+            wsum = 0.0;
+            for (uint32_t i = 0; i < K; i++) { sel[i] = eng[i]; wsum += prob[sel[i]]; }
+            g_qwen4_ref_route.overrides++;
+            fprintf(stderr, "ds4: CPU reference follows engine routing: pos %u layer %d\n",
+                    g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
+        } else if (differs) {
+            g_qwen4_ref_route.refused++;
+            fprintf(stderr, "ds4: CPU reference keeps its routing (gap > tie): pos %u layer %d\n",
+                    g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
+        }
     }
     for (uint32_t d = 0; d < E; d++) out[d] = 0.0f;
     for (uint32_t i = 0; i < K; i++) {
@@ -71962,7 +72065,10 @@ static void qwen4_ref_layer(const ds4_model *m, const ds4_weights *w, uint32_t i
     else qwen4_ref_attention(m, l, il, st, mixed, pos, blk);
     qwen4_ref_hc_combine(R, blk, inj);
     qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
+    g_qwen4_ref_route.cur_pos = pos;
+    g_qwen4_ref_route.cur_layer = (int)il;
     qwen4_ref_moe(m, l, mixed, blk);
+    g_qwen4_ref_route.cur_layer = -1;
     qwen4_ref_hc_combine(R, blk, inj);
 }
 
