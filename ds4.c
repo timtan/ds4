@@ -5434,6 +5434,9 @@ static bool ds4_streaming_routed_expert_bytes(
 
 enum { DS4_STREAMING_PREFILL_HEADROOM_LAYERS = 2 };
 
+static bool ds4_expert_classes_enabled(void);
+static bool ds4_expert_layer_in_classes(const ds4_weights *w, uint32_t il);
+
 static bool ds4_streaming_cacheable_expert_count(
         const ds4_weights *weights,
         uint64_t          *experts_out,
@@ -5452,7 +5455,8 @@ static bool ds4_streaming_cacheable_expert_count(
                                                  &per_expert_bytes)) {
             continue;
         }
-        if (per_expert_bytes == slab_bytes) layers++;
+        if (per_expert_bytes == slab_bytes ||
+            (ds4_expert_classes_enabled() && ds4_expert_layer_in_classes(weights, il))) layers++;
     }
 
     if (layers == 0 ||
@@ -5495,6 +5499,56 @@ static bool ds4_streaming_prefill_headroom_bytes(
     return true;
 }
 
+/* qwen_ios patch (C7): expert-cache size classes for Qwen4 SSD streaming.
+ * Up to three per-expert (gate, down) byte sizes, most common first; every
+ * layer whose size is one of them is served by the cache.  Other models and
+ * DS4_STREAM_EXPERT_SINGLE_CLASS=1 keep the single dominant class. */
+enum { DS4_EXPERT_MAX_CLASSES = 3 };
+typedef struct {
+    uint32_t n;
+    uint64_t gate[DS4_EXPERT_MAX_CLASSES], down[DS4_EXPERT_MAX_CLASSES];
+    uint32_t layers[DS4_EXPERT_MAX_CLASSES];
+} ds4_expert_classes;
+
+static bool ds4_expert_classes_enabled(void) {
+    return ds4_model_is_qwen4() && getenv("DS4_STREAM_EXPERT_SINGLE_CLASS") == NULL;
+}
+
+static uint32_t ds4_expert_classes_of(const ds4_weights *w, ds4_expert_classes *out) {
+    ds4_expert_classes all = {0};
+    uint64_t g[DS4_MAX_LAYER], d[DS4_MAX_LAYER];
+    uint32_t cnt[DS4_MAX_LAYER], n = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        uint64_t gb = 0, db = 0;
+        if (!streaming_layer_gate_down_expert_bytes(&w->layer[il], &gb, &db)) continue;
+        uint32_t k = 0;
+        while (k < n && !(g[k] == gb && d[k] == db)) k++;
+        if (k == n) { g[n] = gb; d[n] = db; cnt[n] = 0; n++; }
+        cnt[k]++;
+    }
+    /* most layers first; ties keep the earliest layer's size */
+    for (uint32_t c = 0; c < DS4_EXPERT_MAX_CLASSES && c < n; c++) {
+        uint32_t best = UINT32_MAX;
+        for (uint32_t k = 0; k < n; k++) {
+            bool taken = false;
+            for (uint32_t j = 0; j < all.n; j++) taken |= all.gate[j] == g[k] && all.down[j] == d[k];
+            if (!taken && (best == UINT32_MAX || cnt[k] > cnt[best])) best = k;
+        }
+        all.gate[all.n] = g[best]; all.down[all.n] = d[best]; all.layers[all.n] = cnt[best]; all.n++;
+    }
+    if (out) *out = all;
+    return all.n;
+}
+
+static bool ds4_expert_layer_in_classes(const ds4_weights *w, uint32_t il) {
+    ds4_expert_classes c;
+    uint64_t gb = 0, db = 0;
+    if (!streaming_layer_gate_down_expert_bytes(&w->layer[il], &gb, &db)) return false;
+    ds4_expert_classes_of(w, &c);
+    for (uint32_t k = 0; k < c.n; k++) if (c.gate[k] == gb && c.down[k] == db) return true;
+    return false;
+}
+
 /*
  * Mixed-precision ("boosted") GGUFs upcast a few layers' routed experts to a
  * bigger quant (e.g. Q4_K among IQ2 layers). The streaming expert cache is a
@@ -5512,6 +5566,7 @@ static DS4_MAYBE_UNUSED bool weights_streaming_layer_experts_uniform(
     const ds4_layer_weights *l = &w->layer[il];
     if (!streaming_layer_routed_expert_bytes(l, &bytes)) return true;
     if (!ds4_streaming_routed_expert_bytes(w, &base)) return true;
+    if (bytes != base && ds4_expert_classes_enabled()) return ds4_expert_layer_in_classes(w, il);
     return bytes == base;
 }
 
@@ -75488,6 +75543,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
             uint64_t slab_expert_bytes = 0;
             if (ds4_streaming_routed_expert_bytes(&e->weights, &slab_expert_bytes)) {
                 ds4_gpu_set_streaming_expert_cache_expert_bytes(slab_expert_bytes);
+                ds4_expert_classes classes;
+                if (ds4_expert_classes_enabled() && ds4_expert_classes_of(&e->weights, &classes) > 1) {
+                    /* qwen_ios patch (C7): class 0 equals the dominant size above */
+                    ds4_gpu_set_streaming_expert_cache_classes(classes.n, classes.gate, classes.down, classes.layers);
+                }
                 uint32_t routed = 0, boosted = 0;
                 for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
                     const ds4_layer_weights *l = &e->weights.layer[il];
