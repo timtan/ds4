@@ -61313,9 +61313,11 @@ static bool qwen4_kvp_ensure_range(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t
 }
 
 /* Sparse rows [r0, r0 + nr) of a dispatch: same kernel the whole range
- * would take (mm when the parent sparse range exceeds eight rows). */
+ * would take (mm when the parent sparse range exceeds eight rows; split
+ * partials when the parent dispatch has at most two rows). */
 static bool qwen4_kvp_dispatch_rows(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu_tensor *o, ds4_gpu_tensor *q,
-                                    ds4_gpu_tensor *gate, uint32_t r0, uint32_t nr, uint32_t sp0, bool mm) {
+                                    ds4_gpu_tensor *gate, uint32_t r0, uint32_t nr, uint32_t sp0, bool mm,
+                                    ds4_gpu_tensor *part) {
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
     ds4_gpu_tensor *qv = ds4_gpu_tensor_view(q, r0 * q_dim * sizeof(float), nr * q_dim * sizeof(float));
@@ -61330,7 +61332,7 @@ static bool qwen4_kvp_dispatch_rows(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu
                                                     nr, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0 + r0, true,
                                                     g->sel_stride, scale) != 0
                 : ds4_gpu_qwen4_attn_decode_tensor(ov, qv, gv, g->layer_k_cache[il], g->layer_v_cache[il], sv, nv,
-                                                   NULL, nr, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0 + r0, true,
+                                                   part, nr, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0 + r0, true,
                                                    g->sel_stride, scale) != 0;
     }
     ds4_gpu_tensor_free(nv); ds4_gpu_tensor_free(sv); ds4_gpu_tensor_free(ov);
@@ -61395,7 +61397,8 @@ static bool qwen4_kvp_sparse(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu_tensor
         if (qkvp_ensure(p, g->kv_list, n, false, true) <= 0) return false;
         const bool ok = r0 == 0u && last
             ? qwen4_graph_attention_dispatch(g, il, o, q, gate, n_sparse, sp0, true, cT)
-            : qwen4_kvp_dispatch_rows(g, il, o, q, gate, r0, r - r0, sp0, n_sparse > 8u);
+            : qwen4_kvp_dispatch_rows(g, il, o, q, gate, r0, r - r0, sp0, n_sparse > 8u,
+                                      cT <= 2u ? g->attn_part : NULL);
         if (!ok) return false;
         if (!last && !qwen4_kvp_idle(p)) return false;
     }
