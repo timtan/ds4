@@ -61409,16 +61409,15 @@ static bool qwen4_kvp_sparse(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu_tensor
     return true;
 }
 
-/* Dense rows read every block up to their position; the pool minimum keeps
- * all of them resident (nothing is evicted before the sparse boundary). */
-static bool qwen4_kvp_dense_ok(const ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t last_pos) {
+/* Dense rows read every block up to their position (at most 513 blocks plus
+ * the chunk, which the pool minimum covers).  They are normally resident;
+ * after a payload restore or a long eviction history some may be on disk,
+ * so fault them in (waiting for the GPU only if a slot must be replaced). */
+static bool qwen4_kvp_dense_ok(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t last_pos) {
     const qwen4_kv_pager *p = g->kvp[il];
     if (!p) return true;
     for (uint32_t b = 0; b <= last_pos / QKVP_TOKENS; b++) {
-        if (p->blk_slot[b] < 0) {
-            fprintf(stderr, "ds4: KV paging: dense block %u of layer %u is not resident\n", b, il);
-            return false;
-        }
+        if (p->blk_slot[b] < 0) return qwen4_kvp_ensure_range(g, il, 0, last_pos / QKVP_TOKENS, false);
     }
     return true;
 }
