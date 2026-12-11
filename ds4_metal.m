@@ -1435,8 +1435,10 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
     [cb waitUntilCompleted];
     if (getenv("DS4_METAL_CB_TIMES")) {
         static double prev_gpu_end;
-        static uint64_t n_printed;
-        if (n_printed < 400) {
+        static uint64_t n_printed, n_seen;
+        /* qwen_ios: DS4_METAL_CB_TIMES=<skip> skips the first <skip> command buffers (prefill). */
+        const uint64_t skip = (uint64_t)atoll(getenv("DS4_METAL_CB_TIMES"));
+        if (n_seen++ >= skip && n_printed < 400) {
             n_printed++;
             fprintf(stderr,
                     "ds4: cb %s: driver %.0f us, queue-wait %.0f us, gpu %.0f us, gap-from-prev-gpu-end %.0f us\n",

@@ -74135,6 +74135,10 @@ static DS4_MAYBE_UNUSED bool qwen4_streaming_staging_bytes(
 static DS4_MAYBE_UNUSED uint64_t qwen4_streaming_memory_budget(
         uint64_t host, uint64_t recommended) {
     const uint64_t host_budget = host / 8u * 7u;
+    /* qwen_ios patch: DS4_QWEN4_SSD_BUDGET_MIB overrides the budget (iOS: the
+     * app limit is ~12 GiB while Metal recommends less; measure before use). */
+    const char *ov = getenv("DS4_QWEN4_SSD_BUDGET_MIB");
+    if (ov && ov[0]) return (uint64_t)strtoull(ov, NULL, 10) << 20;
     return host_budget < recommended ? host_budget : recommended;
 }
 
