@@ -5,6 +5,7 @@
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_tp.h"
+#include "ds4_think_budget.inc"
 #include "rax.h"
 
 /* OpenAI/Anthropic compatible local server.
@@ -815,6 +816,9 @@ typedef struct {
     bool stream;
     bool stream_include_usage;
     bool ignore_eos;
+    /* qwen_ios E7: reasoning-token budget.  -1 = server default, 0 = off. */
+    int thinking_budget;
+    char *thinking_budget_message; /* NULL = DS4_THINK_BUDGET_DEFAULT_MESSAGE */
     int cache_read_tokens;
     int cache_write_tokens;
     ds4_think_mode think_mode;
@@ -984,6 +988,7 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->sampling.top_p = DS4_DEFAULT_TOP_P;
     r->sampling.min_p = DS4_DEFAULT_MIN_P;
     r->think_mode = DS4_THINK_HIGH;
+    r->thinking_budget = -1;
 }
 
 static bool parse_ignore_eos_value(const char **p, request *r) {
@@ -1010,6 +1015,7 @@ static void request_free(request *r) {
     free(r->stops.v);
     free(r->raw_body);
     free(r->prompt_text);
+    free(r->thinking_budget_message);
     stop_list_clear(&r->responses_live_call_ids);
     free(r->responses_live_call_ids.v);
     free(r->responses_live_suffix_text);
@@ -4371,6 +4377,16 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             }
         } else if (!strcmp(key, "ignore_eos")) {
             if (!parse_ignore_eos_value(&p, r)) {
+                free(key);
+                goto bad;
+            }
+        } else if (!strcmp(key, "thinking_budget")) {
+            if (!json_int(&p, &r->thinking_budget) || r->thinking_budget < -1) {
+                free(key);
+                goto bad;
+            }
+        } else if (!strcmp(key, "thinking_budget_message")) {
+            if (!json_string_replace(&p, &r->thinking_budget_message)) {
                 free(key);
                 goto bad;
             }
@@ -10238,6 +10254,7 @@ struct server {
     pthread_t *slot_threads;
     pthread_t decode_thread;
     int default_tokens;
+    int thinking_budget; /* qwen_ios E7: default reasoning budget, 0 = off */
     kv_disk_cache kv;
     tool_memory tool_mem;
     server_image_cache image_cache; /* Protected by inference_mu. */
@@ -14028,6 +14045,14 @@ decode_again:
     dsml_tracker.model_syntax = j->req.model_syntax;
 
     const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(s->engine);
+    /* qwen_ios E7: thinking budget.  Counted only for chat requests whose
+     * prompt leaves the reasoning open. */
+    think_budget tbudget;
+    think_budget_init(&tbudget,
+        j->req.kind == REQ_CHAT && thinking.inside && !j->req.ignore_eos ?
+            (j->req.thinking_budget >= 0 ? j->req.thinking_budget : s->thinking_budget) : 0);
+    ds4_tokens tbudget_forced = {0};
+    int tbudget_forced_pos = 0;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -14049,7 +14074,26 @@ decode_again:
             temperature = 0.0f;
         }
         const int eos_token = ds4_token_eos(s->engine);
-        int token = j->req.ignore_eos ?
+        if (think_budget_should_force(&tbudget, thinking.inside)) {
+            /* Budget used up with the reasoning still open: the next tokens
+             * are the nudge and the close marker, then the model answers. */
+            tbudget.forced = true;
+            buf suffix = {0};
+            buf_puts(&suffix, j->req.thinking_budget_message ?
+                     j->req.thinking_budget_message : DS4_THINK_BUDGET_DEFAULT_MESSAGE);
+            buf_puts(&suffix, "</think>");
+            ds4_tokenize_rendered_chat(s->engine, suffix.ptr, &tbudget_forced);
+            buf_free(&suffix);
+            tbudget_forced_pos = 0;
+            server_log(DS4_LOG_GENERATION,
+                       "ds4-server: chat ctx=%s thinking budget %d reached after %d generated tokens; forcing close (%d tokens)",
+                       ctx_span, tbudget.budget, completion, tbudget_forced.len);
+            trace_event(s, trace_id, "thinking budget %d reached; forcing close (%d tokens)",
+                        tbudget.budget, tbudget_forced.len);
+        }
+        const bool forcing = tbudget_forced_pos < tbudget_forced.len;
+        int token = forcing ? tbudget_forced.v[tbudget_forced_pos++] :
+            j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
             ds4_session_sample(slot->session, temperature, top_k,
@@ -14071,7 +14115,7 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
+        if (!forcing && !s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
@@ -14092,7 +14136,7 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (!forcing && s->batched_mode && s->qwen4_batch_mtp &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
                    (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
                    getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
@@ -14145,6 +14189,8 @@ decode_again:
             const bool was_thinking = thinking.inside;
             if (!dsml_decode_state_is_tool(dsml_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
+            const bool budget_used_up =
+                think_budget_note(&tbudget, was_thinking, thinking.inside);
             if (j->req.kind == REQ_CHAT && j->req.has_tools) {
                 if (thinking.inside) {
                     dsml_decode_tracker_init(&dsml_tracker);
@@ -14324,6 +14370,9 @@ decode_again:
                 stop_decode = true;
                 break;
             }
+            /* Drafted tokens past the reasoning budget are dropped (rewound
+             * below) so the forced close lands exactly at the budget. */
+            if (budget_used_up) break;
             const bool next_greedy = !sample_tool_syntax && !thinking.inside &&
                 dsml_decode_state_is_tool(dsml_tracker.decode) &&
                 !dsml_decode_state_uses_payload_sampling(dsml_tracker.decode);
@@ -14353,6 +14402,12 @@ decode_again:
         if (stop_decode) break;
     }
     server_generation_leave(s);
+    ds4_tokens_free(&tbudget_forced);
+    if (tbudget.forced) {
+        server_log(DS4_LOG_GENERATION,
+                   "ds4-server: chat ctx=%s thinking budget forced stop: reasoning=%d generated=%d finish=%s",
+                   ctx_span, tbudget.think_tokens, completion, finish);
+    }
 
     if (job_cancelled(j)) {
         request_live_state_clear(s, slot);
@@ -15512,6 +15567,7 @@ typedef struct {
     int port;
     int ctx_size;
     int default_tokens;
+    int thinking_budget;
     const char *chdir_path;
     const char *trace_path;
     const char *kv_disk_dir;
@@ -15750,6 +15806,8 @@ static server_config parse_options(int argc, char **argv) {
             c.ctx_size = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
             c.default_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--thinking-budget")) {
+            c.thinking_budget = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.engine.n_threads = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
@@ -16042,6 +16100,7 @@ int main(int argc, char **argv) {
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
+    s.thinking_budget = cfg.thinking_budget > 0 ? cfg.thinking_budget : 0;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
