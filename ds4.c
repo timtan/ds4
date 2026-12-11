@@ -61894,6 +61894,250 @@ static bool qwen4_graph_prefetch_forecast(ds4_qwen4_gpu_graph *g, const ds4_mode
 }
 #endif
 
+/* qwen_ios T3 (S4) test hooks.  All of them sit inside the production MoE
+ * dispatch (resident, SSD-streamed, cached or not); with none of the
+ * variables set they cost one getenv per process.
+ *   DS4_TEST_QWEN4_FORCE_EXPERTS="L[@p0[-p1]]:e0,..,e7;..."  replace the
+ *       router's top-8 of layer L (rows at positions p0..p1, default all)
+ *       with the given ids; weights become the router softmax renormalized
+ *       over the forced set, as the router itself would weight them.
+ *       L may be '*' for every layer.
+ *   DS4_TEST_QWEN4_INJECT_EXPERT_SHIFT=1  known-bad injection: every
+ *       selected id becomes (id + 1) mod n_expert.
+ *   DS4_TEST_QWEN4_INJECT_GATE_OFFSET=L  known-bad injection (SSD streaming
+ *       only): layer L streams each expert's gate rows from the next expert
+ *       (an addressing bug the selected ids cannot show).
+ *   DS4_TEST_QWEN4_MOE_INPUT="L:file"   overwrite the MoE input rows of
+ *       layer L with the f32 [embd] vector in file (all rows).
+ *   DS4_TEST_QWEN4_DUMP_MOE=dir          one file per MoE call (see
+ *       qwen4_test_moe_dump for the layout); DS4_TEST_QWEN4_DUMP_MOE_POS=a-b
+ *       limits it to calls touching positions a..b. */
+#define QWEN4_TEST_MAX_RULES 256
+typedef struct {
+    int layer;              /* -1 = every layer */
+    uint32_t p0, p1;
+    int n;
+    int32_t ids[DS4_MAX_EXPERT_USED];
+} qwen4_test_force_rule;
+
+static struct {
+    int init;
+    int active;
+    int n_force;
+    qwen4_test_force_rule force[QWEN4_TEST_MAX_RULES];
+    int shift;
+    int gate_offset_layer;  /* known-bad: streamed gate rows read one expert late */
+    int input_layer;
+    float *input;
+    const char *dump_dir;
+    uint32_t dump_p0, dump_p1;
+    uint32_t seq;
+} g_qwen4_test;
+
+static void qwen4_test_init(void) {
+    if (g_qwen4_test.init) return;
+    g_qwen4_test.init = 1;
+    g_qwen4_test.input_layer = -1;
+    const char *fe = getenv("DS4_TEST_QWEN4_FORCE_EXPERTS");
+    for (const char *p = fe; p && *p && g_qwen4_test.n_force < QWEN4_TEST_MAX_RULES;) {
+        qwen4_test_force_rule *r = &g_qwen4_test.force[g_qwen4_test.n_force];
+        memset(r, 0, sizeof(*r));
+        r->p1 = UINT32_MAX;
+        if (*p == '*') { r->layer = -1; p++; }
+        else r->layer = (int)strtol(p, (char **)&p, 10);
+        if (*p == '@') {
+            r->p0 = (uint32_t)strtoul(p + 1, (char **)&p, 10);
+            r->p1 = r->p0;
+            if (*p == '-') r->p1 = (uint32_t)strtoul(p + 1, (char **)&p, 10);
+        }
+        if (*p != ':') ds4_die("DS4_TEST_QWEN4_FORCE_EXPERTS: expected ':'");
+        p++;
+        while (*p && *p != ';' && r->n < (int)DS4_MAX_EXPERT_USED) {
+            r->ids[r->n++] = (int32_t)strtol(p, (char **)&p, 10);
+            if (*p == ',') p++;
+        }
+        if (*p == ';') p++;
+        g_qwen4_test.n_force++;
+    }
+    const char *sh = getenv("DS4_TEST_QWEN4_INJECT_EXPERT_SHIFT");
+    g_qwen4_test.shift = sh && atoi(sh) != 0;
+    const char *go = getenv("DS4_TEST_QWEN4_INJECT_GATE_OFFSET");
+    g_qwen4_test.gate_offset_layer = go && go[0] ? atoi(go) : -1;
+    const char *in = getenv("DS4_TEST_QWEN4_MOE_INPUT");
+    if (in && in[0]) {
+        char *colon = strchr(in, ':');
+        if (!colon) ds4_die("DS4_TEST_QWEN4_MOE_INPUT: expected L:file");
+        g_qwen4_test.input_layer = atoi(in);
+        g_qwen4_test.input = xmalloc((size_t)DS4_N_EMBD * sizeof(float));
+        FILE *f = fopen(colon + 1, "rb");
+        if (!f || fread(g_qwen4_test.input, sizeof(float), DS4_N_EMBD, f) != DS4_N_EMBD)
+            ds4_die("DS4_TEST_QWEN4_MOE_INPUT: cannot read embd floats");
+        fclose(f);
+    }
+    g_qwen4_test.dump_dir = getenv("DS4_TEST_QWEN4_DUMP_MOE");
+    if (g_qwen4_test.dump_dir && !g_qwen4_test.dump_dir[0]) g_qwen4_test.dump_dir = NULL;
+    g_qwen4_test.dump_p1 = UINT32_MAX;
+    const char *dp = getenv("DS4_TEST_QWEN4_DUMP_MOE_POS");
+    if (dp && dp[0]) {
+        char *end = NULL;
+        g_qwen4_test.dump_p0 = (uint32_t)strtoul(dp, &end, 10);
+        g_qwen4_test.dump_p1 = end && *end == '-' ? (uint32_t)strtoul(end + 1, NULL, 10) : g_qwen4_test.dump_p0;
+    }
+    g_qwen4_test.active = g_qwen4_test.n_force || g_qwen4_test.shift || g_qwen4_test.gate_offset_layer >= 0 || g_qwen4_test.input || g_qwen4_test.dump_dir;
+    if (g_qwen4_test.active)
+        fprintf(stderr, "ds4: qwen_ios test hooks on (force rules %d, shift %d, input layer %d, dump %s)\n",
+                g_qwen4_test.n_force, g_qwen4_test.shift, g_qwen4_test.input_layer,
+                g_qwen4_test.dump_dir ? g_qwen4_test.dump_dir : "-");
+}
+
+static bool qwen4_test_sync(void) {
+    return ds4_gpu_synchronize() != 0;
+}
+
+static bool qwen4_test_resume(void) {
+    return glm_graph_begin_commands_if_needed();
+}
+
+/* Before the router: replace the MoE input rows. */
+static bool qwen4_test_moe_input(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
+    qwen4_test_init();
+    if (!g_qwen4_test.input || g_qwen4_test.input_layer != (int)il) return true;
+    if (!qwen4_test_sync()) return false;
+    for (uint32_t t = 0; t < T; t++) {
+        if (!ds4_gpu_tensor_write(g->mixed, (uint64_t)t * DS4_N_EMBD * sizeof(float), g_qwen4_test.input,
+                                  (uint64_t)DS4_N_EMBD * sizeof(float))) return false;
+    }
+    return qwen4_test_resume();
+}
+
+static bool qwen4_test_moe_route(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
+    if (!g_qwen4_test.n_force && !g_qwen4_test.shift) return true;
+    const uint32_t K = DS4_N_EXPERT_USED, NE = DS4_N_EXPERT;
+    bool any = g_qwen4_test.shift != 0;
+    for (int i = 0; !any && i < g_qwen4_test.n_force; i++) {
+        const qwen4_test_force_rule *r = &g_qwen4_test.force[i];
+        any = (r->layer < 0 || r->layer == (int)il) && r->p0 < g->pos + T && r->p1 >= g->pos;
+    }
+    if (!any) return true;
+    if (!qwen4_test_sync()) return false;
+    int32_t *sel = xmalloc((size_t)T * K * sizeof(int32_t));
+    float *wt = xmalloc((size_t)T * K * sizeof(float));
+    float *logit = xmalloc((size_t)NE * sizeof(float));
+    bool ok = ds4_gpu_tensor_read(g->selected, 0, sel, (uint64_t)T * K * sizeof(int32_t)) &&
+              ds4_gpu_tensor_read(g->weights, 0, wt, (uint64_t)T * K * sizeof(float));
+    for (uint32_t t = 0; ok && t < T; t++) {
+        const uint32_t pos = g->pos + t;
+        int32_t *s = sel + (uint64_t)t * K;
+        const qwen4_test_force_rule *hit = NULL;
+        for (int i = 0; i < g_qwen4_test.n_force; i++) {
+            const qwen4_test_force_rule *r = &g_qwen4_test.force[i];
+            if ((r->layer < 0 || r->layer == (int)il) && pos >= r->p0 && pos <= r->p1) hit = r;
+        }
+        if (hit) {
+            if (hit->n != (int)K) ds4_die("DS4_TEST_QWEN4_FORCE_EXPERTS: each rule needs n_expert_used ids");
+            for (uint32_t k = 0; k < K; k++) s[k] = hit->ids[k];
+        }
+        if (g_qwen4_test.shift) for (uint32_t k = 0; k < K; k++) s[k] = (s[k] + 1) % (int32_t)NE;
+        /* Weights: router softmax over all experts, renormalized over the
+         * (forced) selection, exactly the router's own weighting. */
+        ok = ds4_gpu_tensor_read(g->router, (uint64_t)t * NE * sizeof(float), logit, (uint64_t)NE * sizeof(float));
+        if (!ok) break;
+        double mx = -DBL_MAX, wsum = 0.0;
+        for (uint32_t e = 0; e < NE; e++) if (logit[e] > mx) mx = logit[e];
+        for (uint32_t k = 0; k < K; k++) wsum += exp((double)logit[s[k]] - mx);
+        for (uint32_t k = 0; k < K; k++) wt[(uint64_t)t * K + k] = (float)(exp((double)logit[s[k]] - mx) / wsum);
+    }
+    ok = ok && ds4_gpu_tensor_write(g->selected, 0, sel, (uint64_t)T * K * sizeof(int32_t)) &&
+         ds4_gpu_tensor_write(g->weights, 0, wt, (uint64_t)T * K * sizeof(float));
+    free(logit); free(wt); free(sel);
+    return ok && qwen4_test_resume();
+}
+
+/* File layout (little endian): 16 u32 header
+ *   magic 'QMOE', version 1, layer, pos0, T, embd, n_expert, k, ff, n_out,
+ *   hc, flags (bit0 mid/part valid, bit1 ssd streaming, bit2 cached valid),
+ *   seq, 0, 0, 0
+ * then mixed[T][embd] f32, router[T][n_expert] f32, selected[T][k] i32,
+ * weights[T][k] f32, cached[T][k] i32 (1 hit / 0 miss / -1 unknown, taken
+ * before the dispatch loads anything), mid[T][n_out][ff] f32,
+ * part[T][n_out][embd] f32, R[T][hc][embd] f32 (stream after this layer). */
+static bool qwen4_test_moe_dump(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                uint32_t il, uint32_t T, uint32_t n_out, bool part_valid, const int32_t *cached) {
+    if (!g_qwen4_test.dump_dir) return true;
+    if (g->pos > g_qwen4_test.dump_p1 || g->pos + T <= g_qwen4_test.dump_p0) return true;
+    (void)m; (void)l;
+    if (!qwen4_test_sync()) return false;
+    const uint32_t E = DS4_N_EMBD, NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED, F = DS4_N_FF_EXP, HC = DS4_N_HC;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/moe-%06u-L%02u-p%05u-T%u.bin", g_qwen4_test.dump_dir,
+             g_qwen4_test.seq, il, g->pos, T);
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    const uint32_t hdr[16] = {0x454f4d51u, 1u, il, g->pos, T, E, NE, K, F, n_out, HC,
+                              (part_valid ? 1u : 0u) | (g->ssd_streaming ? 2u : 0u) | (cached ? 4u : 0u),
+                              g_qwen4_test.seq++, 0, 0, 0};
+    bool ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
+    struct { ds4_gpu_tensor *t; uint64_t bytes; } sec[] = {
+        { g->mixed, (uint64_t)T * E * 4u }, { g->router, (uint64_t)T * NE * 4u },
+        { g->selected, (uint64_t)T * K * 4u }, { g->weights, (uint64_t)T * K * 4u },
+    };
+    uint8_t *buf = xmalloc((size_t)T * (n_out * (uint64_t)E > HC * (uint64_t)E ? n_out * (uint64_t)E : HC * (uint64_t)E) * 4u +
+                           (size_t)T * NE * 4u);
+    for (uint32_t i = 0; ok && i < 4u; i++)
+        ok = ds4_gpu_tensor_read(sec[i].t, 0, buf, sec[i].bytes) && fwrite(buf, 1, sec[i].bytes, f) == sec[i].bytes;
+    int32_t *cv = xmalloc((size_t)T * K * sizeof(int32_t));
+    for (uint64_t i = 0; i < (uint64_t)T * K; i++) cv[i] = cached ? cached[i] : -1;
+    ok = ok && fwrite(cv, sizeof(int32_t), (size_t)T * K, f) == (size_t)T * K;
+    free(cv);
+    const uint64_t mid_b = (uint64_t)T * n_out * F * 4u, part_b = (uint64_t)T * n_out * E * 4u;
+    if (ok && part_valid && ds4_gpu_tensor_bytes(g->mid) >= mid_b && ds4_gpu_tensor_bytes(g->part) >= part_b) {
+        ok = ds4_gpu_tensor_read(g->mid, 0, buf, mid_b) && fwrite(buf, 1, mid_b, f) == mid_b &&
+             ds4_gpu_tensor_read(g->part, 0, buf, part_b) && fwrite(buf, 1, part_b, f) == part_b;
+    } else if (ok) {
+        memset(buf, 0, part_b > mid_b ? part_b : mid_b);
+        ok = fwrite(buf, 1, mid_b, f) == mid_b && fwrite(buf, 1, part_b, f) == part_b;
+    }
+    const uint64_t r_b = (uint64_t)T * HC * E * 4u;
+    ok = ok && ds4_gpu_tensor_read(g->R, 0, buf, r_b) && fwrite(buf, 1, r_b, f) == r_b;
+    free(buf);
+    if (fclose(f) != 0) ok = false;
+    return ok && qwen4_test_resume();
+}
+
+#ifdef DS4_HAS_QWEN4_METAL
+/* Cache state of the selected experts before the streamed dispatch loads
+ * anything (1 hit, 0 miss).  NULL when not streaming or nothing to dump. */
+static int32_t *qwen4_test_cached(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                  uint32_t il, uint32_t T) {
+    if (!g_qwen4_test.dump_dir || !g->ssd_streaming) return NULL;
+    if (g->pos > g_qwen4_test.dump_p1 || g->pos + T <= g_qwen4_test.dump_p0) return NULL;
+    uint64_t gate_bytes = 0, down_bytes = 0;
+    if (!streaming_layer_gate_down_expert_bytes(l, &gate_bytes, &down_bytes)) return NULL;
+    const ds4_gpu_stream_expert_table table = {
+        .model_map = m->map, .model_size = m->size, .layer = il,
+        .n_total_expert = DS4_N_EXPERT,
+        .gate_offset = l->ffn_gate_exps->abs_offset,
+        .up_offset = l->ffn_up_exps->abs_offset,
+        .down_offset = l->ffn_down_exps->abs_offset,
+        .gate_expert_bytes = gate_bytes, .down_expert_bytes = down_bytes,
+    };
+    if (!qwen4_test_sync()) return NULL;
+    const uint32_t K = DS4_N_EXPERT_USED;
+    int32_t *sel = xmalloc((size_t)T * K * sizeof(int32_t));
+    int32_t *out = xmalloc((size_t)T * K * sizeof(int32_t));
+    if (!ds4_gpu_tensor_read(g->selected, 0, sel, (uint64_t)T * K * sizeof(int32_t))) {
+        free(sel); free(out);
+        (void)qwen4_test_resume();
+        return NULL;
+    }
+    for (uint64_t i = 0; i < (uint64_t)T * K; i++)
+        out[i] = sel[i] >= 0 && (uint32_t)sel[i] < DS4_N_EXPERT ? ds4_gpu_qwen4_test_expert_cached(&table, (uint32_t)sel[i]) : -1;
+    free(sel);
+    (void)qwen4_test_resume();
+    return out;
+}
+#endif
+
 static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                 uint32_t il, uint32_t T, bool last_only) {
 #ifndef DS4_HAS_QWEN4_METAL
@@ -61902,11 +62146,16 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     const bool profile = !g->ssd_streaming && T > 8u && getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
     double elapsed[7] = {0}, last = 0;
     if (!qwen4_moe_profile_boundary(profile, &last, &elapsed[0])) return false;
+    if (!qwen4_test_moe_input(g, il, T)) return false;
     bool ok = qwen4_gemv(g->router, m, l->ffn_gate_inp, g->mixed, T) &&
               ds4_gpu_qwen4_router_topk_tensor(g->selected, g->weights, g->router, g->mixed, m->map, m->size,
                                                l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
                                                DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED) &&
+              qwen4_test_moe_route(g, il, T) &&
               qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
+    /* test hooks: rows per token in mid/part, -1 = layout not dumpable */
+    int test_n_out = -1;
+    int32_t *test_cached = NULL;
     ds4_gpu_tensor **fields[] = {
         &g->mixed, &g->selected, &g->weights, &g->sh_gate_logit, &g->R, &g->inj,
     };
@@ -61980,7 +62229,8 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         const ds4_gpu_stream_expert_table table = {
             .model_map = m->map, .model_size = m->size, .layer = il,
             .n_total_expert = DS4_N_EXPERT,
-            .gate_offset = l->ffn_gate_exps->abs_offset,
+            .gate_offset = l->ffn_gate_exps->abs_offset +
+                (g_qwen4_test.gate_offset_layer == (int)il ? gate_bytes : 0u),
             .up_offset = l->ffn_up_exps->abs_offset,
             .down_offset = l->ffn_down_exps->abs_offset,
             .gate_expert_bytes = gate_bytes, .down_expert_bytes = down_bytes,
@@ -61994,6 +62244,8 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         if (ok && T == 1u && !last_only && qwen4_prefetch_mode() > 0 &&
             il + 1u < DS4_N_LAYER - DS4_N_NEXTN_PREDICT)
             ok = qwen4_graph_prefetch_forecast(g, m, l + 1, il + 1u);
+        if (ok) test_cached = qwen4_test_cached(g, m, l, il, T);
+        if (!mm) test_n_out = (int)(DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u));
         if (ok) ok = ds4_gpu_qwen4_moe_stream_tensor(
             g->mid, g->part, g->mixed, g->selected,
             mm ? g->moe_lists : NULL, mm ? g->moe_counts : NULL, &table,
@@ -62084,6 +62336,7 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     } else
 #endif
     if (ok) {
+        test_n_out = (int)(DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u));
         ok = ds4_gpu_qwen4_moe_mid_tensor(g->mid, g->mixed, g->selected, m->map, m->size, l->ffn_gate_exps->abs_offset,
                                           l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T,
                                           DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP,
@@ -62099,6 +62352,7 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                                         l->ffn_down_exps->type, DS4_N_EXPERT, DS4_N_EXPERT_USED,
                                                         DS4_N_FF_EXP, DS4_N_EMBD, l->ffn_down_shexp->abs_offset,
                                                         l->ffn_down_shexp->type, DS4_N_HC) != 0;
+            test_n_out = -1;
             goto done;
         }
 #endif
@@ -62114,6 +62368,10 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                              DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
     }
 done:
+    if (ok && g_qwen4_test.dump_dir)
+        ok = qwen4_test_moe_dump(g, m, l, il, T, test_n_out > 0 ? (uint32_t)test_n_out : DS4_N_EXPERT_USED + 1u,
+                                 test_n_out > 0, test_cached);
+    free(test_cached);
     if (last_only) {
         if (bound) {
             for (uint32_t i = 0; i < 6u; i++) *fields[i] = saved[i];

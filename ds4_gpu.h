@@ -480,6 +480,8 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    gate_expert_bytes;
     uint64_t    down_expert_bytes;
 } ds4_gpu_stream_expert_table;
+/* qwen_ios T3 test hook: 1 when expert e of t's layer is in the streaming cache. */
+int ds4_gpu_qwen4_test_expert_cached(const ds4_gpu_stream_expert_table *t, uint32_t e);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
 /* Optional CUDA look-ahead between completed layers, inside the existing
  * expert cache. The foreground owns slots; the reader cannot publish them
