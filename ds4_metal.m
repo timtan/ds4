@@ -52327,6 +52327,28 @@ static void qwen4_rope_fill(float *freq, float *mscale, uint32_t n_rot, float ba
     *mscale = g_qwen4_rope_set ? g_qwen4_rope_mscale : 1.0f;
 }
 
+/* qwen_ios E4 (KV paging): the next Qwen attention dispatches address K/V
+ * through this block table (logical 4-token block -> pool slot) and keep raw
+ * indexer keys in a ring of ik_mask + 1 rows.  NULL turns it off. */
+static const ds4_gpu_tensor *g_qwen4_kv_tab;
+static uint32_t g_qwen4_ik_mask;
+void ds4_gpu_qwen4_kv_paging(const ds4_gpu_tensor *block_table, uint32_t ik_mask) {
+    g_qwen4_kv_tab = block_table;
+    g_qwen4_ik_mask = block_table ? ik_mask : 0u;
+}
+/* bind the table (or, unpaged, any valid buffer the kernel never reads) */
+static bool qwen4_bind_kv_tab(qwen4_bind *b, const qwen4_bind *fallback) {
+    if (!g_qwen4_kv_tab) { *b = *fallback; return true; }
+    return qwen4_bind_tensor(b, g_qwen4_kv_tab, 4u, "KV block table");
+}
+/* paged caches are pools smaller than the logical context */
+static uint64_t qwen4_kv_cache_bytes(const ds4_gpu_tensor *t, uint64_t logical) {
+    return g_qwen4_kv_tab && t ? ds4_gpu_tensor_bytes(t) : logical;
+}
+static uint64_t qwen4_ik_cache_bytes(const ds4_gpu_tensor *t, uint64_t logical) {
+    return g_qwen4_ik_mask && t ? ds4_gpu_tensor_bytes(t) : logical;
+}
+
 int ds4_gpu_qwen4_attn_prep_tensor(
         ds4_gpu_tensor *q_out, ds4_gpu_tensor *gate_out, ds4_gpu_tensor *k_cache, ds4_gpu_tensor *v_cache,
         ds4_gpu_tensor *iq_out, ds4_gpu_tensor *ik_cache,
@@ -52341,13 +52363,13 @@ int ds4_gpu_qwen4_attn_prep_tensor(
         uint32_t n_tokens, n_head, n_head_kv, head_dim, n_rot, n_idx_head, idx_dim, pos0, cache_cap;
         float rope_base, eps; uint32_t pad0; float rope_mscale; float rope_freq[32];
     } args = { n_tokens, n_head, n_head_kv, head_dim, n_rot, n_idx_head, idx_dim, pos0, cache_cap,
-               rope_base, eps, 0, 1.0f, { 0 } };
+               rope_base, eps, g_qwen4_kv_tab ? g_qwen4_ik_mask : 0u, 1.0f, { 0 } };
     qwen4_rope_fill(args.rope_freq, &args.rope_mscale, n_rot, rope_base);
     const uint64_t q_bytes = (uint64_t)n_tokens * n_head * head_dim * sizeof(float);
     const uint64_t kv_bytes = (uint64_t)n_tokens * n_head_kv * head_dim * sizeof(float);
     const uint64_t iq_bytes = (uint64_t)n_tokens * n_idx_head * idx_dim * sizeof(float);
-    const uint64_t cache_bytes = (uint64_t)cache_cap * n_head_kv * head_dim * 2u;
-    qwen4_bind b[15];
+    const uint64_t cache_bytes = qwen4_kv_cache_bytes(k_cache, (uint64_t)cache_cap * n_head_kv * head_dim * 2u);
+    qwen4_bind b[16];
     if (n_tokens == 0 || head_dim < 32 || head_dim > 256 || (head_dim % 32) != 0 ||
         idx_dim < 32 || idx_dim > 128 || (idx_dim % 32) != 0 || n_rot > 64 || (n_rot % 2) != 0 ||
         n_rot > idx_dim || (uint64_t)pos0 + n_tokens > cache_cap || n_head_kv == 0 || (n_head % n_head_kv) != 0 ||
@@ -52367,11 +52389,13 @@ int ds4_gpu_qwen4_attn_prep_tensor(
         !qwen4_bind_tensor(&b[10], k_cache, cache_bytes, "k cache") ||
         !qwen4_bind_tensor(&b[11], v_cache, cache_bytes, "v cache") ||
         !qwen4_bind_tensor(&b[12], iq_out, iq_bytes, "indexer q") ||
-        !qwen4_bind_tensor(&b[13], ik_cache, (uint64_t)cache_cap * idx_dim * sizeof(float), "indexer k cache") ||
-        !qwen4_bind_tensor(&b[14], pos3, (uint64_t)cache_cap * 16u, "rope positions")) {
+        !qwen4_bind_tensor(&b[13], ik_cache, qwen4_ik_cache_bytes(ik_cache, (uint64_t)cache_cap * idx_dim * sizeof(float)),
+                           "indexer k cache") ||
+        !qwen4_bind_tensor(&b[14], pos3, (uint64_t)cache_cap * 16u, "rope positions") ||
+        !qwen4_bind_kv_tab(&b[15], &b[14])) {
         return 0;
     }
-    return qwen4_dispatch(QWEN4_K_ATTN_PREP, &args, sizeof(args), b, 15,
+    return qwen4_dispatch(QWEN4_K_ATTN_PREP, &args, sizeof(args), b, 16,
                           MTLSizeMake(n_head + n_head_kv + n_idx_head + 1u, n_tokens, 1), MTLSizeMake(32, 1, 1), 0);
 }
 
@@ -52389,16 +52413,17 @@ int ds4_gpu_qwen4_attn_cache_prep_tensor(
         uint32_t n_tokens, n_head, n_head_kv, head_dim, n_rot, n_idx_head, idx_dim, pos0, cache_cap;
         float rope_base, eps; uint32_t pad0; float rope_mscale; float rope_freq[32];
     } args = { n_tokens, 0u, n_head_kv, head_dim, n_rot, 0u, idx_dim, pos0, cache_cap,
-               rope_base, eps, 0u, 1.0f, { 0 } };
+               rope_base, eps, g_qwen4_kv_tab ? g_qwen4_ik_mask : 0u, 1.0f, { 0 } };
     qwen4_rope_fill(args.rope_freq, &args.rope_mscale, n_rot, rope_base);
     const uint64_t row_bytes = (uint64_t)n_head_kv * head_dim * sizeof(float);
     const uint64_t sizes[8] = {
         (uint64_t)n_tokens * row_bytes, (uint64_t)n_tokens * row_bytes,
         (uint64_t)n_tokens * idx_dim * sizeof(float), (uint64_t)head_dim * sizeof(float),
-        (uint64_t)cache_cap * (row_bytes / 2u), (uint64_t)cache_cap * (row_bytes / 2u),
-        (uint64_t)cache_cap * idx_dim * sizeof(float), (uint64_t)cache_cap * 16u,
+        qwen4_kv_cache_bytes(k_cache, (uint64_t)cache_cap * (row_bytes / 2u)),
+        qwen4_kv_cache_bytes(v_cache, (uint64_t)cache_cap * (row_bytes / 2u)),
+        qwen4_ik_cache_bytes(ik_cache, (uint64_t)cache_cap * idx_dim * sizeof(float)), (uint64_t)cache_cap * 16u,
     };
-    qwen4_bind b[8];
+    qwen4_bind b[9];
     if (!qwen4_bind_tensor(&b[0], kproj, sizes[0], "cache k projection") ||
         !qwen4_bind_tensor(&b[1], vproj, sizes[1], "cache v projection") ||
         !qwen4_bind_tensor(&b[2], ik, sizes[2], "cache indexer k projection") ||
@@ -52406,7 +52431,8 @@ int ds4_gpu_qwen4_attn_cache_prep_tensor(
         !qwen4_bind_tensor(&b[4], k_cache, sizes[4], "k cache") ||
         !qwen4_bind_tensor(&b[5], v_cache, sizes[5], "v cache") ||
         !qwen4_bind_tensor(&b[6], ik_cache, sizes[6], "indexer k cache") ||
-        !qwen4_bind_tensor(&b[7], pos3, sizes[7], "cache rope positions")) return 0;
+        !qwen4_bind_tensor(&b[7], pos3, sizes[7], "cache rope positions") ||
+        !qwen4_bind_kv_tab(&b[8], &b[7])) return 0;
     for (uint32_t i = 0; i < 8u; i++) {
         const NSUInteger alignment = i == 7u ? 16u : i == 4u || i == 5u ? 2u : 4u;
         if (b[i].off % alignment) return 0;
@@ -52416,7 +52442,7 @@ int ds4_gpu_qwen4_attn_cache_prep_tensor(
             if (a <= z ? z - a < sizes[i] : a - z < sizes[o]) return 0;
         }
     }
-    return qwen4_dispatch(QWEN4_K_ATTN_CACHE_PREP, &args, sizeof(args), b, 8,
+    return qwen4_dispatch(QWEN4_K_ATTN_CACHE_PREP, &args, sizeof(args), b, 9,
                           MTLSizeMake(n_head_kv + 1u, n_tokens, 1), MTLSizeMake(32, 1, 1), 0);
 }
 
@@ -52427,12 +52453,13 @@ int ds4_gpu_qwen4_idx_block_key_tensor(
         float rope_base, float eps) {
     struct { uint32_t block0, n_blocks, ratio, idx_dim, n_rot; float rope_base, eps; uint32_t pad0;
              float rope_mscale; float rope_freq[32]; } args =
-        { block0, n_blocks, ratio, idx_dim, n_rot, rope_base, eps, 0, 1.0f, { 0 } };
+        { block0, n_blocks, ratio, idx_dim, n_rot, rope_base, eps, g_qwen4_ik_mask, 1.0f, { 0 } };
     qwen4_rope_fill(args.rope_freq, &args.rope_mscale, n_rot, rope_base);
     const uint64_t n_keys = ((uint64_t)block0 + n_blocks) * ratio;
     qwen4_bind b[4];
     if (n_blocks == 0 || ratio == 0 || idx_dim < 32 || idx_dim > 128 || (idx_dim % 32) != 0 || n_rot > idx_dim ||
-        !qwen4_bind_tensor(&b[0], ik_cache, n_keys * idx_dim * sizeof(float), "indexer k cache") ||
+        !qwen4_bind_tensor(&b[0], ik_cache, qwen4_ik_cache_bytes(ik_cache, n_keys * idx_dim * sizeof(float)),
+                           "indexer k cache") ||
         !qwen4_bind_weight(&b[1], model_map, model_size, g_ik_offset, (uint64_t)idx_dim * sizeof(float),
                            "indexer k_norm") ||
         !qwen4_bind_tensor(&b[2], pos3, n_keys * 16u, "rope positions") ||
@@ -52552,11 +52579,11 @@ static int qwen4_attn_tensor_impl(
     struct { uint32_t n_tokens, n_head, n_head_kv, head_dim, pos0, use_sel, sel_stride; float scale;
              uint32_t n_splits, keys_per_split, pad0, pad1; } args =
         { n_tokens, n_head, n_head_kv, head_dim, pos0, use_sel ? 1u : 0u, sel_stride, scale,
-          n_splits, keys_per_split, 0, 0 };
+          n_splits, keys_per_split, g_qwen4_kv_tab ? 1u : 0u, 0 };
     const uint64_t q_bytes = (uint64_t)n_tokens * n_head * head_dim * sizeof(float);
-    const uint64_t cache_bytes = (uint64_t)(pos0 + n_tokens) * n_head_kv * head_dim * 2u;
+    const uint64_t cache_bytes = qwen4_kv_cache_bytes(k_cache, (uint64_t)(pos0 + n_tokens) * n_head_kv * head_dim * 2u);
     const uint64_t part_bytes = (uint64_t)n_tokens * n_head * n_splits * (2u + head_dim) * sizeof(float);
-    qwen4_bind b[8];
+    qwen4_bind b[9];
     if (n_tokens == 0 || n_head_kv == 0 || (n_head % n_head_kv) != 0 || n_head / n_head_kv > 12 ||
         (head_dim != 32 && head_dim != 128 && head_dim != 256) ||
         !qwen4_bind_tensor(&b[0], q, q_bytes, "attn q") ||
@@ -52586,14 +52613,16 @@ static int qwen4_attn_tensor_impl(
      * arithmetic: its row count is a partition detail, not a phase change. */
     if (n_splits == 1 && (prefill_mm || n_tokens > 8u) && head_dim == 256u && n_head / n_head_kv <= 16u &&
         getenv("DS4_QWEN4_NO_ATTN_MM") == NULL) {
-        return qwen4_dispatch(QWEN4_K_ATTN_MM, &args, sizeof(args), b, 7,
+        if (!qwen4_bind_kv_tab(&b[7], &b[6])) return 0;
+        return qwen4_dispatch(QWEN4_K_ATTN_MM, &args, sizeof(args), b, 8,
                               MTLSizeMake(n_head_kv, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
     }
     const int kd = head_dim == 256u ? QWEN4_K_ATTN_DECODE_NPT8 :
                    head_dim == 128u ? QWEN4_K_ATTN_DECODE_NPT4 : QWEN4_K_ATTN_DECODE_NPT1;
     const int km = head_dim == 256u ? QWEN4_K_ATTN_MERGE_NPT8 :
                    head_dim == 128u ? QWEN4_K_ATTN_MERGE_NPT4 : QWEN4_K_ATTN_MERGE_NPT1;
-    if (!qwen4_dispatch(kd, &args, sizeof(args), b, 8,
+    if (!qwen4_bind_kv_tab(&b[8], &b[6])) return 0;
+    if (!qwen4_dispatch(kd, &args, sizeof(args), b, 9,
                         MTLSizeMake(n_splits, n_head_kv, n_tokens), MTLSizeMake(32 * QWEN4_ATTN_NSG, 1, 1), 0)) {
         return 0;
     }

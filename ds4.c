@@ -1113,6 +1113,8 @@ static uint32_t qwen4_prefill_chunk_resolve(uint32_t ctx, uint32_t requested) {
     return chunk > ctx ? ctx : chunk;
 }
 
+static uint32_t qwen4_kv_pool_blocks(uint32_t ctx_cap);
+static uint32_t qwen4_kv_ik_ring_rows(uint32_t cap_tokens);
 static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t prefill_chunk) {
     ds4_context_memory m = {0};
     /* Match the bounded graph workspace, including CPU staging. This API
@@ -1139,6 +1141,18 @@ static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t pre
     m.comp_cap = (uint32_t)blocks;
     m.raw_bytes = (uint64_t)n_attn * ctx * kv_row + (uint64_t)ctx * 16u;
     m.compressed_bytes = (uint64_t)n_attn * ((uint64_t)ctx * DS4_N_INDEXER_HEAD_DIM * 4u + blocks * DS4_N_INDEXER_HEAD_DIM * 2u);
+#ifdef DS4_HAS_QWEN4_METAL
+    const uint64_t pool = qwen4_kv_pool_blocks(ctx);
+    if (pool) {
+        /* E4 paging: K/V pools + block tables + host bookkeeping (pager
+         * arrays, selection read-back, group marks); raw indexer keys in a
+         * ring, block keys stay whole */
+        const uint64_t ring = qwen4_kv_ik_ring_rows((uint32_t)T);
+        m.raw_bytes = (uint64_t)n_attn * (pool * 4u * kv_row + blocks * (4u + 4u + 1u) + pool * 48u) +
+                      (uint64_t)ctx * 16u + T * k_blocks * 4u + blocks * 4u + (pool + 2u * k_blocks + 16u) * 4u;
+        m.compressed_bytes = (uint64_t)n_attn * (ring * DS4_N_INDEXER_HEAD_DIM * 4u + blocks * DS4_N_INDEXER_HEAD_DIM * 2u);
+    }
+#endif
     const uint64_t old_row = 12u * hc_dim + 24u * E + (used + 1u) * (E + 2u * F) + 2u * blocks;
     /* qwen4_graph_alloc: eight HC chunks; decode attention has 64 splits.
      * Keep these constants available to the CPU-only memory estimator. */
@@ -60332,6 +60346,27 @@ static const ds4_vision_span *qwen4_fake_spans(size_t *count) {
     X(moe_lists) X(moe_counts) X(sh_gate) X(sh_up) X(sh_mid) X(sh_out) \
     X(hc_u) X(hc_lo_act)
 
+#include "ds4_qwen4_kvpage.inc"
+
+/* qwen_ios E4: DS4_QWEN4_KV_POOL_BLOCKS=P pages each attention layer's K/V
+ * through a pool of P four-token slots (8 KiB each) backed by a file
+ * (DS4_QWEN4_KV_PAGE_DIR, default $TMPDIR).  Off when unset or when the
+ * whole context fits in P blocks. */
+static uint32_t qwen4_kv_pool_blocks(uint32_t ctx_cap) {
+    const char *env = getenv("DS4_QWEN4_KV_POOL_BLOCKS");
+    const unsigned long v = env && env[0] ? strtoul(env, NULL, 10) : 0ul;
+    if (!v || v >= (unsigned long)(ctx_cap / 4u + 1u) || v > 0x7fffffful) return 0;
+    return (uint32_t)v;
+}
+/* raw indexer keys are re-read only for the block being completed: keep a
+ * ring that covers one prefill chunk plus the incomplete block before it */
+static uint32_t qwen4_kv_ik_ring_rows(uint32_t cap_tokens) {
+    uint32_t r = 16u;
+    while (r < cap_tokens + 8u) r <<= 1;
+    return r;
+}
+static uint32_t g_qwen4_paged_graphs;   /* live paged graphs: the batched rows path refuses them */
+
 typedef struct ds4_qwen4_gpu_graph {
     uint32_t ctx_cap;
     uint32_t pos;
@@ -60430,6 +60465,15 @@ typedef struct ds4_qwen4_gpu_graph {
     /* qwen_ios patch: next-layer expert forecast scratch (DS4_QWEN4_PREFETCH),
      * allocated on first use; never shared with the real computation. */
     ds4_gpu_tensor *pf_router, *pf_selected, *pf_weights, *pf_xn, *pf_lo, *pf_inj, *pf_mixed;
+    /* qwen_ios E4: per attention layer pager + GPU block table; ik ring mask */
+    qwen4_kv_pager *kvp[DS4_MAX_LAYER];
+    ds4_gpu_tensor *kv_tab[DS4_MAX_LAYER];
+    uint32_t kv_ik_mask;
+    uint32_t kv_pool;
+    int32_t *kv_sel_host;      /* [cap_tokens * k_blocks] selected blocks read back */
+    uint32_t *kv_mark;         /* [n_block_cap] group stamps */
+    uint32_t *kv_list;         /* [kv_pool + 8] block list */
+    uint32_t kv_group;
 } ds4_qwen4_gpu_graph;
 
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
@@ -60556,7 +60600,21 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         ds4_gpu_tensor_free(*all[i]);
         *all[i] = NULL;
     }
+    bool was_paged = false;
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
+        if (g->kvp[il]) {
+            if (getenv("DS4_QWEN4_KV_PAGE_STATS")) {
+                const qwen4_kv_pager *p = g->kvp[il];
+                fprintf(stderr, "ds4: KV paging L%u: reads %llu blocks in %llu ios %.1f ms, write-backs %llu in %llu ios %.1f ms, stalls %llu\n",
+                        il, (unsigned long long)p->reads, (unsigned long long)p->read_ios, 1e3 * p->read_s,
+                        (unsigned long long)p->writes, (unsigned long long)p->write_ios, 1e3 * p->write_s,
+                        (unsigned long long)p->stalls);
+            }
+            was_paged = true;
+        }
+        qkvp_free(g->kvp[il]);
+        g->kvp[il] = NULL;
+        ds4_gpu_tensor_free(g->kv_tab[il]);
         ds4_gpu_tensor_free(g->layer_lin_state[il]);
         ds4_gpu_tensor_free(g->layer_lin_hist[il]);
         ds4_gpu_tensor_free(g->layer_k_cache[il]);
@@ -60571,6 +60629,10 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         ds4_gpu_tensor_free(g->snap0_lin_hist[il]);
     }
     free(g->host_logits);
+    free(g->kv_sel_host);
+    free(g->kv_mark);
+    free(g->kv_list);
+    if (was_paged && g_qwen4_paged_graphs) g_qwen4_paged_graphs--;
     memset(g, 0, sizeof(*g));
 }
 
@@ -60765,6 +60827,29 @@ private_state:
 #undef QWEN4_ALLOC
     const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
     const uint64_t hist_bytes = (uint64_t)(DS4_N_LIN_CONV - 1u) * conv_dim * sizeof(float);
+#ifdef DS4_HAS_QWEN4_METAL
+    g->kv_pool = qwen4_kv_pool_blocks(ctx_cap);
+#endif
+    if (g->kv_pool) {
+        /* nothing may be evicted before the sparse boundary, and one chunk's
+         * blocks must fit next to it (dense rows are never split) */
+        const uint32_t min_pool = g->k_blocks + cap_tokens / 4u + 8u;
+        if (g->kv_pool < min_pool) {
+            fprintf(stderr, "ds4: DS4_QWEN4_KV_POOL_BLOCKS=%u is below the minimum %u for prefill chunk %u\n",
+                    g->kv_pool, min_pool, cap_tokens);
+            ok = false;
+        }
+        g->kv_ik_mask = qwen4_kv_ik_ring_rows(cap_tokens) - 1u;
+        g->kv_sel_host = malloc((size_t)cap_tokens * g->k_blocks * sizeof(int32_t));
+        g->kv_mark = calloc(g->n_block_cap, sizeof(uint32_t));
+        g->kv_list = malloc(((size_t)g->kv_pool + 2u * g->k_blocks + 16u) * sizeof(uint32_t));
+        ok = ok && g->kv_sel_host && g->kv_mark && g->kv_list;
+        if (ok) {
+            g_qwen4_paged_graphs++;
+            fprintf(stderr, "ds4: KV paging on: %u blocks per layer (%.1f MiB pools/layer), ik ring %u rows\n",
+                    g->kv_pool, (double)g->kv_pool * 8192.0 / 1048576.0, g->kv_ik_mask + 1u);
+        }
+    }
     for (uint32_t il = 0; il < DS4_N_LAYER && ok; il++) {
         if (ds4_qwen4_layer_is_linear(il)) {
             if (state_pool && hist_pool) {
@@ -60781,6 +60866,23 @@ private_state:
                 g->snap_lin_state[il] = qwen4_graph_alloc_f32(v_dim * DS4_N_LIN_HEAD_DIM);
                 g->snap_lin_hist[il] = qwen4_graph_alloc_f32((uint64_t)(DS4_N_LIN_CONV - 1u) * conv_dim);
                 ok = g->snap_lin_state[il] && g->snap_lin_hist[il];
+            }
+        } else if (g->kv_pool) {
+            /* E4: K/V pools + block table; the raw indexer keys become a ring */
+            const uint64_t half = (uint64_t)QKVP_TOKENS * kv_dim * 2u;
+            g->layer_k_cache[il] = ds4_gpu_tensor_alloc((uint64_t)g->kv_pool * half);
+            g->layer_v_cache[il] = ds4_gpu_tensor_alloc((uint64_t)g->kv_pool * half);
+            g->layer_ik_cache[il] = qwen4_graph_alloc_f32((uint64_t)(g->kv_ik_mask + 1u) * DS4_N_INDEXER_HEAD_DIM);
+            g->layer_block_key[il] = ds4_gpu_tensor_alloc((uint64_t)g->n_block_cap * DS4_N_INDEXER_HEAD_DIM * 2u);
+            g->kv_tab[il] = ds4_gpu_tensor_alloc((uint64_t)g->n_block_cap * sizeof(int32_t));
+            ok = ok && g->layer_k_cache[il] && g->layer_v_cache[il] && g->layer_ik_cache[il] &&
+                 g->layer_block_key[il] && g->kv_tab[il];
+            if (ok) {
+                g->kvp[il] = qkvp_new(g->kv_pool, g->n_block_cap, half,
+                                      ds4_gpu_tensor_contents(g->layer_k_cache[il]),
+                                      ds4_gpu_tensor_contents(g->layer_v_cache[il]),
+                                      ds4_gpu_tensor_contents(g->kv_tab[il]), il);
+                ok = g->kvp[il] != NULL;
             }
         } else {
             g->layer_k_cache[il] = ds4_gpu_tensor_alloc((uint64_t)ctx_cap * kv_dim * 2u);
@@ -60900,6 +61002,7 @@ static void qwen4_graph_reset(ds4_qwen4_gpu_graph *g) {
     }
     ds4_gpu_tensor_fill_f32(g->ple_hist, 0.0f, (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * DS4_N_EMBD * DS4_N_HC);
     for (uint32_t i = 0; i < DS4_MAX_PLE_NGRAM; i++) g->ple_prev[i] = DS4_PLE_EOS_ID;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) if (g->kvp[il]) qkvp_reset(g->kvp[il]);
     g->pos = 0;
     g->mtp_pos = 0;
     g->mtp_last_rows = 0;
@@ -61164,6 +61267,155 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
     return ok;
 }
 
+
+/* ---- qwen_ios E4: KV paging glue ------------------------------------- */
+static void qwen4_kvp_bind(const ds4_qwen4_gpu_graph *g, uint32_t il) {
+#ifdef DS4_HAS_QWEN4_METAL
+    if (g->kvp[il]) ds4_gpu_qwen4_kv_paging(g->kv_tab[il], g->kv_ik_mask);
+#else
+    (void)g; (void)il;
+#endif
+}
+static void qwen4_kvp_unbind(const ds4_qwen4_gpu_graph *g, uint32_t il) {
+#ifdef DS4_HAS_QWEN4_METAL
+    if (g->kvp[il]) ds4_gpu_qwen4_kv_paging(NULL, 0u);
+#else
+    (void)g; (void)il;
+#endif
+}
+
+/* Wait for the GPU so occupied slots may be replaced; keep encoding after. */
+static bool qwen4_kvp_idle(qwen4_kv_pager *p) {
+    const bool active = ds4_gpu_commands_active() != 0;
+    if (!ds4_gpu_synchronize()) return false;
+    p->stalls++;
+    return !active || ds4_gpu_begin_commands();
+}
+
+/* Blocks b0..b1 resident and pinned; waits for the GPU only if a slot must
+ * be replaced (taking a free slot never needs it). */
+static bool qwen4_kvp_ensure_range(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t b0, uint32_t b1, bool write) {
+    qwen4_kv_pager *p = g->kvp[il];
+    if (!p) return true;
+    if (b1 >= p->n_blocks) b1 = p->n_blocks - 1u;
+    if (b0 > b1) return true;
+    p->epoch++;
+    bool idle = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint32_t n = 0;
+        for (uint32_t b = b0; b <= b1; b++) g->kv_list[n++] = b;
+        const int rc = qkvp_ensure(p, g->kv_list, n, write, idle);
+        if (rc != 0) return rc > 0;
+        if (!qwen4_kvp_idle(p)) return false;
+        idle = true;
+    }
+    return false;
+}
+
+/* Sparse rows [r0, r0 + nr) of a dispatch: same kernel the whole range
+ * would take (mm when the parent sparse range exceeds eight rows). */
+static bool qwen4_kvp_dispatch_rows(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu_tensor *o, ds4_gpu_tensor *q,
+                                    ds4_gpu_tensor *gate, uint32_t r0, uint32_t nr, uint32_t sp0, bool mm) {
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
+    ds4_gpu_tensor *qv = ds4_gpu_tensor_view(q, r0 * q_dim * sizeof(float), nr * q_dim * sizeof(float));
+    ds4_gpu_tensor *gv = ds4_gpu_tensor_view(gate, r0 * q_dim * sizeof(float), nr * q_dim * sizeof(float));
+    ds4_gpu_tensor *ov = ds4_gpu_tensor_view(o, r0 * q_dim * sizeof(float), nr * q_dim * sizeof(float));
+    ds4_gpu_tensor *sv = ds4_gpu_tensor_view(g->sel_tokens, (uint64_t)r0 * g->sel_stride * sizeof(int32_t),
+                                             (uint64_t)nr * g->sel_stride * sizeof(int32_t));
+    ds4_gpu_tensor *nv = ds4_gpu_tensor_view(g->n_sel, (uint64_t)r0 * sizeof(uint32_t), (uint64_t)nr * sizeof(uint32_t));
+    bool ok = qv && gv && ov && sv && nv;
+    if (ok) {
+        ok = mm ? ds4_gpu_qwen4_attn_prefill_tensor(ov, qv, gv, g->layer_k_cache[il], g->layer_v_cache[il], sv, nv,
+                                                    nr, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0 + r0, true,
+                                                    g->sel_stride, scale) != 0
+                : ds4_gpu_qwen4_attn_decode_tensor(ov, qv, gv, g->layer_k_cache[il], g->layer_v_cache[il], sv, nv,
+                                                   NULL, nr, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0 + r0, true,
+                                                   g->sel_stride, scale) != 0;
+    }
+    ds4_gpu_tensor_free(nv); ds4_gpu_tensor_free(sv); ds4_gpu_tensor_free(ov);
+    ds4_gpu_tensor_free(gv); ds4_gpu_tensor_free(qv);
+    return ok;
+}
+
+static bool qwen4_graph_attention_dispatch(ds4_qwen4_gpu_graph *g, uint32_t il,
+        ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *gate,
+        uint32_t rows, uint32_t pos0, bool use_sel, uint32_t parent_rows);
+
+/* Sparse attention with paging.  If every stored block is resident there is
+ * no stall.  Otherwise wait for the GPU, read back the selections and serve
+ * the rows in consecutive groups whose blocks fit in the pool: pin the
+ * group's blocks, read the missing ones (evicting LRU slots), dispatch the
+ * group, and wait again before the next group may evict. */
+static bool qwen4_kvp_sparse(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu_tensor *o, ds4_gpu_tensor *q,
+                             ds4_gpu_tensor *gate, uint32_t n_sparse, uint32_t sp0, uint32_t cT, uint32_t n_blocks) {
+    qwen4_kv_pager *p = g->kvp[il];
+    if (!p || p->n_offline == 0u) return qwen4_graph_attention_dispatch(g, il, o, q, gate, n_sparse, sp0, true, cT);
+    const uint32_t k = g->k_blocks;
+    if (!qwen4_kvp_idle(p) ||
+        !ds4_gpu_tensor_read(g->sel_blocks, 0, g->kv_sel_host, (uint64_t)n_sparse * k * sizeof(int32_t))) return false;
+    const uint32_t limit = p->n_slots - 4u;
+    uint32_t r = 0;
+    while (r < n_sparse) {
+        const uint32_t r0 = r;
+        if (++g->kv_group == 0u) {
+            memset(g->kv_mark, 0, (size_t)g->n_block_cap * sizeof(uint32_t));
+            g->kv_group = 1u;
+        }
+        const uint32_t gid = g->kv_group;
+        uint32_t n = 0;
+        while (r < n_sparse) {
+            const int32_t *sel = g->kv_sel_host + (uint64_t)r * k;
+            const uint32_t tail = (sp0 + r) / QKVP_TOKENS;
+            uint32_t add = g->kv_mark[tail] != gid;
+            for (uint32_t i = 0; i < k; i++) {
+                const int32_t b = sel[i];
+                if (b >= 0 && (uint32_t)b < n_blocks && g->kv_mark[b] != gid) add++;
+            }
+            if (r > r0 && n + add > limit) break;
+            if (g->kv_mark[tail] != gid) { g->kv_mark[tail] = gid; g->kv_list[n++] = tail; }
+            for (uint32_t i = 0; i < k; i++) {
+                const int32_t b = sel[i];
+                if (b >= 0 && (uint32_t)b < n_blocks && g->kv_mark[b] != gid) {
+                    g->kv_mark[b] = gid;
+                    g->kv_list[n++] = (uint32_t)b;
+                }
+            }
+            r++;
+        }
+        const bool last = r >= n_sparse;
+        if (last) {
+            /* look ahead: the next rows' blocks get slots now, so their K/V
+             * writes need no extra stall */
+            for (uint32_t b = (sp0 + n_sparse) / QKVP_TOKENS; b <= (sp0 + n_sparse + 3u) / QKVP_TOKENS; b++) {
+                if (b < p->n_blocks && g->kv_mark[b] != gid) { g->kv_mark[b] = gid; g->kv_list[n++] = b; }
+            }
+        }
+        p->epoch++;
+        if (qkvp_ensure(p, g->kv_list, n, false, true) <= 0) return false;
+        const bool ok = r0 == 0u && last
+            ? qwen4_graph_attention_dispatch(g, il, o, q, gate, n_sparse, sp0, true, cT)
+            : qwen4_kvp_dispatch_rows(g, il, o, q, gate, r0, r - r0, sp0, n_sparse > 8u);
+        if (!ok) return false;
+        if (!last && !qwen4_kvp_idle(p)) return false;
+    }
+    return true;
+}
+
+/* Dense rows read every block up to their position; the pool minimum keeps
+ * all of them resident (nothing is evicted before the sparse boundary). */
+static bool qwen4_kvp_dense_ok(const ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t last_pos) {
+    const qwen4_kv_pager *p = g->kvp[il];
+    if (!p) return true;
+    for (uint32_t b = 0; b <= last_pos / QKVP_TOKENS; b++) {
+        if (p->blk_slot[b] < 0) {
+            fprintf(stderr, "ds4: KV paging: dense block %u of layer %u is not resident\n", b, il);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Internal dense and sparse ranges use the same projection and reduction
  * policies for streamed and resident experts. */
 static bool qwen4_graph_attention_dispatch(ds4_qwen4_gpu_graph *g, uint32_t il,
@@ -61293,6 +61545,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
     const uint32_t ratio = 4u;
     const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint32_t n_dense = qwen4_attention_dense_rows(cpos0, cT, g->k_blocks);
+    if (n_dense > 0 && !qwen4_kvp_dense_ok(g, il, cpos0 + n_dense - 1u)) return false;
     if (n_dense > 0 &&
         !qwen4_graph_attention_dispatch(g, il, o_rows, q_rows, gate_rows, n_dense, cpos0, false, cT)) {
         return false;
@@ -61318,7 +61571,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
         ds4_gpu_qwen4_idx_expand_tensor(g->sel_tokens, g->n_sel, g->sel_blocks, n_sparse, g->k_blocks, ratio,
                                         sp0, g->sel_stride) &&
         (n_sparse != 1u || qwen4_sel_stats_note(g, il, n_blocks_after)) &&
-        qwen4_graph_attention_dispatch(g, il, o, q, gate, n_sparse, sp0, true, cT);
+        qwen4_kvp_sparse(g, il, o, q, gate, n_sparse, sp0, cT, n_blocks_after);
     ds4_gpu_tensor_free(iqn);
     ds4_gpu_tensor_free(o);
     ds4_gpu_tensor_free(gate);
@@ -61326,10 +61579,24 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
     return ok;
 }
 
+static bool qwen4_graph_attention_prepare_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                               const ds4_layer_weights *l, uint32_t il,
+                                               uint32_t pos0, uint32_t T, bool cache_only, bool need_iq);
 /* Cache update shared by single-session projections and preprojected batch rows. */
 static bool qwen4_graph_attention_prepare(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                           const ds4_layer_weights *l, uint32_t il,
                                           uint32_t pos0, uint32_t T, bool cache_only, bool need_iq) {
+    /* E4: the chunk's blocks need slots before its K/V rows are written */
+    if (g->kvp[il] && !qwen4_kvp_ensure_range(g, il, pos0 / QKVP_TOKENS, (pos0 + T - 1u) / QKVP_TOKENS, true))
+        return false;
+    qwen4_kvp_bind(g, il);
+    const bool ok = qwen4_graph_attention_prepare_impl(g, m, l, il, pos0, T, cache_only, need_iq);
+    qwen4_kvp_unbind(g, il);
+    return ok;
+}
+static bool qwen4_graph_attention_prepare_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                               const ds4_layer_weights *l, uint32_t il,
+                                               uint32_t pos0, uint32_t T, bool cache_only, bool need_iq) {
     const uint32_t ratio = 4u;
     const uint32_t last = pos0 + T - 1u;
 #ifdef DS4_HAS_QWEN4_METAL
@@ -61404,8 +61671,17 @@ static bool qwen4_graph_attention_cache(ds4_qwen4_gpu_graph *g, const ds4_model 
     return qwen4_graph_attention_prepare(g, m, l, il, pos0, T, cache_only, need_iq);
 }
 
+static bool qwen4_graph_attention_core_rows_impl(ds4_qwen4_gpu_graph *g,
+                                                  uint32_t il, uint32_t pos0, uint32_t T);
 static bool qwen4_graph_attention_core_rows(ds4_qwen4_gpu_graph *g,
                                              uint32_t il, uint32_t pos0, uint32_t T) {
+    qwen4_kvp_bind(g, il);
+    const bool ok = qwen4_graph_attention_core_rows_impl(g, il, pos0, T);
+    qwen4_kvp_unbind(g, il);
+    return ok;
+}
+static bool qwen4_graph_attention_core_rows_impl(ds4_qwen4_gpu_graph *g,
+                                                  uint32_t il, uint32_t pos0, uint32_t T) {
     const uint32_t ratio = 4u;
     const uint32_t n_blocks_after = (pos0 + T) / ratio;
     const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
@@ -62476,7 +62752,21 @@ static bool qwen4_graph_mtp_cache_cold(ds4_qwen4_gpu_graph *g, const ds4_model *
     ds4_gpu_tensor *cache[] = {g->layer_k_cache[il], g->layer_v_cache[il], g->layer_ik_cache[il]};
     const uint64_t row_bytes[] = {kv_bytes, kv_bytes, ik_bytes};
     bool ok = true;
-    for (uint32_t i = 0; i < 3u && ok; i++) {
+    if (g->kvp[il]) {
+        /* E4: zero the rows where they live: K/V in their pool slots (the
+         * GPU is idle, so slots may be replaced), raw keys in the ring */
+        qwen4_kv_pager *p = g->kvp[il];
+        ok = qwen4_kvp_ensure_range(g, il, idx / QKVP_TOKENS, (idx + T - 1u) / QKVP_TOKENS, true);
+        uint8_t *ikb = ds4_gpu_tensor_contents(g->layer_ik_cache[il]);
+        for (uint32_t r = 0; ok && r < T; r++) {
+            const uint32_t pos = idx + r;
+            const uint64_t row = (uint64_t)p->blk_slot[pos / QKVP_TOKENS] * QKVP_TOKENS + pos % QKVP_TOKENS;
+            memset(p->k_base + row * kv_bytes, 0, kv_bytes);
+            memset(p->v_base + row * kv_bytes, 0, kv_bytes);
+            memset(ikb + (uint64_t)(pos & g->kv_ik_mask) * ik_bytes, 0, ik_bytes);
+        }
+    }
+    for (uint32_t i = 0; i < 3u && ok && !g->kvp[il]; i++) {
         const uint64_t bytes = T * row_bytes[i];
         ds4_gpu_tensor *view = ds4_gpu_tensor_view(cache[i], idx * row_bytes[i], bytes);
         /* IEEE half and float share the all-zero representation. */
@@ -62488,11 +62778,13 @@ static bool qwen4_graph_mtp_cache_cold(ds4_qwen4_gpu_graph *g, const ds4_model *
     if (ok && n_blocks_after > first_block) {
         /* An append may complete a block containing real, retained keys.
          * Re-pool it rather than erasing that part of the existing prefix. */
-        ok = glm_graph_begin_commands_if_needed() &&
-             ds4_gpu_qwen4_idx_block_key_tensor(g->layer_block_key[il], g->layer_ik_cache[il],
+        ok = glm_graph_begin_commands_if_needed();
+        qwen4_kvp_bind(g, il);
+        ok = ok && ds4_gpu_qwen4_idx_block_key_tensor(g->layer_block_key[il], g->layer_ik_cache[il],
                  g->pos3, m->map, m->size, w->layer[il].indexer_k_norm->abs_offset,
                  first_block, n_blocks_after - first_block, 4u, DS4_N_INDEXER_HEAD_DIM,
                  DS4_N_ROT, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS);
+        qwen4_kvp_unbind(g, il);
     }
     if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
     g->mtp_last_rows = 0;
@@ -66220,6 +66512,107 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
     return bytes;
 }
 
+/* qwen_ios E4: a paged layer's payload keeps the KV-in-RAM layout (all K
+ * rows, all V rows, raw indexer keys, block keys).  K/V go through the
+ * layer file in chunks of QKVP_IO_BLOCKS blocks using the 8 MiB I/O buffer;
+ * raw keys older than the ring are written as zeros (only the block being
+ * completed ever re-reads them). */
+#define QKVP_IO_BLOCKS 512u
+static int qwen4_kvp_payload_write(FILE *fp, ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t n,
+                                   uint8_t *buf, char *err, size_t errlen) {
+    qwen4_kv_pager *p = g->kvp[il];
+    const uint64_t half = p->half_bytes, row = half / QKVP_TOKENS;
+    if (!qkvp_flush(p)) { payload_set_err(err, errlen, "KV paging flush failed"); return 1; }
+    const uint32_t nb = (n + QKVP_TOKENS - 1u) / QKVP_TOKENS;
+    uint8_t *blk = buf, *out = buf + (uint64_t)QKVP_IO_BLOCKS * 2u * half;
+    for (int part = 0; part < 2; part++) {
+        for (uint32_t b0 = 0; b0 < nb; b0 += QKVP_IO_BLOCKS) {
+            const uint32_t cnt = nb - b0 < QKVP_IO_BLOCKS ? nb - b0 : QKVP_IO_BLOCKS;
+            /* after the flush every block below nb is stored in the file */
+            const ssize_t want = (ssize_t)((uint64_t)cnt * 2u * half);
+            if (pread(p->fd, blk, (size_t)want, (off_t)b0 * (off_t)(2u * half)) != want) {
+                payload_set_err(err, errlen, "KV paging read failed during snapshot");
+                return 1;
+            }
+            for (uint32_t i = 0; i < cnt; i++)
+                memcpy(out + (uint64_t)i * half, blk + (uint64_t)i * 2u * half + (part ? half : 0u), half);
+            const uint64_t rows = (uint64_t)b0 * QKVP_TOKENS + (uint64_t)cnt * QKVP_TOKENS > n
+                ? n - (uint64_t)b0 * QKVP_TOKENS : (uint64_t)cnt * QKVP_TOKENS;
+            if (payload_write_bytes(fp, out, rows * row, err, errlen) != 0) return 1;
+        }
+    }
+    const uint64_t ik_row = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    const uint32_t ring = g->kv_ik_mask + 1u, lo = n > ring ? n - ring : 0u;
+    const uint8_t *ikb = ds4_gpu_tensor_contents(g->layer_ik_cache[il]);
+    memset(out, 0, (uint64_t)QKVP_IO_BLOCKS * QKVP_TOKENS * ik_row > 4u << 20 ? 4u << 20 : (uint64_t)QKVP_IO_BLOCKS * QKVP_TOKENS * ik_row);
+    for (uint32_t r = 0; r < n; ) {
+        if (r < lo) {
+            const uint32_t k = lo - r < 2048u ? lo - r : 2048u;
+            if (payload_write_bytes(fp, out, (uint64_t)k * ik_row, err, errlen) != 0) return 1;
+            r += k;
+        } else {
+            if (payload_write_bytes(fp, ikb + (uint64_t)(r & g->kv_ik_mask) * ik_row, ik_row, err, errlen) != 0) return 1;
+            r++;
+        }
+    }
+    return 0;
+}
+
+static int qwen4_kvp_payload_read(FILE *fp, ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t n,
+                                  uint8_t *buf, uint64_t *remaining, char *err, size_t errlen) {
+    qwen4_kv_pager *p = g->kvp[il];
+    const uint64_t half = p->half_bytes, row = half / QKVP_TOKENS;
+    qkvp_reset(p);
+    const uint32_t nb = (n + QKVP_TOKENS - 1u) / QKVP_TOKENS;
+    const off_t scratch = (off_t)p->n_blocks * (off_t)(2u * half);   /* K rows staged past the block area */
+    uint8_t *a = buf, *bb = buf + (uint64_t)QKVP_IO_BLOCKS * half, *blk = buf + (uint64_t)QKVP_IO_BLOCKS * 2u * half;
+    for (uint32_t b0 = 0; b0 < nb; b0 += QKVP_IO_BLOCKS) {
+        const uint32_t cnt = nb - b0 < QKVP_IO_BLOCKS ? nb - b0 : QKVP_IO_BLOCKS;
+        const uint64_t rows = (uint64_t)(b0 + cnt) * QKVP_TOKENS > n ? n - (uint64_t)b0 * QKVP_TOKENS : (uint64_t)cnt * QKVP_TOKENS;
+        memset(a, 0, (uint64_t)cnt * half);
+        if (payload_read_bytes(fp, a, rows * row, remaining, err, errlen) != 0) return 1;
+        if (pwrite(p->fd, a, (uint64_t)cnt * half, scratch + (off_t)b0 * (off_t)half) != (ssize_t)((uint64_t)cnt * half)) {
+            payload_set_err(err, errlen, "KV paging write failed during restore");
+            return 1;
+        }
+    }
+    for (uint32_t b0 = 0; b0 < nb; b0 += QKVP_IO_BLOCKS) {
+        const uint32_t cnt = nb - b0 < QKVP_IO_BLOCKS ? nb - b0 : QKVP_IO_BLOCKS;
+        const uint64_t rows = (uint64_t)(b0 + cnt) * QKVP_TOKENS > n ? n - (uint64_t)b0 * QKVP_TOKENS : (uint64_t)cnt * QKVP_TOKENS;
+        memset(bb, 0, (uint64_t)cnt * half);
+        if (payload_read_bytes(fp, bb, rows * row, remaining, err, errlen) != 0) return 1;
+        if (pread(p->fd, a, (uint64_t)cnt * half, scratch + (off_t)b0 * (off_t)half) != (ssize_t)((uint64_t)cnt * half)) {
+            payload_set_err(err, errlen, "KV paging read failed during restore");
+            return 1;
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
+            memcpy(blk + (uint64_t)i * 2u * half, a + (uint64_t)i * half, half);
+            memcpy(blk + (uint64_t)i * 2u * half + half, bb + (uint64_t)i * half, half);
+            p->blk_state[b0 + i] = QKVP_DISK;
+        }
+        if (pwrite(p->fd, blk, (uint64_t)cnt * 2u * half, (off_t)b0 * (off_t)(2u * half)) != (ssize_t)((uint64_t)cnt * 2u * half)) {
+            payload_set_err(err, errlen, "KV paging write failed during restore");
+            return 1;
+        }
+        p->n_offline += cnt;
+    }
+    if (ftruncate(p->fd, (off_t)nb * (off_t)(2u * half)) != 0) { /* the scratch tail is only wasted space */ }
+    const uint64_t ik_row = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    const uint32_t ring = g->kv_ik_mask + 1u, lo = n > ring ? n - ring : 0u;
+    uint8_t *ikb = ds4_gpu_tensor_contents(g->layer_ik_cache[il]);
+    for (uint32_t r = 0; r < n; ) {
+        if (r < lo) {
+            const uint32_t k = lo - r < 2048u ? lo - r : 2048u;
+            if (payload_read_bytes(fp, a, (uint64_t)k * ik_row, remaining, err, errlen) != 0) return 1;
+            r += k;
+        } else {
+            if (payload_read_bytes(fp, ikb + (uint64_t)(r & g->kv_ik_mask) * ik_row, ik_row, remaining, err, errlen) != 0) return 1;
+            r++;
+        }
+    }
+    return 0;
+}
+
 static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (!s->qwen4_graph_ready || s->qwen4_rewound ||
         s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
@@ -66282,12 +66675,16 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
             }
         } else {
             const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+            if (g->kvp[il]) {
+                rc = qwen4_kvp_payload_write(fp, g, il, n, buf, err, errlen);
+            } else {
             rc = payload_write_tensor_span(fp, g->layer_k_cache[il], 0, qwen4_payload_kv_bytes(n),
                                            buf, DS4_SESSION_IO_CHUNK, err, errlen);
             if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_v_cache[il], 0, qwen4_payload_kv_bytes(n),
                                                         buf, DS4_SESSION_IO_CHUNK, err, errlen);
             if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_ik_cache[il], 0, qwen4_payload_ik_bytes(n),
                                                         buf, DS4_SESSION_IO_CHUNK, err, errlen);
+            }
             if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_block_key[il], 0, qwen4_payload_block_key_bytes(n),
                                                         buf, DS4_SESSION_IO_CHUNK, err, errlen);
         }
@@ -66384,12 +66781,16 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
             }
         } else {
             const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+            if (g->kvp[il]) {
+                rc = qwen4_kvp_payload_read(fp, g, il, n, buf, remaining, err, errlen);
+            } else {
             rc = payload_read_tensor_span(fp, g->layer_k_cache[il], 0, qwen4_payload_kv_bytes(n),
                                           buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
             if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_v_cache[il], 0, qwen4_payload_kv_bytes(n),
                                                        buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
             if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_ik_cache[il], 0, qwen4_payload_ik_bytes(n),
                                                        buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+            }
             if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_block_key[il], 0, qwen4_payload_block_key_bytes(n),
                                                        buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
         }
@@ -83150,7 +83551,9 @@ static bool qwen4_batch_attention(int count, ds4_qwen4_gpu_graph *rowg,
               qwen4_gemv(g->vp, m, l->attn_v, g->mixed, T) &&
               qwen4_gemv(g->iq, m, l->indexer_q_proj, g->mixed, T) &&
               qwen4_gemv(g->ik, m, l->indexer_k_proj, g->mixed, T);
-    const bool rows_path = getenv("DS4_QWEN4_NO_BATCH_ATTN") == NULL &&
+    /* E4: the rows kernels address each session's caches directly, without
+     * a block table; paged sessions take the per-row path below */
+    const bool rows_path = g_qwen4_paged_graphs == 0u && getenv("DS4_QWEN4_NO_BATCH_ATTN") == NULL &&
                            getenv("DS4_QWEN4_NO_IDX_SELECT") == NULL &&
                            (DS4_N_HEAD_DIM == 128u || DS4_N_HEAD_DIM == 256u);
     if (ok && rows_path) return qwen4_batch_attention_rows(count, rowg, g, m, l, il) &&

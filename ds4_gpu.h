@@ -3717,6 +3717,9 @@ int ds4_gpu_qwen4_router_topk_tensor(
 /* Rotary table for the Qwen3.8 kernels: n_pairs inverse frequencies and the
  * cos/sin magnitude scale (YaRN); NULL restores plain rope from the base. */
 void ds4_gpu_qwen4_set_rope(const float *freq, uint32_t n_pairs, float mscale);
+/* qwen_ios E4: route the following Qwen attention dispatches through a KV
+ * block table and an indexer-key ring (NULL: off).  Metal only. */
+void ds4_gpu_qwen4_kv_paging(const ds4_gpu_tensor *block_table, uint32_t ik_mask);
 int ds4_gpu_qwen4_attn_prep_tensor(
         ds4_gpu_tensor *q_out, ds4_gpu_tensor *gate_out, ds4_gpu_tensor *k_cache, ds4_gpu_tensor *v_cache,
         ds4_gpu_tensor *iq_out, ds4_gpu_tensor *ik_cache,

@@ -1377,6 +1377,17 @@ static inline void qwen4_rope_neox(thread float *x, uint n_rot, uint4 p3, consta
     }
 }
 
+/* qwen_ios E4 (KV paging): with paging on, K/V rows live in a per-layer
+ * pool of 4-token slots and tab maps a logical block to its slot; the raw
+ * indexer keys live in a ring of ik_mask + 1 rows.  Off (paged false,
+ * ik_mask 0) both are the identity. */
+static inline uint64_t qwen4_kv_row(uint p, device const int32_t *tab, bool paged) {
+    return paged ? ((uint64_t)(uint)tab[p >> 2] << 2) | (uint64_t)(p & 3u) : (uint64_t)p;
+}
+static inline uint64_t qwen4_ik_row(uint p, uint ik_mask) {
+    return ik_mask ? (uint64_t)(p & ik_mask) : (uint64_t)p;
+}
+
 /* One row of a decode batch for the *_rows attention kernels.  The caches
  * stay per session, so a row reaches its own through GPU addresses instead
  * of bound buffers; its transients are row r of the batch arena. */
@@ -1403,7 +1414,8 @@ static inline void qwen4_attn_prep_slot(
         device const float *iq, device const float *ik,
         device const float *g_q, device const float *g_k, device const float *g_iq,
         device float *q_out, device float *gate_out, device half *k_cache, device half *v_cache,
-        device float *iq_out, device float *ik_cache, threadgroup float *row, ushort tiisg) {
+        device float *iq_out, device float *ik_cache, threadgroup float *row, ushort tiisg,
+        device const int32_t *kv_tab) {
     const uint H = args.n_head, Hkv = args.n_head_kv, D = args.head_dim;
     const uint Hi = args.n_idx_head, Di = args.idx_dim;
     float v[8];   /* D/32 <= 8 */
@@ -1452,8 +1464,9 @@ static inline void qwen4_attn_prep_slot(
             for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        device half *dk = k_cache + ((uint64_t)pos * Hkv + h) * D;
-        device half *dv = v_cache + ((uint64_t)pos * Hkv + h) * D;
+        const uint64_t kvr = qwen4_kv_row(pos, kv_tab, args.pad0 != 0u);
+        device half *dk = k_cache + (kvr * Hkv + h) * D;
+        device half *dv = v_cache + (kvr * Hkv + h) * D;
         for (uint i = 0; i < npt; i++) {
             dk[tiisg * npt + i] = (half)row[tiisg * npt + i];
             dv[tiisg * npt + i] = (half)vs[tiisg * npt + i];
@@ -1484,7 +1497,7 @@ static inline void qwen4_attn_prep_slot(
     {
         const uint npt = Di / 32;
         device const float *src = ik + (uint64_t)tok * Di;
-        device float *dst = ik_cache + (uint64_t)pos * Di;
+        device float *dst = ik_cache + qwen4_ik_row(pos, args.pad0) * Di;
         for (uint i = 0; i < npt; i++) dst[tiisg * npt + i] = src[tiisg * npt + i];
     }
 }
@@ -1501,6 +1514,7 @@ kernel void kernel_qwen4_attn_cache_prep(
         device half *v_cache,
         device float *ik_cache,
         device const uint4 *pos3,
+        device const int32_t *kv_tab,
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
     const uint slot = tgpig.x, tok = tgpig.y;
@@ -1529,8 +1543,9 @@ kernel void kernel_qwen4_attn_cache_prep(
             for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        device half *dk = k_cache + ((uint64_t)pos * Hkv + h) * D;
-        device half *dv = v_cache + ((uint64_t)pos * Hkv + h) * D;
+        const uint64_t kvr = qwen4_kv_row(pos, kv_tab, args.pad0 != 0u);
+        device half *dk = k_cache + (kvr * Hkv + h) * D;
+        device half *dv = v_cache + (kvr * Hkv + h) * D;
         for (uint i = 0; i < npt; i++) {
             dk[tiisg * npt + i] = (half)row[tiisg * npt + i];
             dv[tiisg * npt + i] = (half)vs[tiisg * npt + i];
@@ -1539,7 +1554,7 @@ kernel void kernel_qwen4_attn_cache_prep(
     }
     const uint npt = Di / 32;
     device const float *src = ik + (uint64_t)tok * Di;
-    device float *dst = ik_cache + (uint64_t)pos * Di;
+    device float *dst = ik_cache + qwen4_ik_row(pos, args.pad0) * Di;
     for (uint i = 0; i < npt; i++) dst[tiisg * npt + i] = src[tiisg * npt + i];
 }
 
@@ -1560,6 +1575,7 @@ kernel void kernel_qwen4_attn_prep(
         device float       *iq_out,    /* [T][Hi*Di] */
         device float       *ik_cache,  /* [cap][Di] raw */
         device const uint4 *pos3,      /* [cap] rope positions (t, h, w) */
+        device const int32_t *kv_tab,  /* E4: [n_block_cap] block -> pool slot (paged only) */
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
 
@@ -1569,7 +1585,7 @@ kernel void kernel_qwen4_attn_prep(
     const uint pos = args.pos0 + tok;
     threadgroup float row[576];
     qwen4_attn_prep_slot(args, slot, tok, pos, pos3[pos], qg, kproj, vproj, iq, ik, g_q, g_k, g_iq,
-                         q_out, gate_out, k_cache, v_cache, iq_out, ik_cache, row, tiisg);
+                         q_out, gate_out, k_cache, v_cache, iq_out, ik_cache, row, tiisg, kv_tab);
 }
 
 /* The same per (row, head) work for a decode batch: row r's projections and
@@ -1598,7 +1614,7 @@ kernel void kernel_qwen4_attn_prep_rows(
     qwen4_attn_prep_slot(args, tgpig.x, r, e.pos, reinterpret_cast<device const uint4 *>(e.pos3)[e.pos],
                          qg, kproj, vproj, iq, ik, g_q, g_k, g_iq, q_out, gate_out,
                          reinterpret_cast<device half *>(e.k_cache), reinterpret_cast<device half *>(e.v_cache),
-                         iq_out, reinterpret_cast<device float *>(e.ik_cache), row, tiisg);
+                         iq_out, reinterpret_cast<device float *>(e.ik_cache), row, tiisg, nullptr);
 }
 
 struct ds4_metal_args_qwen4_idx_block {
@@ -1626,7 +1642,8 @@ static inline void qwen4_idx_block_key_one(
     float tmp[64];
     for (uint i = 0; i < npt; i++) {
         float acc = 0.0f;
-        for (uint t = 0; t < args.ratio; t++) acc += ik_cache[((uint64_t)b * args.ratio + t) * Di + tiisg * npt + i];
+        for (uint t = 0; t < args.ratio; t++)
+            acc += ik_cache[qwen4_ik_row(b * args.ratio + t, args.pad0) * Di + tiisg * npt + i];
         v[i] = acc / (float)args.ratio;
     }
     float ss = 0.0f;
@@ -2276,7 +2293,8 @@ static inline void qwen4_attn_decode_tile(
         uint n, uint n_splits, uint keys_per_split, uint part_splits, bool use_sel,
         device const float *q, device const float *gate,
         device const half *k_cache, device const half *v_cache, device const int32_t *sel,
-        device float *out, device float *part, ushort sgitg, ushort tiisg) {
+        device float *out, device float *part, ushort sgitg, ushort tiisg,
+        device const int32_t *kv_tab = nullptr) {
     const uint H = args.n_head, Hkv = args.n_head_kv;
     constexpr uint D = NPT * 32;
     const uint group = H / Hkv;
@@ -2302,8 +2320,9 @@ static inline void qwen4_attn_decode_tile(
     }
     for (uint idx = k0; idx < k1; idx++) {
         const uint p = use_sel ? (uint)sel[idx] : idx;
-        device const half *kr = k_cache + ((uint64_t)p * Hkv + kvh) * D + tiisg * NPT;
-        device const half *vr = v_cache + ((uint64_t)p * Hkv + kvh) * D + tiisg * NPT;
+        const uint64_t pr = qwen4_kv_row(p, kv_tab, args.pad0 != 0u);
+        device const half *kr = k_cache + (pr * Hkv + kvh) * D + tiisg * NPT;
+        device const half *vr = v_cache + (pr * Hkv + kvh) * D + tiisg * NPT;
         float kv[NPT], vv[NPT];
 #pragma unroll
         for (uint i = 0; i < NPT; i++) { kv[i] = (float)kr[i]; vv[i] = (float)vr[i]; }
@@ -2354,6 +2373,7 @@ kernel void kernel_qwen4_attn_decode(
         device const uint32_t *n_sel,     /* [T] */
         device float         *out,        /* [T][H*D] */
         device float         *part,       /* [T][Hkv][n_splits][group][2+D] */
+        device const int32_t *kv_tab,     /* E4: block -> pool slot (paged only) */
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
@@ -2364,7 +2384,7 @@ kernel void kernel_qwen4_attn_decode(
     const uint n = args.use_sel ? n_sel[tok] : args.pos0 + tok + 1;
     qwen4_attn_decode_tile<NPT>(args, split, kvh, tok, n, args.n_splits, args.keys_per_split, args.n_splits,
                                 args.use_sel != 0, q, gate, k_cache, v_cache,
-                                sel_tokens + (uint64_t)tok * args.sel_stride, out, part, sgitg, tiisg);
+                                sel_tokens + (uint64_t)tok * args.sel_stride, out, part, sgitg, tiisg, kv_tab);
 }
 
 /* The split count and width the host picks for one row from its key count
@@ -2549,7 +2569,7 @@ QWEN4_ATTN_ROWS_INSTANCE(4)
 template [[host_name("kernel_qwen4_attn_decode_npt" #NPT_)]] \
 kernel void kernel_qwen4_attn_decode<NPT_>(constant ds4_metal_args_qwen4_attn_decode &, device const float *, \
         device const float *, device const half *, device const half *, device const int32_t *, device const uint32_t *, \
-        device float *, device float *, uint3, ushort, ushort); \
+        device float *, device float *, device const int32_t *, uint3, ushort, ushort); \
 template [[host_name("kernel_qwen4_attn_merge_npt" #NPT_)]] \
 kernel void kernel_qwen4_attn_merge<NPT_>(constant ds4_metal_args_qwen4_attn_decode &, device const float *, \
         device const float *, device float *, uint3, ushort);
@@ -2576,6 +2596,7 @@ kernel void kernel_qwen4_attn_mm(
         device const int32_t *sel_tokens, /* [T][sel_stride] */
         device const uint32_t *n_sel,     /* [T] */
         device float         *out,        /* [T][H*D] */
+        device const int32_t *kv_tab,     /* E4: block -> pool slot (paged only) */
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
@@ -2623,7 +2644,7 @@ kernel void kernel_qwen4_attn_mm(
         {   /* 16 rows of K and V, 64 bytes per thread each */
             const uint key = tid >> 3, seg = tid & 7u;
             const int p = kpos[key];
-            const uint64_t row = ((uint64_t)max(p, 0) * Hkv + kvh) * D;
+            const uint64_t row = ((p >= 0 ? qwen4_kv_row((uint)p, kv_tab, args.pad0 != 0u) : 0u) * Hkv + kvh) * D;
             device const uint4 *kr = (device const uint4 *)(k_cache + row) + seg * 4;
             device const uint4 *vr = (device const uint4 *)(v_cache + row) + seg * 4;
             threadgroup uint4 *kd = (threadgroup uint4 *)(Ks + key * D) + seg * 4;
