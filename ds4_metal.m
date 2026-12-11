@@ -52438,6 +52438,8 @@ int ds4_gpu_qwen4_attn_cache_prep_tensor(
         if (b[i].off % alignment) return 0;
         for (uint32_t o = 4u; o <= 6u; o++) {
             if (i == o || b[i].buf != b[o].buf) continue;
+            /* E4: paged K and V rows interleave in one pool and never overlap */
+            if (g_qwen4_kv_tab && ((i == 4u && o == 5u) || (i == 5u && o == 4u))) continue;
             const uint64_t a = b[i].off, z = b[o].off;
             if (a <= z ? z - a < sizes[i] : a - z < sizes[o]) return 0;
         }
