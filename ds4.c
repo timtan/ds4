@@ -1394,6 +1394,10 @@ static const uint64_t iq2xxs_grid[256] = {
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 };
 
+/* qwen_ios patch: IQ3_XXS codebook (Qwen4 routed experts). */
+#include "ds4_iq_grids.inc"
+
+
 static int8_t iq2xxs_signed_grid[256][128][8];
 static int8_t iq2xxs_signs[128][8];
 static pthread_once_t iq2xxs_signed_grid_once = PTHREAD_ONCE_INIT;
@@ -2511,6 +2515,7 @@ enum {
     DS4_TENSOR_Q6_K     = 14,
     DS4_TENSOR_Q8_K     = 15,
     DS4_TENSOR_IQ2_XXS  = 16,
+    DS4_TENSOR_IQ3_XXS  = 18,   /* qwen_ios patch: Qwen4 routed experts only */
     DS4_TENSOR_I8       = 24,
     DS4_TENSOR_I32      = 26,
     DS4_TENSOR_BF16     = 30,
@@ -5299,6 +5304,7 @@ static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
     case DS4_TENSOR_BF16:    return sizeof(uint16_t);
     case DS4_TENSOR_Q8_0:    return 34;
     case DS4_TENSOR_IQ2_XXS: return sizeof(block_iq2_xxs);
+    case DS4_TENSOR_IQ3_XXS: return 98;
     case DS4_TENSOR_Q2_K:    return sizeof(block_q2_K);
     case DS4_TENSOR_Q4_K:    return sizeof(block_q4_K);
     case DS4_TENSOR_Q5_K:    return sizeof(block_q5_K);
@@ -5793,7 +5799,7 @@ static void tensor_expect_qwen4_dense_layout(
 static void tensor_expect_qwen4_expert_layout(
         const ds4_tensor *t, uint64_t d0, uint64_t d1, uint64_t d2) {
     if (!t) ds4_die("internal error: missing tensor while validating layout");
-    if (!tensor_is_routed_expert_type(t->type) &&
+    if (!tensor_is_routed_expert_type(t->type) && t->type != DS4_TENSOR_IQ3_XXS &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
         t->type != DS4_TENSOR_Q4_0 && t->type != DS4_TENSOR_BF16) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
@@ -60440,13 +60446,14 @@ static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
 /* expert types the tiled prefill GEMM stages (kernel_qwen4_moe_mm_*) */
 static bool qwen4_expert_type_has_mm(uint32_t type) {
     return type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_MXFP4 || type == DS4_TENSOR_Q4_K ||
-           type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS;
+           type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS || type == DS4_TENSOR_IQ3_XXS;
 }
 
 static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_MXFP4 || t->type == DS4_TENSOR_Q4_0 ||
                  t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_F32 ||
-                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q2_K || t->type == DS4_TENSOR_IQ2_XXS) &&
+                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q2_K || t->type == DS4_TENSOR_IQ2_XXS ||
+                   t->type == DS4_TENSOR_IQ3_XXS) &&
                   (t->dim[0] % 256u) == 0));
 }
 
@@ -60507,7 +60514,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         if (!qwen4_graph_expert_ok(l->ffn_gate_exps) || !qwen4_graph_expert_ok(l->ffn_up_exps) ||
             !qwen4_graph_expert_ok(l->ffn_down_exps)) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported routed expert type in layer %u "
-                    "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, f16, f32)\n", il);
+                    "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, iq3_xxs, f16, f32)\n", il);
             return false;
         }
     }
@@ -70729,6 +70736,33 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
                     const uint32_t signs = ksigns_iq2xs[(aux_s >> (7u * j)) & 127u];
                     for (uint32_t i = 0; i < 8u; i++) {
                         out[b * 256u + ib32 * 32u + j * 8u + i] = dl * (float)grid[i] * (((signs >> i) & 1u) ? -1.0f : 1.0f);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case DS4_TENSOR_IQ3_XXS: {
+        /* qwen_ios patch: llama.cpp dequantize_row_iq3_xxs */
+        const uint64_t blocks = n / 256u;
+        const uint8_t *p = (const uint8_t *)tensor_data(m, t) + row * blocks * 98u;
+        for (uint64_t b = 0; b < blocks; b++, p += 98u) {
+            uint16_t dh;
+            memcpy(&dh, p, 2);
+            const float d = f16_to_f32(dh);
+            const uint8_t *qs = p + 2;
+            for (uint32_t ib32 = 0; ib32 < 8u; ib32++) {
+                uint32_t aux;
+                memcpy(&aux, p + 66 + 4u * ib32, 4);
+                const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                for (uint32_t l = 0; l < 4u; l++) {
+                    const uint32_t signs = ksigns_iq2xs[(aux >> (7u * l)) & 127u];
+                    const uint8_t *g1 = (const uint8_t *)(ds4_iq3xxs_grid + qs[8u * ib32 + 2u * l]);
+                    const uint8_t *g2 = (const uint8_t *)(ds4_iq3xxs_grid + qs[8u * ib32 + 2u * l + 1u]);
+                    float *o = out + b * 256u + ib32 * 32u + l * 8u;
+                    for (uint32_t i = 0; i < 4u; i++) {
+                        o[i] = db * (float)g1[i] * (((signs >> i) & 1u) ? -1.0f : 1.0f);
+                        o[4 + i] = db * (float)g2[i] * (((signs >> (i + 4u)) & 1u) ? -1.0f : 1.0f);
                     }
                 }
             }
