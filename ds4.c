@@ -1408,6 +1408,10 @@ static const uint64_t iq2xxs_grid[256] = {
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 };
 
+/* qwen_ios patch: IQ3_XXS codebook (Qwen4 routed experts). */
+#include "ds4_iq_grids.inc"
+
+
 static int8_t iq2xxs_signed_grid[256][128][8];
 static int8_t iq2xxs_signs[128][8];
 static pthread_once_t iq2xxs_signed_grid_once = PTHREAD_ONCE_INIT;
@@ -2525,6 +2529,7 @@ enum {
     DS4_TENSOR_Q6_K     = 14,
     DS4_TENSOR_Q8_K     = 15,
     DS4_TENSOR_IQ2_XXS  = 16,
+    DS4_TENSOR_IQ3_XXS  = 18,   /* qwen_ios patch: Qwen4 routed experts only */
     DS4_TENSOR_I8       = 24,
     DS4_TENSOR_I32      = 26,
     DS4_TENSOR_BF16     = 30,
@@ -5313,6 +5318,7 @@ static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
     case DS4_TENSOR_BF16:    return sizeof(uint16_t);
     case DS4_TENSOR_Q8_0:    return 34;
     case DS4_TENSOR_IQ2_XXS: return sizeof(block_iq2_xxs);
+    case DS4_TENSOR_IQ3_XXS: return 98;
     case DS4_TENSOR_Q2_K:    return sizeof(block_q2_K);
     case DS4_TENSOR_Q4_K:    return sizeof(block_q4_K);
     case DS4_TENSOR_Q5_K:    return sizeof(block_q5_K);
@@ -5442,6 +5448,9 @@ static bool ds4_streaming_routed_expert_bytes(
 
 enum { DS4_STREAMING_PREFILL_HEADROOM_LAYERS = 2 };
 
+static bool ds4_expert_classes_enabled(void);
+static bool ds4_expert_layer_in_classes(const ds4_weights *w, uint32_t il);
+
 static bool ds4_streaming_cacheable_expert_count(
         const ds4_weights *weights,
         uint64_t          *experts_out,
@@ -5460,7 +5469,8 @@ static bool ds4_streaming_cacheable_expert_count(
                                                  &per_expert_bytes)) {
             continue;
         }
-        if (per_expert_bytes == slab_bytes) layers++;
+        if (per_expert_bytes == slab_bytes ||
+            (ds4_expert_classes_enabled() && ds4_expert_layer_in_classes(weights, il))) layers++;
     }
 
     if (layers == 0 ||
@@ -5503,6 +5513,56 @@ static bool ds4_streaming_prefill_headroom_bytes(
     return true;
 }
 
+/* qwen_ios patch (C7): expert-cache size classes for Qwen4 SSD streaming.
+ * Up to three per-expert (gate, down) byte sizes, most common first; every
+ * layer whose size is one of them is served by the cache.  Other models and
+ * DS4_STREAM_EXPERT_SINGLE_CLASS=1 keep the single dominant class. */
+enum { DS4_EXPERT_MAX_CLASSES = 3 };
+typedef struct {
+    uint32_t n;
+    uint64_t gate[DS4_EXPERT_MAX_CLASSES], down[DS4_EXPERT_MAX_CLASSES];
+    uint32_t layers[DS4_EXPERT_MAX_CLASSES];
+} ds4_expert_classes;
+
+static bool ds4_expert_classes_enabled(void) {
+    return ds4_model_is_qwen4() && getenv("DS4_STREAM_EXPERT_SINGLE_CLASS") == NULL;
+}
+
+static uint32_t ds4_expert_classes_of(const ds4_weights *w, ds4_expert_classes *out) {
+    ds4_expert_classes all = {0};
+    uint64_t g[DS4_MAX_LAYER], d[DS4_MAX_LAYER];
+    uint32_t cnt[DS4_MAX_LAYER], n = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        uint64_t gb = 0, db = 0;
+        if (!streaming_layer_gate_down_expert_bytes(&w->layer[il], &gb, &db)) continue;
+        uint32_t k = 0;
+        while (k < n && !(g[k] == gb && d[k] == db)) k++;
+        if (k == n) { g[n] = gb; d[n] = db; cnt[n] = 0; n++; }
+        cnt[k]++;
+    }
+    /* most layers first; ties keep the earliest layer's size */
+    for (uint32_t c = 0; c < DS4_EXPERT_MAX_CLASSES && c < n; c++) {
+        uint32_t best = UINT32_MAX;
+        for (uint32_t k = 0; k < n; k++) {
+            bool taken = false;
+            for (uint32_t j = 0; j < all.n; j++) taken |= all.gate[j] == g[k] && all.down[j] == d[k];
+            if (!taken && (best == UINT32_MAX || cnt[k] > cnt[best])) best = k;
+        }
+        all.gate[all.n] = g[best]; all.down[all.n] = d[best]; all.layers[all.n] = cnt[best]; all.n++;
+    }
+    if (out) *out = all;
+    return all.n;
+}
+
+static bool ds4_expert_layer_in_classes(const ds4_weights *w, uint32_t il) {
+    ds4_expert_classes c;
+    uint64_t gb = 0, db = 0;
+    if (!streaming_layer_gate_down_expert_bytes(&w->layer[il], &gb, &db)) return false;
+    ds4_expert_classes_of(w, &c);
+    for (uint32_t k = 0; k < c.n; k++) if (c.gate[k] == gb && c.down[k] == db) return true;
+    return false;
+}
+
 /*
  * Mixed-precision ("boosted") GGUFs upcast a few layers' routed experts to a
  * bigger quant (e.g. Q4_K among IQ2 layers). The streaming expert cache is a
@@ -5520,6 +5580,7 @@ static DS4_MAYBE_UNUSED bool weights_streaming_layer_experts_uniform(
     const ds4_layer_weights *l = &w->layer[il];
     if (!streaming_layer_routed_expert_bytes(l, &bytes)) return true;
     if (!ds4_streaming_routed_expert_bytes(w, &base)) return true;
+    if (bytes != base && ds4_expert_classes_enabled()) return ds4_expert_layer_in_classes(w, il);
     return bytes == base;
 }
 
@@ -5787,17 +5848,18 @@ static bool weights_qwen4_layer_has_required(const ds4_layer_weights *l, uint32_
     return true;
 }
 
-/* Dense Qwen projections: Q8_0, F16 or F32, plus BF16 and Q4_0 from the upstream GGUF. */
+/* Dense Qwen projections: Q8_0, F16 or F32, plus BF16 and Q4_0 from the upstream GGUF.
+ * qwen_ios patch (C5): also Q4_K (same bytes as Q4_0, lower error). */
 static bool tensor_type_is_qwen4_dense(uint32_t type) {
     return type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 ||
-           type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q4_0;
+           type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q4_0 || type == DS4_TENSOR_Q4_K;
 }
 
 static void tensor_expect_qwen4_dense_layout(
         const ds4_tensor *t, uint32_t ndim, uint64_t d0, uint64_t d1, uint64_t d2) {
     if (!t) ds4_die("internal error: missing tensor while validating layout");
     if (!tensor_type_is_qwen4_dense(t->type)) {
-        fprintf(stderr, "ds4: tensor %.*s has type %u, expected Q8_0, Q4_0, F16, BF16 or F32\n",
+        fprintf(stderr, "ds4: tensor %.*s has type %u, expected Q8_0, Q4_0, Q4_K, F16, BF16 or F32\n",
                 (int)t->name.len, t->name.ptr, t->type);
         exit(1);
     }
@@ -5807,7 +5869,7 @@ static void tensor_expect_qwen4_dense_layout(
 static void tensor_expect_qwen4_expert_layout(
         const ds4_tensor *t, uint64_t d0, uint64_t d1, uint64_t d2) {
     if (!t) ds4_die("internal error: missing tensor while validating layout");
-    if (!tensor_is_routed_expert_type(t->type) &&
+    if (!tensor_is_routed_expert_type(t->type) && t->type != DS4_TENSOR_IQ3_XXS &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
         t->type != DS4_TENSOR_Q4_0 && t->type != DS4_TENSOR_BF16) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
@@ -60480,19 +60542,21 @@ typedef struct ds4_qwen4_gpu_graph {
 
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_F32 ||
-                 t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_Q4_0);
+                 t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_Q4_0 ||
+                 (t->type == DS4_TENSOR_Q4_K && (t->dim[0] % 256u) == 0));   /* qwen_ios patch (C5) */
 }
 
 /* expert types the tiled prefill GEMM stages (kernel_qwen4_moe_mm_*) */
 static bool qwen4_expert_type_has_mm(uint32_t type) {
     return type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_MXFP4 || type == DS4_TENSOR_Q4_K ||
-           type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS;
+           type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS || type == DS4_TENSOR_IQ3_XXS;
 }
 
 static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_MXFP4 || t->type == DS4_TENSOR_Q4_0 ||
                  t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_F32 ||
-                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q2_K || t->type == DS4_TENSOR_IQ2_XXS) &&
+                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q2_K || t->type == DS4_TENSOR_IQ2_XXS ||
+                   t->type == DS4_TENSOR_IQ3_XXS) &&
                   (t->dim[0] % 256u) == 0));
 }
 
@@ -60500,7 +60564,7 @@ static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
 static bool qwen4_graph_weights_supported(const ds4_weights *w) {
     if (!qwen4_graph_dense_ok(w->token_embd) || !qwen4_graph_dense_ok(w->output) ||
         !qwen4_graph_dense_ok(w->output_hc_down) || !qwen4_graph_dense_ok(w->output_hc_up)) {
-        fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/F16/BF16/F32 dense weights\n");
+        fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/Q4_K/F16/BF16/F32 dense weights\n");
         return false;
     }
     if (!w->ple_embd || w->ple_embd->type != DS4_TENSOR_BF16) {
@@ -60553,7 +60617,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         if (!qwen4_graph_expert_ok(l->ffn_gate_exps) || !qwen4_graph_expert_ok(l->ffn_up_exps) ||
             !qwen4_graph_expert_ok(l->ffn_down_exps)) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported routed expert type in layer %u "
-                    "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, f16, f32)\n", il);
+                    "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, iq3_xxs, f16, f32)\n", il);
             return false;
         }
     }
@@ -61073,7 +61137,8 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
     case DS4_TENSOR_Q8_0: rc = ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_F16:  rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_F32:  rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
-    case DS4_TENSOR_Q4_0: rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, n_tok); break;
+    case DS4_TENSOR_Q4_0:
+    case DS4_TENSOR_Q4_K: rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_BF16: {
         ds4_gpu_tensor *outs[1] = { out };
         const uint64_t offs[1] = { w->abs_offset };
@@ -71142,6 +71207,33 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
         }
         break;
     }
+    case DS4_TENSOR_IQ3_XXS: {
+        /* qwen_ios patch: llama.cpp dequantize_row_iq3_xxs */
+        const uint64_t blocks = n / 256u;
+        const uint8_t *p = (const uint8_t *)tensor_data(m, t) + row * blocks * 98u;
+        for (uint64_t b = 0; b < blocks; b++, p += 98u) {
+            uint16_t dh;
+            memcpy(&dh, p, 2);
+            const float d = f16_to_f32(dh);
+            const uint8_t *qs = p + 2;
+            for (uint32_t ib32 = 0; ib32 < 8u; ib32++) {
+                uint32_t aux;
+                memcpy(&aux, p + 66 + 4u * ib32, 4);
+                const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                for (uint32_t l = 0; l < 4u; l++) {
+                    const uint32_t signs = ksigns_iq2xs[(aux >> (7u * l)) & 127u];
+                    const uint8_t *g1 = (const uint8_t *)(ds4_iq3xxs_grid + qs[8u * ib32 + 2u * l]);
+                    const uint8_t *g2 = (const uint8_t *)(ds4_iq3xxs_grid + qs[8u * ib32 + 2u * l + 1u]);
+                    float *o = out + b * 256u + ib32 * 32u + l * 8u;
+                    for (uint32_t i = 0; i < 4u; i++) {
+                        o[i] = db * (float)g1[i] * (((signs >> i) & 1u) ? -1.0f : 1.0f);
+                        o[4 + i] = db * (float)g2[i] * (((signs >> (i + 4u)) & 1u) ? -1.0f : 1.0f);
+                    }
+                }
+            }
+        }
+        break;
+    }
     default:
         ds4_die("qwen4 reference: unsupported tensor type");
     }
@@ -75861,6 +75953,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
             uint64_t slab_expert_bytes = 0;
             if (ds4_streaming_routed_expert_bytes(&e->weights, &slab_expert_bytes)) {
                 ds4_gpu_set_streaming_expert_cache_expert_bytes(slab_expert_bytes);
+                ds4_expert_classes classes;
+                if (ds4_expert_classes_enabled() && ds4_expert_classes_of(&e->weights, &classes) > 1) {
+                    /* qwen_ios patch (C7): class 0 equals the dominant size above */
+                    ds4_gpu_set_streaming_expert_cache_classes(classes.n, classes.gate, classes.down, classes.layers);
+                }
                 uint32_t routed = 0, boosted = 0;
                 for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
                     const ds4_layer_weights *l = &e->weights.layer[il];

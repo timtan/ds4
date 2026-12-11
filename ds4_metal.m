@@ -776,6 +776,7 @@ static int g_model_buffer_cache_over_limit;
 static uint64_t g_stream_expert_cache_bytes;
 static uint64_t g_stream_expert_cache_expert_bytes;
 static uint32_t g_stream_expert_cache_entry_count;
+static uint32_t g_stream_expert_cache_entry_count_fwd(void) { return g_stream_expert_cache_entry_count; }
 static uint32_t g_stream_expert_cache_budget_override;
 static uint64_t g_stream_expert_cache_hits;
 static uint64_t g_stream_expert_cache_misses;
@@ -1111,6 +1112,72 @@ static uint64_t g_stream_expert_cache_mlock_failures;
 static double g_stream_expert_cache_mlock_ms;
 static int g_stream_expert_cache_mlock_warned;
 static uint64_t g_stream_expert_cache_slab_slot_bytes;
+/* qwen_ios patch (C7): expert-cache size classes.  Zero classes keeps the
+ * original single-size cache.  With classes (set at load from the model's
+ * layer -> per-expert byte map), each class has its own slabs, free slots and
+ * slot budget; LRU victims are always taken from the same class (entries are
+ * reused only for the same gate/down byte sizes).  Budgets: the configured
+ * expert count is converted to bytes with class 0's slot size and split
+ * statically by (#layers x slot bytes) per class. */
+enum { DS4_STREAM_EXPERT_MAX_CLASSES = 3 };
+static uint32_t g_sec_n_classes;
+static uint64_t g_sec_class_gate[DS4_STREAM_EXPERT_MAX_CLASSES];
+static uint64_t g_sec_class_down[DS4_STREAM_EXPERT_MAX_CLASSES];
+static uint32_t g_sec_class_layers[DS4_STREAM_EXPERT_MAX_CLASSES];
+static uint32_t g_sec_class_entries[DS4_STREAM_EXPERT_MAX_CLASSES];
+static uint32_t g_sec_class_free[DS4_STREAM_EXPERT_MAX_CLASSES][DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES];
+static uint32_t g_sec_class_free_count[DS4_STREAM_EXPERT_MAX_CLASSES];
+static uint8_t g_sec_slab_class[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
+static uint64_t g_sec_slab_slot_bytes[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
+static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void);
+
+static int ds4_sec_class_of(uint64_t gate_expert_bytes, uint64_t down_expert_bytes) {
+    for (uint32_t c = 0; c < g_sec_n_classes; c++) {
+        if (g_sec_class_gate[c] == gate_expert_bytes && g_sec_class_down[c] == down_expert_bytes) return (int)c;
+    }
+    return -1;
+}
+
+static uint64_t ds4_sec_slot_bytes(uint32_t c) {
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t b = g_sec_class_gate[c] * 2ull + g_sec_class_down[c];
+    return page ? (b + page - 1) / page * page : b;
+}
+
+static uint32_t ds4_sec_class_budget(uint32_t c) {
+    const uint64_t total = (uint64_t)ds4_gpu_stream_expert_cache_configured_budget() * ds4_sec_slot_bytes(0);
+    uint64_t weight_sum = 0;
+    for (uint32_t k = 0; k < g_sec_n_classes; k++) weight_sum += (uint64_t)g_sec_class_layers[k] * ds4_sec_slot_bytes(k);
+    if (!weight_sum || c >= g_sec_n_classes) return 0;
+    const double share = (double)total * ((double)g_sec_class_layers[c] * (double)ds4_sec_slot_bytes(c) / (double)weight_sum);
+    return (uint32_t)(share / (double)ds4_sec_slot_bytes(c));
+}
+
+/* Budget and live entries for the size class of (gate, down); the global
+ * values when no classes are configured. */
+static uint32_t ds4_sec_budget_for(uint64_t gate_expert_bytes, uint64_t down_expert_bytes) {
+    if (!g_sec_n_classes) return ds4_gpu_stream_expert_cache_configured_budget();
+    const int c = ds4_sec_class_of(gate_expert_bytes, down_expert_bytes);
+    return c < 0 ? 0 : ds4_sec_class_budget((uint32_t)c);
+}
+static uint32_t g_stream_expert_cache_entry_count_fwd(void);
+static uint32_t g_stream_expert_cache_slab_count;
+static uint32_t g_stream_expert_cache_slab_total_slots;
+static uint32_t g_stream_expert_cache_slab_slot_count[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
+/* slots already allocated for the class of (gate, down); all slots without classes */
+static uint32_t ds4_sec_slots_for(uint64_t gate_expert_bytes, uint64_t down_expert_bytes) {
+    if (!g_sec_n_classes) return g_stream_expert_cache_slab_total_slots;
+    const int c = ds4_sec_class_of(gate_expert_bytes, down_expert_bytes);
+    uint32_t n = 0;
+    for (uint32_t i = 0; c >= 0 && i < g_stream_expert_cache_slab_count; i++)
+        if (g_sec_slab_class[i] == (uint8_t)c) n += g_stream_expert_cache_slab_slot_count[i];
+    return n;
+}
+static uint32_t ds4_sec_entries_for(uint64_t gate_expert_bytes, uint64_t down_expert_bytes) {
+    if (!g_sec_n_classes) return g_stream_expert_cache_entry_count_fwd();
+    const int c = ds4_sec_class_of(gate_expert_bytes, down_expert_bytes);
+    return c < 0 ? 0 : g_sec_class_entries[c];
+}
 static uint64_t g_stream_expert_cache_cb_seq;
 static uint64_t g_stream_expert_cache_done_seq;
 static uint64_t g_stream_expert_cache_batch_seq;
@@ -4795,6 +4862,28 @@ void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
      * happens to touch the cache first.
      */
     g_stream_expert_cache_expert_bytes = bytes;
+}
+
+/* qwen_ios patch (C7): register up to three expert size classes (class 0 =
+ * the dominant one, which also sizes the configured expert-count budget).
+ * n = 0 restores the single-class cache.  Clears the cache. */
+void ds4_gpu_set_streaming_expert_cache_classes(uint32_t n, const uint64_t *gate_bytes,
+                                                const uint64_t *down_bytes, const uint32_t *layers) {
+    if (n > DS4_STREAM_EXPERT_MAX_CLASSES) n = DS4_STREAM_EXPERT_MAX_CLASSES;
+    ds4_gpu_stream_expert_cache_clear_all(1);
+    g_sec_n_classes = 0;
+    for (uint32_t c = 0; c < n; c++) {
+        g_sec_class_gate[c] = gate_bytes[c];
+        g_sec_class_down[c] = down_bytes[c];
+        g_sec_class_layers[c] = layers[c];
+    }
+    g_sec_n_classes = n;
+    if (n) g_stream_expert_cache_expert_bytes = gate_bytes[0] * 2ull + down_bytes[0];
+    if (n && getenv("DS4_STREAM_EXPERT_CLASSES_LOG")) {
+        for (uint32_t c = 0; c < n; c++)
+            fprintf(stderr, "ds4: expert cache class %u: %.3f MiB/expert, %u layers, %u slots\n", c,
+                    (double)(gate_bytes[c] * 2ull + down_bytes[c]) / 1048576.0, layers[c], ds4_sec_class_budget(c));
+    }
 }
 
 uint64_t ds4_gpu_recommended_working_set_size(void) {
@@ -13530,6 +13619,7 @@ static int ds4_gpu_stream_expert_cache_note_expert_size(
      * to the mapped-model per-expert path; last-writer-wins here would instead
      * poison the slab size class and deadlock slab reuse.
      */
+    if (g_sec_n_classes) return ds4_sec_class_of(gate_expert_bytes, down_expert_bytes) >= 0;
     const uint64_t bytes = gate_expert_bytes * 2ull + down_expert_bytes;
     if (g_stream_expert_cache_expert_bytes == 0) {
         g_stream_expert_cache_expert_bytes = bytes;
@@ -14455,7 +14545,7 @@ static int ds4_gpu_stream_expert_slab_slot_range(
         if (slab_index) *slab_index = i;
         if (slot_base) {
             *slot_base =
-                (uint64_t)(slot - start) * g_stream_expert_cache_slab_slot_bytes;
+                (uint64_t)(slot - start) * g_sec_slab_slot_bytes[i];
         }
         return 1;
     }
@@ -14466,13 +14556,13 @@ static int ds4_gpu_stream_expert_slab_slot_for_buffer(
         id<MTLBuffer> buffer,
         NSUInteger    gate_inner,
         uint32_t     *slot_out) {
-    if (!buffer || g_stream_expert_cache_slab_slot_bytes == 0 || !slot_out) {
+    if (!buffer || !slot_out) {
         return 0;
     }
     for (uint32_t i = 0; i < g_stream_expert_cache_slab_count; i++) {
         if (g_stream_expert_cache_slabs[i] != buffer) continue;
         const uint64_t inner = (uint64_t)gate_inner;
-        const uint64_t slot_bytes = g_stream_expert_cache_slab_slot_bytes;
+        const uint64_t slot_bytes = g_sec_slab_slot_bytes[i];
         if (slot_bytes == 0 || inner % slot_bytes != 0) return 0;
         const uint64_t local_slot = inner / slot_bytes;
         if (local_slot >= g_stream_expert_cache_slab_slot_count[i]) return 0;
@@ -14486,6 +14576,15 @@ static int ds4_gpu_stream_expert_slab_slot_for_buffer(
 }
 
 static void ds4_gpu_stream_expert_slab_push_free_slot(uint32_t slot) {
+    if (g_sec_n_classes) {
+        uint32_t slab = UINT32_MAX;
+        if (slot >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES ||
+            !ds4_gpu_stream_expert_slab_slot_range(slot, &slab, NULL)) return;
+        const uint32_t c = g_sec_slab_class[slab];
+        if (c < g_sec_n_classes && g_sec_class_free_count[c] < DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES)
+            g_sec_class_free[c][g_sec_class_free_count[c]++] = slot;
+        return;
+    }
     if (slot >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES ||
         g_stream_expert_cache_free_slot_count >=
             DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES) {
@@ -14505,25 +14604,26 @@ static int ds4_gpu_stream_expert_slab_lock_slot(uint32_t slot) {
     if (!ds4_gpu_stream_expert_slab_slot_range(slot, &slab, &base) ||
         slab >= g_stream_expert_cache_slab_count ||
         !g_stream_expert_cache_slabs[slab] ||
-        g_stream_expert_cache_slab_slot_bytes == 0 ||
+        g_sec_slab_slot_bytes[slab] == 0 ||
         base > (uint64_t)NSUIntegerMax) {
         return 0;
     }
+    const uint64_t slot_bytes = g_sec_slab_slot_bytes[slab];
 
     void *contents = [g_stream_expert_cache_slabs[slab] contents];
     if (!contents) return 0;
     const double t0 = ds4_gpu_now_ms();
     void *ptr = (uint8_t *)contents + (NSUInteger)base;
-    const size_t n = (size_t)g_stream_expert_cache_slab_slot_bytes;
+    const size_t n = (size_t)slot_bytes;
     if (mlock(ptr, n) == 0) {
         const double dt = ds4_gpu_now_ms() - t0;
         g_stream_expert_cache_mlock_ms += dt;
         if (g_stream_expert_cache_mlock_bytes >
-            UINT64_MAX - g_stream_expert_cache_slab_slot_bytes) {
+            UINT64_MAX - slot_bytes) {
             g_stream_expert_cache_mlock_bytes = UINT64_MAX;
         } else {
             g_stream_expert_cache_mlock_bytes +=
-                g_stream_expert_cache_slab_slot_bytes;
+                slot_bytes;
         }
         g_stream_expert_cache_slab_slot_locked[slot] = 1;
         return 1;
@@ -14533,15 +14633,15 @@ static int ds4_gpu_stream_expert_slab_lock_slot(uint32_t slot) {
     g_stream_expert_cache_mlock_ms += dt;
     g_stream_expert_cache_mlock_failures++;
     if (g_stream_expert_cache_mlock_fail_bytes >
-        UINT64_MAX - g_stream_expert_cache_slab_slot_bytes) {
+        UINT64_MAX - slot_bytes) {
         g_stream_expert_cache_mlock_fail_bytes = UINT64_MAX;
     } else {
         g_stream_expert_cache_mlock_fail_bytes +=
-            g_stream_expert_cache_slab_slot_bytes;
+            slot_bytes;
     }
     ds4_gpu_stream_expert_cache_cap_budget_to_locked();
     ds4_gpu_stream_expert_cache_warn_mlock_failure(
-            g_stream_expert_cache_slab_slot_bytes,
+            slot_bytes,
             errno);
     return 0;
 }
@@ -14556,20 +14656,21 @@ static int ds4_gpu_stream_expert_slab_unlock_slot(uint32_t slot) {
     if (!ds4_gpu_stream_expert_slab_slot_range(slot, &slab, &base) ||
         slab >= g_stream_expert_cache_slab_count ||
         !g_stream_expert_cache_slabs[slab] ||
-        g_stream_expert_cache_slab_slot_bytes == 0 ||
+        g_sec_slab_slot_bytes[slab] == 0 ||
         base > (uint64_t)NSUIntegerMax) {
         return 0;
     }
+    const uint64_t slot_bytes = g_sec_slab_slot_bytes[slab];
 
     void *contents = [g_stream_expert_cache_slabs[slab] contents];
     if (!contents) return 0;
     void *ptr = (uint8_t *)contents + (NSUInteger)base;
-    const size_t n = (size_t)g_stream_expert_cache_slab_slot_bytes;
+    const size_t n = (size_t)slot_bytes;
     if (munlock(ptr, n) != 0) return 0;
 
     g_stream_expert_cache_slab_slot_locked[slot] = 0;
-    if (g_stream_expert_cache_mlock_bytes >= g_stream_expert_cache_slab_slot_bytes) {
-        g_stream_expert_cache_mlock_bytes -= g_stream_expert_cache_slab_slot_bytes;
+    if (g_stream_expert_cache_mlock_bytes >= slot_bytes) {
+        g_stream_expert_cache_mlock_bytes -= slot_bytes;
     } else {
         g_stream_expert_cache_mlock_bytes = 0;
     }
@@ -14634,6 +14735,54 @@ static int ds4_gpu_stream_expert_alloc_slab_slot(
         slot_bytes = round_up_u64(slot_bytes, page);
         if (slot_bytes == 0 || slot_bytes > (uint64_t)NSUIntegerMax) return 0;
     }
+    const int cls = g_sec_n_classes ? ds4_sec_class_of(gate_expert_bytes, down_expert_bytes) : 0;
+    if (cls < 0) return 0;
+    if (g_sec_n_classes) {
+        /* qwen_ios patch (C7): per-class free slots, slabs and slot budget */
+        if (g_sec_class_free_count[cls] != 0) {
+            const uint32_t slot = g_sec_class_free[cls][--g_sec_class_free_count[cls]];
+            return ds4_gpu_stream_expert_slab_slot_buffers(slot, gate_expert_bytes, down_expert_bytes,
+                    gate_buf, up_buf, down_buf, gate_inner, up_inner, down_inner);
+        }
+        uint32_t slab = UINT32_MAX, class_slots = 0;
+        for (uint32_t i = 0; i < g_stream_expert_cache_slab_count; i++) {
+            if (g_sec_slab_class[i] != (uint8_t)cls) continue;
+            class_slots += g_stream_expert_cache_slab_slot_count[i];
+            if (g_stream_expert_cache_slab_slots_used[i] < g_stream_expert_cache_slab_slot_count[i]) slab = i;
+        }
+        if (slab == UINT32_MAX) {
+            if (g_stream_expert_cache_slab_count >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS) return 0;
+            const uint32_t budget = ds4_sec_class_budget((uint32_t)cls);
+            if (budget == 0 || class_slots >= budget) return 0;
+            uint64_t slots64 = ds4_gpu_stream_expert_slab_target_bytes() / slot_bytes;
+            if (slots64 == 0) slots64 = 1;
+            if (slots64 > budget - class_slots) slots64 = budget - class_slots;
+            uint32_t slots = (uint32_t)slots64;
+            id<MTLBuffer> slab_buffer = nil;
+            while (slots != 0) {
+                if ((uint64_t)slots * slot_bytes <= (uint64_t)NSUIntegerMax) {
+                    slab_buffer = ds4_gpu_stream_expert_alloc_slab_buffer((uint64_t)slots * slot_bytes,
+                                                                          @"ds4_stream_expert_slab");
+                    if (slab_buffer) break;
+                }
+                slots /= 2u;
+            }
+            if (!slab_buffer || slots == 0) return 0;
+            slab = g_stream_expert_cache_slab_count++;
+            g_stream_expert_cache_slabs[slab] = slab_buffer;
+            g_stream_expert_cache_slab_start_slot[slab] = g_stream_expert_cache_slab_total_slots;
+            g_stream_expert_cache_slab_slot_count[slab] = slots;
+            g_stream_expert_cache_slab_slots_used[slab] = 0;
+            g_sec_slab_class[slab] = (uint8_t)cls;
+            g_sec_slab_slot_bytes[slab] = slot_bytes;
+            g_stream_expert_cache_slab_total_slots += slots;
+            if (cls == 0) g_stream_expert_cache_slab_slot_bytes = slot_bytes;
+        }
+        const uint32_t slot = g_stream_expert_cache_slab_start_slot[slab] +
+                              g_stream_expert_cache_slab_slots_used[slab]++;
+        return ds4_gpu_stream_expert_slab_slot_buffers(slot, gate_expert_bytes, down_expert_bytes,
+                gate_buf, up_buf, down_buf, gate_inner, up_inner, down_inner);
+    }
     if (g_stream_expert_cache_slab_slot_bytes != 0 &&
         g_stream_expert_cache_slab_slot_bytes != slot_bytes) {
         return 0;
@@ -14695,6 +14844,8 @@ static int ds4_gpu_stream_expert_alloc_slab_slot(
 
         slab = g_stream_expert_cache_slab_count++;
         g_stream_expert_cache_slabs[slab] = slab_buffer;
+        g_sec_slab_class[slab] = 0;
+        g_sec_slab_slot_bytes[slab] = slot_bytes;
         g_stream_expert_cache_slab_start_slot[slab] =
             g_stream_expert_cache_slab_total_slots;
         g_stream_expert_cache_slab_slot_count[slab] = slots;
@@ -15627,6 +15778,10 @@ static void ds4_gpu_stream_expert_cache_clear_entry_internal(
     }
 
     const uint64_t bytes = e->logical_bytes;
+    if (g_sec_n_classes) {
+        const int c = ds4_sec_class_of(e->gate_expert_bytes, e->down_expert_bytes);
+        if (c >= 0 && g_sec_class_entries[c] > 0) g_sec_class_entries[c]--;
+    }
     ds4_gpu_stream_expert_evict_dontneed_range(e->model_map,
                                                e->model_size,
                                                e->gate_abs_offset,
@@ -15745,6 +15900,10 @@ static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
     g_stream_expert_cache_slab_total_slots = 0;
     g_stream_expert_cache_free_slot_count = 0;
     g_stream_expert_cache_slab_slot_bytes = 0;
+    memset(g_sec_class_entries, 0, sizeof(g_sec_class_entries));
+    memset(g_sec_class_free_count, 0, sizeof(g_sec_class_free_count));
+    memset(g_sec_slab_slot_bytes, 0, sizeof(g_sec_slab_slot_bytes));
+    memset(g_sec_slab_class, 0, sizeof(g_sec_slab_class));
     memset(g_stream_expert_cache_slab_slot_locked,
            0,
            sizeof(g_stream_expert_cache_slab_slot_locked));
@@ -15933,9 +16092,9 @@ static int ds4_gpu_stream_expert_cache_take_reusable(
     reuse->up_inner = 0;
     reuse->down_inner = 0;
 
-    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
+    const uint32_t budget = ds4_sec_budget_for(gate_expert_bytes, down_expert_bytes);
     if (budget == 0 ||
-        (!force_reuse && g_stream_expert_cache_entry_count < budget)) {
+        (!force_reuse && ds4_sec_entries_for(gate_expert_bytes, down_expert_bytes) < budget)) {
         return 0;
     }
 
@@ -16160,8 +16319,8 @@ static uint32_t ds4_gpu_stream_expert_cache_take_reusable_batch(
         reuses[i].down_inner = 0;
     }
 
-    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
-    if (budget == 0 || g_stream_expert_cache_entry_count < budget) {
+    const uint32_t budget = ds4_sec_budget_for(gate_expert_bytes, down_expert_bytes);
+    if (budget == 0 || ds4_sec_entries_for(gate_expert_bytes, down_expert_bytes) < budget) {
         return 0;
     }
 
@@ -16610,6 +16769,29 @@ static void ds4_gpu_stream_expert_cache_prune_global(
         uint32_t protect_layer,
         const int32_t *protect_ids,
         uint32_t n_protect) {
+    if (g_sec_n_classes) {
+        /* qwen_ios patch (C7): each class against its own budget */
+        for (uint32_t c = 0; c < g_sec_n_classes; c++) {
+            const uint32_t cb = ds4_sec_class_budget(c);
+            while (g_sec_class_entries[c] > cb) {
+                uint32_t vl = UINT32_MAX, ve = UINT32_MAX, lh = UINT32_MAX;
+                uint64_t old = UINT64_MAX;
+                for (uint32_t layer = 0; layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER; layer++) {
+                    for (uint32_t expert = 0; expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT; expert++) {
+                        ds4_gpu_stream_expert_cache_entry *e = &g_stream_expert_cache[layer][expert];
+                        if (!e->valid || ds4_sec_class_of(e->gate_expert_bytes, e->down_expert_bytes) != (int)c ||
+                            ds4_gpu_stream_expert_cache_entry_protected(layer, expert, protect_layer,
+                                                                        protect_ids, n_protect)) continue;
+                        const uint32_t h = g_stream_expert_cache_route_hotness[layer][expert];
+                        if (h < lh || (h == lh && e->last_used < old)) { lh = h; old = e->last_used; vl = layer; ve = expert; }
+                    }
+                }
+                if (vl == UINT32_MAX) break;
+                ds4_gpu_stream_expert_cache_clear_entry(vl, ve, 1);
+            }
+        }
+        return;
+    }
     const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
     if (budget == 0 || g_stream_expert_cache_entry_count <= budget) return;
 
@@ -16801,6 +16983,10 @@ ds4_gpu_stream_expert_cache_install_loaded(
         e->slab_slot = 0;
     }
     e->valid = 1;
+    if (g_sec_n_classes) {
+        const int c = ds4_sec_class_of(gate_expert_bytes, down_expert_bytes);
+        if (c >= 0) g_sec_class_entries[c]++;
+    }
     g_stream_expert_cache_layer_count[layer]++;
     if (g_stream_expert_cache_entry_count < UINT32_MAX) {
         g_stream_expert_cache_entry_count++;
@@ -16874,10 +17060,9 @@ static ds4_gpu_stream_expert_cache_entry *ds4_gpu_stream_expert_cache_get_protec
         protect_ids = &protect_one;
         n_protect = 1;
     }
-    const uint32_t cache_budget =
-        ds4_gpu_stream_expert_cache_configured_budget();
+    const uint32_t cache_budget = ds4_sec_budget_for(gate_expert_bytes, down_expert_bytes);
     const int force_reuse =
-        cache_budget != 0 && g_stream_expert_cache_entry_count >= cache_budget;
+        cache_budget != 0 && ds4_sec_entries_for(gate_expert_bytes, down_expert_bytes) >= cache_budget;
     if (!ds4_gpu_stream_expert_cache_prepare_load_buffers(layer,
                                                           expert,
                                                           layer,
@@ -17315,9 +17500,8 @@ int ds4_gpu_stream_expert_cache_begin_selected_load(
     }
     if (p->n_loads == 0) return 1;
 
-    const uint32_t cache_budget =
-        ds4_gpu_stream_expert_cache_configured_budget();
-    uint32_t reserved_entries = g_stream_expert_cache_entry_count;
+    const uint32_t cache_budget = ds4_sec_budget_for(gate_expert_bytes, down_expert_bytes);
+    uint32_t reserved_entries = ds4_sec_entries_for(gate_expert_bytes, down_expert_bytes);
     ds4_gpu_stream_expert_reusable_buffers
         batch_reuse[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED];
     for (uint32_t i = 0; i < DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED; i++) {
@@ -17606,9 +17790,8 @@ static int ds4_gpu_stream_expert_cache_load_selected_missing_with_source(
     ds4_gpu_stream_expert_pread_task tasks[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED * 3u];
     memset(tasks, 0, sizeof(tasks));
     uint32_t n_tasks = 0;
-    const uint32_t cache_budget =
-        ds4_gpu_stream_expert_cache_configured_budget();
-    uint32_t reserved_entries = g_stream_expert_cache_entry_count;
+    const uint32_t cache_budget = ds4_sec_budget_for(gate_expert_bytes, down_expert_bytes);
+    uint32_t reserved_entries = ds4_sec_entries_for(gate_expert_bytes, down_expert_bytes);
     ds4_gpu_stream_expert_reusable_buffers
         batch_reuse[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED];
     for (uint32_t i = 0; i < DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED; i++) {
@@ -18226,9 +18409,8 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
         if (!tasks) ok = 0;
     }
     if (ok) {
-        const uint32_t cache_budget =
-            ds4_gpu_stream_expert_cache_configured_budget();
-        uint32_t reserved_entries = g_stream_expert_cache_entry_count;
+        const uint32_t cache_budget = ds4_sec_budget_for(gate_expert_bytes, down_expert_bytes);
+        uint32_t reserved_entries = ds4_sec_entries_for(gate_expert_bytes, down_expert_bytes);
         ds4_gpu_stream_expert_reuse_plan reuse_plan = {0};
         bool reuse_plan_attempted = false;
         bool reuse_plan_ready = false;
@@ -51733,6 +51915,7 @@ static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
     case 12u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 144u;   /* q4_K */
     case 10u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 84u;    /* q2_K */
     case 16u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 66u;    /* iq2_xxs */
+    case 18u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 98u;    /* iq3_xxs (qwen_ios patch) */
     case 39u: return (in_dim / 32u) * 17u;   /* mxfp4 */
     case 2u:  return (in_dim / 32u) * 18u;   /* q4_0 */
     case 1u:  return in_dim * 2u;            /* f16 */
@@ -53332,7 +53515,8 @@ static ds4_gpu_tensor *qwen4_nax_half_operand(ds4_gpu_tensor **slot, uint64_t *s
 }
 
 static bool qwen4_moe_mm_weight_type(uint32_t t) {
-    return t == 8u || t == 39u || t == 12u || t == 10u || t == 16u || t == 2u || t == 30u;
+    return t == 8u || t == 39u || t == 12u || t == 10u || t == 16u || t == 2u || t == 30u ||
+           t == 18u;   /* qwen_ios patch: IQ3_XXS: simdgroup tiles only (no tensor-op tiles) */
 }
 
 static bool qwen4_moe_mm_tails(uint32_t type, uint32_t nt) {
@@ -54349,11 +54533,11 @@ static int qwen4_hs_encode(
         uint32_t shared_type, uint32_t shared_down_type,
         int pf_armed, const ds4_gpu_stream_expert_table *pf_next,
         const ds4_gpu_tensor *pf_ids, uint32_t pf_n) {
-    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
+    const uint32_t budget = ds4_sec_budget_for(table->gate_expert_bytes, table->down_expert_bytes);
     if (!g_batch_cb || g_qwen4_hs_failed || budget == 0 || n_tokens == 0 || n_tokens > QWEN4_HS_MAX_T ||
         n_tokens * n_slots > budget ||
         !ds4_gpu_stream_expert_slab_enabled() || g_stream_expert_cache_slab_count == 0 ||
-        g_stream_expert_cache_slab_total_slots < budget ||
+        ds4_sec_slots_for(table->gate_expert_bytes, table->down_expert_bytes) < budget ||
         !ds4_gpu_stream_expert_cache_note_expert_size(table->gate_expert_bytes, table->down_expert_bytes) ||
         ds4_gpu_stream_expert_cache_effective_cap(table->layer, table->n_total_expert, n_slots) == 0 ||
         g_qwen4_hs_count >= QWEN4_HS_QUEUE ||
@@ -54727,7 +54911,7 @@ int ds4_gpu_qwen4_moe_stream_tensor(
     if (!ok) goto done;
     ds4_gpu_stream_expert_cache_note_token(table->layer);
     const bool cache_class = ds4_gpu_stream_expert_cache_note_expert_size(table->gate_expert_bytes, table->down_expert_bytes);
-    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
+    const uint32_t budget = ds4_sec_budget_for(table->gate_expert_bytes, table->down_expert_bytes);
     if (cache_class && budget != 0 && unique <= budget) {
         id<MTLBuffer> gate = nil, up = nil, down = nil;
         id<MTLBuffer> overflow_gate = nil, overflow_up = nil, overflow_down = nil;
