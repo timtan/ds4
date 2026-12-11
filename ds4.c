@@ -65995,7 +65995,12 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
         return 1;
     }
 
-    char tmpl[] = "/tmp/ds4-session-payload.XXXXXX";
+    /* qwen_ios patch: iOS apps cannot write /tmp; use $TMPDIR (the app's tmp). */
+    char tmpl[1024];
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+    snprintf(tmpl, sizeof(tmpl), "%s%sds4-session-payload.XXXXXX", tmpdir,
+             tmpdir[strlen(tmpdir) - 1] == '/' ? "" : "/");
     int fd = mkstemp(tmpl);
     if (fd < 0) {
         payload_set_err(err, errlen, "failed to create staged session payload");
