@@ -61192,6 +61192,9 @@ static struct {
     int on;
     uint64_t rows, selected, overlap_prev, new_blocks_last64;
     uint64_t pool_miss[QSEL_POOLS];
+    uint64_t page_miss[3];                    /* 4096-block-equivalent pools of 2/4/8-block pages */
+    uint64_t *pstamp[QSEL_LAYERS][3];
+    uint32_t ppool_n[QSEL_LAYERS][3];
     uint32_t *prev[QSEL_LAYERS];
     uint32_t prev_n[QSEL_LAYERS];
     uint64_t *stamp[QSEL_LAYERS][QSEL_POOLS];   /* last-use time per block, 0 = absent */
@@ -61209,6 +61212,8 @@ static void qwen4_sel_stats_report(void) {
             (double)g_qsel.new_blocks_last64 / g_qsel.rows);
     for (int p = 0; p < QSEL_POOLS; p++)
         fprintf(stderr, " %u:%.2f", qsel_pool_blocks[p], (double)g_qsel.pool_miss[p] / g_qsel.rows);
+    fprintf(stderr, " | same 32 MiB pool, page=8/16/32 tokens... reads_per_row:");
+    for (int f = 0; f < 3; f++) fprintf(stderr, " %utok:%.2f", 8u << f, (double)g_qsel.page_miss[f] / g_qsel.rows);
     fprintf(stderr, "\n");
 }
 
@@ -61228,6 +61233,7 @@ static bool qwen4_sel_stats_note(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t n
     if (!g_qsel.prev[il]) {
         g_qsel.prev[il] = calloc(k, sizeof(uint32_t));
         for (int p = 0; p < QSEL_POOLS; p++) g_qsel.stamp[il][p] = calloc(cap, sizeof(uint64_t));
+        for (int f = 0; f < 3; f++) g_qsel.pstamp[il][f] = calloc(cap, sizeof(uint64_t));
         g_qsel.cap_blocks = cap;
     }
     g_qsel.clock++;
@@ -61252,6 +61258,21 @@ static bool qwen4_sel_stats_note(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t n
                 g_qsel.pool_n[il][p]++;
             }
             st[b] = g_qsel.clock;
+        }
+        for (int f = 0; f < 3; f++) {
+            const uint32_t pb = (uint32_t)b >> (f + 1), npages = 4096u >> (f + 1), pcap = cap >> (f + 1);
+            uint64_t *st = g_qsel.pstamp[il][f];
+            if (!st[pb]) {
+                g_qsel.page_miss[f]++;
+                if (g_qsel.ppool_n[il][f] >= npages) {
+                    uint64_t best = UINT64_MAX; uint32_t vb = 0;
+                    for (uint32_t x = 0; x <= pcap; x++) if (st[x] && st[x] < best) { best = st[x]; vb = x; }
+                    st[vb] = 0;
+                    g_qsel.ppool_n[il][f]--;
+                }
+                g_qsel.ppool_n[il][f]++;
+            }
+            st[pb] = g_qsel.clock;
         }
     }
     uint32_t m = 0;
