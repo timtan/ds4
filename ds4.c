@@ -60465,8 +60465,10 @@ typedef struct ds4_qwen4_gpu_graph {
     /* qwen_ios patch: next-layer expert forecast scratch (DS4_QWEN4_PREFETCH),
      * allocated on first use; never shared with the real computation. */
     ds4_gpu_tensor *pf_router, *pf_selected, *pf_weights, *pf_xn, *pf_lo, *pf_inj, *pf_mixed;
-    /* qwen_ios E4: per attention layer pager + GPU block table; ik ring mask */
+    /* qwen_ios E4: per attention layer pager + pool (k/v caches are views
+     * into it) + GPU block table; ik ring mask */
     qwen4_kv_pager *kvp[DS4_MAX_LAYER];
+    ds4_gpu_tensor *kv_pool_t[DS4_MAX_LAYER];
     ds4_gpu_tensor *kv_tab[DS4_MAX_LAYER];
     uint32_t kv_ik_mask;
     uint32_t kv_pool;
@@ -60615,6 +60617,7 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         qkvp_free(g->kvp[il]);
         g->kvp[il] = NULL;
         ds4_gpu_tensor_free(g->kv_tab[il]);
+        ds4_gpu_tensor_free(g->kv_pool_t[il]);
         ds4_gpu_tensor_free(g->layer_lin_state[il]);
         ds4_gpu_tensor_free(g->layer_lin_hist[il]);
         ds4_gpu_tensor_free(g->layer_k_cache[il]);
@@ -60870,8 +60873,10 @@ private_state:
         } else if (g->kv_pool) {
             /* E4: K/V pools + block table; the raw indexer keys become a ring */
             const uint64_t half = (uint64_t)QKVP_TOKENS * kv_dim * 2u;
-            g->layer_k_cache[il] = ds4_gpu_tensor_alloc((uint64_t)g->kv_pool * half);
-            g->layer_v_cache[il] = ds4_gpu_tensor_alloc((uint64_t)g->kv_pool * half);
+            const uint64_t pool_bytes = (uint64_t)g->kv_pool * 2u * half;
+            g->kv_pool_t[il] = ds4_gpu_tensor_alloc(pool_bytes);
+            g->layer_k_cache[il] = g->kv_pool_t[il] ? ds4_gpu_tensor_view(g->kv_pool_t[il], 0, pool_bytes - half) : NULL;
+            g->layer_v_cache[il] = g->kv_pool_t[il] ? ds4_gpu_tensor_view(g->kv_pool_t[il], half, pool_bytes - half) : NULL;
             g->layer_ik_cache[il] = qwen4_graph_alloc_f32((uint64_t)(g->kv_ik_mask + 1u) * DS4_N_INDEXER_HEAD_DIM);
             g->layer_block_key[il] = ds4_gpu_tensor_alloc((uint64_t)g->n_block_cap * DS4_N_INDEXER_HEAD_DIM * 2u);
             g->kv_tab[il] = ds4_gpu_tensor_alloc((uint64_t)g->n_block_cap * sizeof(int32_t));
@@ -60879,8 +60884,7 @@ private_state:
                  g->layer_block_key[il] && g->kv_tab[il];
             if (ok) {
                 g->kvp[il] = qkvp_new(g->kv_pool, g->n_block_cap, half,
-                                      ds4_gpu_tensor_contents(g->layer_k_cache[il]),
-                                      ds4_gpu_tensor_contents(g->layer_v_cache[il]),
+                                      ds4_gpu_tensor_contents(g->kv_pool_t[il]),
                                       ds4_gpu_tensor_contents(g->kv_tab[il]), il);
                 ok = g->kvp[il] != NULL;
             }
@@ -62763,7 +62767,7 @@ static bool qwen4_graph_mtp_cache_cold(ds4_qwen4_gpu_graph *g, const ds4_model *
         uint8_t *ikb = ds4_gpu_tensor_contents(g->layer_ik_cache[il]);
         for (uint32_t r = 0; ok && r < T; r++) {
             const uint32_t pos = idx + r;
-            const uint64_t row = (uint64_t)p->blk_slot[pos / QKVP_TOKENS] * QKVP_TOKENS + pos % QKVP_TOKENS;
+            const uint64_t row = (uint64_t)p->blk_slot[pos / QKVP_TOKENS] * 2u * QKVP_TOKENS + pos % QKVP_TOKENS;
             memset(p->k_base + row * kv_bytes, 0, kv_bytes);
             memset(p->v_base + row * kv_bytes, 0, kv_bytes);
             memset(ikb + (uint64_t)(pos & g->kv_ik_mask) * ik_bytes, 0, ik_bytes);

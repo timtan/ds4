@@ -16,19 +16,24 @@
 
 #define HALF 64u
 
+/* private PRNG: libc rand() is shared with system threads (GCD), so its
+ * sequence is not reproducible here */
+static uint64_t rng = 12345u;
+static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)(rng >> 11); }
+
 static void stamp(uint8_t *dst, uint32_t b, uint32_t ver, int part) {
     for (uint32_t i = 0; i < HALF; i++) dst[i] = (uint8_t)(b * 31u + ver * 7u + i + (uint32_t)part * 101u);
 }
 
 int main(void) {
     const uint32_t slots = 37, blocks = 400;
-    uint8_t *k = calloc(slots, HALF), *v = calloc(slots, HALF);
+    uint8_t *pool = calloc(slots, 2u * HALF);
     int32_t *table = calloc(blocks, sizeof(int32_t));
     uint32_t *ver = calloc(blocks, sizeof(uint32_t));   /* 0 = never written */
     setenv("DS4_QWEN4_KV_PAGE_DIR", "/tmp", 1);
-    qwen4_kv_pager *p = qkvp_new(slots, blocks, HALF, k, v, table, 0);
+    qwen4_kv_pager *p = qkvp_new(slots, blocks, HALF, pool, table, 0);
+    uint8_t *k = pool, *v = pool + HALF;   /* slot s: K at s * 2 * HALF, V right after */
     if (!p) return 1;
-    srand(12345);
     uint32_t list[64];
     uint64_t checks = 0;
     for (int it = 0; it < 200000; it++) {
@@ -36,19 +41,19 @@ int main(void) {
             qkvp_reset(p);
             memset(ver, 0, blocks * sizeof(uint32_t));
         }
-        const uint32_t n = 1u + (uint32_t)rand() % 20u;
+        const uint32_t n = 1u + rnd() % 20u;
         uint32_t m = 0;
         for (uint32_t i = 0; i < n; i++) {
-            const uint32_t b = (uint32_t)rand() % blocks;
+            const uint32_t b = rnd() % blocks;
             bool dup = false;
             for (uint32_t j = 0; j < m; j++) dup |= list[j] == b;
             if (!dup) list[m++] = b;
         }
         uint32_t want[64];
         memcpy(want, list, m * sizeof(uint32_t));
-        const bool write = rand() % 3 == 0;
+        const bool write = rnd() % 3 == 0;
         p->epoch++;
-        int rc = qkvp_ensure(p, list, m, write, rand() % 2 == 0);
+        int rc = qkvp_ensure(p, list, m, write, rnd() % 2 == 0);
         if (rc == 0) {
             memcpy(list, want, m * sizeof(uint32_t));
             rc = qkvp_ensure(p, list, m, write, true);
@@ -61,18 +66,18 @@ int main(void) {
             uint8_t e[HALF];
             if (ver[b]) {
                 stamp(e, b, ver[b], 0);
-                if (memcmp(e, k + (uint64_t)s * HALF, HALF)) { fprintf(stderr, "K mismatch block %u it %d\n", b, it); return 1; }
+                if (memcmp(e, k + (uint64_t)s * 2u * HALF, HALF)) { fprintf(stderr, "K mismatch block %u it %d\n", b, it); return 1; }
                 stamp(e, b, ver[b], 1);
-                if (memcmp(e, v + (uint64_t)s * HALF, HALF)) { fprintf(stderr, "V mismatch block %u it %d\n", b, it); return 1; }
+                if (memcmp(e, v + (uint64_t)s * 2u * HALF, HALF)) { fprintf(stderr, "V mismatch block %u it %d\n", b, it); return 1; }
                 checks++;
             } else {
                 for (uint32_t i2 = 0; i2 < HALF; i2++)
-                    if (k[(uint64_t)s * HALF + i2] || v[(uint64_t)s * HALF + i2]) { fprintf(stderr, "new block not zero\n"); return 1; }
+                    if (k[(uint64_t)s * 2u * HALF + i2] || v[(uint64_t)s * 2u * HALF + i2]) { fprintf(stderr, "new block not zero\n"); return 1; }
             }
             if (write) {
                 ver[b]++;
-                stamp(k + (uint64_t)s * HALF, b, ver[b], 0);
-                stamp(v + (uint64_t)s * HALF, b, ver[b], 1);
+                stamp(k + (uint64_t)s * 2u * HALF, b, ver[b], 0);
+                stamp(v + (uint64_t)s * 2u * HALF, b, ver[b], 1);
             }
         }
         uint32_t off = 0;

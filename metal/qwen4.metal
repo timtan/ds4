@@ -1378,11 +1378,13 @@ static inline void qwen4_rope_neox(thread float *x, uint n_rot, uint4 p3, consta
 }
 
 /* qwen_ios E4 (KV paging): with paging on, K/V rows live in a per-layer
- * pool of 4-token slots and tab maps a logical block to its slot; the raw
+ * pool of 4-token slots and tab maps a logical block to its slot.  A slot
+ * is [K 4 rows | V 4 rows], so the row stride is 8 and the V binding starts
+ * four rows into the pool; the raw
  * indexer keys live in a ring of ik_mask + 1 rows.  Off (paged false,
  * ik_mask 0) both are the identity. */
 static inline uint64_t qwen4_kv_row(uint p, device const int32_t *tab, bool paged) {
-    return paged ? ((uint64_t)(uint)tab[p >> 2] << 2) | (uint64_t)(p & 3u) : (uint64_t)p;
+    return paged ? ((uint64_t)(uint)tab[p >> 2] << 3) | (uint64_t)(p & 3u) : (uint64_t)p;
 }
 static inline uint64_t qwen4_ik_row(uint p, uint ik_mask) {
     return ik_mask ? (uint64_t)(p & ik_mask) : (uint64_t)p;

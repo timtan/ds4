@@ -1,7 +1,8 @@
 /* qwen_ios E4: lossless SSD paging of the Qwen full-attention K/V cache.
  *
  * Each attention layer keeps its K and V rows in a pool of n_slots slots of
- * four tokens (one indexer block) plus a GPU block table (logical block ->
+ * four tokens (one indexer block; a slot is [K 4 rows | V 4 rows], 8 KiB
+ * contiguous, so a block is one 8 KiB read) plus a GPU block table (logical block ->
  * slot) that the attention kernels translate through.  Blocks that do not
  * fit live in one unlinked file per layer: block b at b * 8 KiB as
  * [K 4 KiB | V 4 KiB], the exact f16 bytes the kernels wrote, so paging never
@@ -28,7 +29,8 @@ typedef struct qwen4_kv_pager {
     int fd;
     uint32_t n_slots, n_blocks;     /* pool slots; logical block capacity */
     uint64_t half_bytes;            /* K (or V) bytes of one block = 4 rows */
-    uint8_t *k_base, *v_base;       /* host view of the pools (shared storage) */
+    uint64_t slot_bytes;            /* 2 * half_bytes: K rows then V rows */
+    uint8_t *k_base, *v_base;       /* host view of the pool (shared storage); v_base = k_base + half */
     int32_t *table;                 /* host view of the GPU block table */
     int32_t *blk_slot;              /* [n_blocks] slot or -1 */
     uint8_t *blk_state;             /* [n_blocks] QKVP_* */
@@ -80,7 +82,7 @@ static void qkvp_free(qwen4_kv_pager *p) {
 }
 
 static qwen4_kv_pager *qkvp_new(uint32_t n_slots, uint32_t n_blocks, uint64_t half_bytes,
-                                void *k_base, void *v_base, int32_t *table, uint32_t layer) {
+                                void *pool, int32_t *table, uint32_t layer) {
     qwen4_kv_pager *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->fd = -1;
@@ -101,7 +103,8 @@ static qwen4_kv_pager *qkvp_new(uint32_t n_slots, uint32_t n_blocks, uint64_t ha
     (void)fcntl(p->fd, F_NOCACHE, 1);
 #endif
     p->n_slots = n_slots; p->n_blocks = n_blocks; p->half_bytes = half_bytes;
-    p->k_base = k_base; p->v_base = v_base; p->table = table;
+    p->slot_bytes = 2u * half_bytes;
+    p->k_base = pool; p->v_base = (uint8_t *)pool + half_bytes; p->table = table;
     p->blk_slot = malloc((size_t)n_blocks * sizeof(int32_t));
     p->blk_state = malloc(n_blocks);
     p->slot_blk = malloc((size_t)n_slots * sizeof(int32_t));
@@ -165,17 +168,17 @@ static void qkvp_io_run(void *ctx, size_t r) {
     qkvp_io_job *job = ctx;
     qwen4_kv_pager *p = job->p;
     const uint32_t i0 = p->run_start[r], n = p->run_len[r];
-    struct iovec *iov = p->iov + 2u * i0;
+    struct iovec *iov = p->iov + i0;
     for (uint32_t i = 0; i < n; i++) {
-        const int32_t s = p->blk_slot[job->blocks[i0 + i]];
-        iov[2u * i].iov_base = p->k_base + (uint64_t)s * p->half_bytes;
-        iov[2u * i].iov_len = p->half_bytes;
-        iov[2u * i + 1u].iov_base = p->v_base + (uint64_t)s * p->half_bytes;
-        iov[2u * i + 1u].iov_len = p->half_bytes;
+        iov[i].iov_base = p->k_base + (uint64_t)p->blk_slot[job->blocks[i0 + i]] * p->slot_bytes;
+        iov[i].iov_len = p->slot_bytes;
     }
-    const off_t off = (off_t)job->blocks[i0] * (off_t)(2u * p->half_bytes);
-    const ssize_t want = (ssize_t)(2u * p->half_bytes * n);
-    const ssize_t got = job->write ? pwritev(p->fd, iov, (int)(2u * n), off) : preadv(p->fd, iov, (int)(2u * n), off);
+    const off_t off = (off_t)job->blocks[i0] * (off_t)p->slot_bytes;
+    const ssize_t want = (ssize_t)(p->slot_bytes * n);
+    ssize_t got;
+    if (n == 1u) got = job->write ? pwrite(p->fd, iov[0].iov_base, p->slot_bytes, off)
+                                  : pread(p->fd, iov[0].iov_base, p->slot_bytes, off);
+    else got = job->write ? pwritev(p->fd, iov, (int)n, off) : preadv(p->fd, iov, (int)n, off);
     if (got != want) job->failed = 1;
 }
 
@@ -275,8 +278,7 @@ static int qkvp_ensure(qwen4_kv_pager *p, uint32_t *blocks, uint32_t n, bool wri
             rd[n_rd++] = b;
             p->n_offline--;
         } else {
-            memset(p->k_base + (uint64_t)s * p->half_bytes, 0, p->half_bytes);
-            memset(p->v_base + (uint64_t)s * p->half_bytes, 0, p->half_bytes);
+            memset(p->k_base + (uint64_t)s * p->slot_bytes, 0, p->slot_bytes);
         }
     }
     return qkvp_io(p, rd, n_rd, false) ? 1 : -1;
