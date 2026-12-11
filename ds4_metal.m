@@ -53991,12 +53991,13 @@ static uint32_t g_qwen4_hs_head, g_qwen4_hs_count;
 static id<MTLSharedEvent> g_qwen4_hs_event;
 static uint64_t g_qwen4_hs_value;
 static int g_qwen4_hs_failed;
+static int g_qwen4_hs_cur_hit;
 static pthread_t g_qwen4_hs_thread;
 static NSSet<id<MTLBuffer>> *g_qwen4_hs_slabs;
 static uint32_t g_qwen4_hs_slab_count;
 static struct {
-    uint64_t jobs, ready_at_poll, immediate, misses_layers, fallbacks;
-    double wait_ms, service_ms, post_ms, encode_ms;
+    uint64_t jobs, ready_at_poll, immediate, misses_layers, fallbacks, hit_jobs;
+    double wait_ms, service_ms, post_ms, encode_ms, hit_service_ms;
 } g_qwen4_hs_stats;
 
 static int qwen4_hs_enabled(void) {
@@ -54029,14 +54030,15 @@ static void ds4_gpu_qwen4_hs_report(void) {
     if (!s->jobs && !s->fallbacks) return;
     fprintf(stderr,
             "ds4:   qwen4 handshake jobs=%llu fallbacks=%llu ready_at_poll=%llu no_wait=%llu miss_layers=%llu "
-            "wait_avg=%.3f ms service_avg=%.3f ms post_signal_avg=%.3f ms encode_avg=%.3f ms\n",
+            "wait_avg=%.3f ms service_avg=%.3f ms post_signal_avg=%.3f ms encode_avg=%.3f ms hit_jobs=%llu hit_service_avg=%.3f ms\n",
             (unsigned long long)s->jobs, (unsigned long long)s->fallbacks,
             (unsigned long long)s->ready_at_poll, (unsigned long long)s->immediate,
             (unsigned long long)s->misses_layers,
             s->jobs ? s->wait_ms / (double)s->jobs : 0.0,
             s->jobs ? s->service_ms / (double)s->jobs : 0.0,
             s->jobs ? s->post_ms / (double)s->jobs : 0.0,
-            s->jobs ? s->encode_ms / (double)s->jobs : 0.0);
+            s->jobs ? s->encode_ms / (double)s->jobs : 0.0,
+            (unsigned long long)s->hit_jobs, s->hit_jobs ? s->hit_service_ms / (double)s->hit_jobs : 0.0);
 }
 
 static NSSet<id<MTLBuffer>> *qwen4_hs_slab_set(void) {
@@ -54154,6 +54156,7 @@ static int qwen4_hs_service_one(int blocking) {
                         table->down_offset + e * table->down_expert_bytes,
                         table->gate_expert_bytes, table->down_expert_bytes);
             }
+            g_qwen4_hs_cur_hit = all_hit;
             if (all_hit) {
                 ds4_gpu_stream_expert_cache_note_frequency_hotness(table->layer, frequency, table->n_total_expert);
                 bool seen[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT] = { false };
@@ -54238,6 +54241,8 @@ static int qwen4_hs_service_one(int blocking) {
         }
         const double t_sig = ds4_gpu_now_ms();
         g_qwen4_hs_stats.service_ms += t_sig - t0;
+        if (g_qwen4_hs_cur_hit) { g_qwen4_hs_stats.hit_jobs++; g_qwen4_hs_stats.hit_service_ms += t_sig - t0; }
+        g_qwen4_hs_cur_hit = 0;
         g_qwen4_hs_event.signaledValue = job->value + 1u;
         if (timing) ds4_gpu_stream_expert_timing_note_selected(t0 - t_wait, 0.0, t_sig - t0);
         if (ok && pf_n_pred) {
@@ -54431,6 +54436,17 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         g_qwen4_decode_busy0 = g_gpu_busy_accum;
         g_qwen4_decode_cbs0 = g_gpu_busy_cbs;
         if (hb && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
+    }
+    if (n_tokens == 1u && table->layer == 0u) {
+        /* qwen_ios diagnostic: DS4_QWEN4_DEBUG_SLEEP_US idles the host (and so
+         * the GPU) once per decode token, to test whether added stalls cost
+         * their full length (latency bound) or less (power bound). */
+        static long sleep_us = -1;
+        if (sleep_us < 0) { const char *e = getenv("DS4_QWEN4_DEBUG_SLEEP_US"); sleep_us = e ? atol(e) : 0; }
+        if (sleep_us > 0) {
+            if (g_batch_cb && !ds4_gpu_flush_commands()) return 0;
+            usleep((useconds_t)sleep_us);
+        }
     }
     if (qwen4_hs_enabled() && !mm && n_tokens <= QWEN4_HS_MAX_T) {
         const int hs = qwen4_hs_encode(mid, part, x, selected, table, gate_type, down_type, n_tokens, n_slots,
