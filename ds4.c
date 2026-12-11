@@ -38,7 +38,14 @@
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+/* iOS SDK ships no <libproc.h>, but libSystem exports proc_pid_rusage and
+ * <sys/resource.h> defines struct rusage_info_v4 / RUSAGE_INFO_V4. */
+int proc_pid_rusage(int pid, int flavor, void **buffer);
+#else
 #include <libproc.h>
+#endif
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #endif
@@ -60420,6 +60427,9 @@ typedef struct ds4_qwen4_gpu_graph {
     float steer_attn_scale;
     float steer_ffn_scale;
     bool dump_prompt_rows;
+    /* qwen_ios patch: next-layer expert forecast scratch (DS4_QWEN4_PREFETCH),
+     * allocated on first use; never shared with the real computation. */
+    ds4_gpu_tensor *pf_router, *pf_selected, *pf_weights, *pf_xn, *pf_lo, *pf_inj, *pf_mixed;
 } ds4_qwen4_gpu_graph;
 
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
@@ -60516,6 +60526,7 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         &g->snap_ple_hist, &g->snap2_ple_hist, &g->snap0_ple_hist,
         &g->snap_tail_R, &g->snap2_tail_R, &g->snap0_tail_R, &g->pos3,
         &g->draft_head, &g->steer_dirs,
+        &g->pf_router, &g->pf_selected, &g->pf_weights, &g->pf_xn, &g->pf_lo, &g->pf_inj, &g->pf_mixed,
     };
     if (g->owns_scratch) {
         ds4_gpu_tensor **scratch[] = {
@@ -61355,6 +61366,82 @@ static bool qwen4_moe_profile_boundary(bool enabled, double *last, double *elaps
     return glm_graph_begin_commands_if_needed();
 }
 
+#ifdef DS4_HAS_QWEN4_METAL
+/* qwen_ios patch: DS4_QWEN4_PREFETCH=1 forecasts layer L+1's routed experts
+ * by applying its router to layer L's router input; =2 first applies layer
+ * L+1's FFN hyper-connection mix to the residual after layer L's attention.
+ * DS4_QWEN4_PREFETCH_N caps the forecast (default 8). */
+static int qwen4_prefetch_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("DS4_QWEN4_PREFETCH");
+        mode = e ? atoi(e) : 0;
+        if (mode < 0 || mode > 2) mode = 0;
+    }
+    return mode;
+}
+
+static uint32_t qwen4_prefetch_n(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("DS4_QWEN4_PREFETCH_N");
+        n = e ? atoi(e) : 8;
+        if (n < 1) n = 1;
+        if (n > (int)DS4_N_EXPERT_USED) n = (int)DS4_N_EXPERT_USED;
+    }
+    return (uint32_t)n;
+}
+
+/* Encode the forecast into private scratch before layer il-1's MoE.  g->mixed
+ * and g->R are only read. */
+static bool qwen4_graph_prefetch_forecast(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                          const ds4_layer_weights *ln, uint32_t il_next) {
+    const int mode = qwen4_prefetch_mode();
+    if (!g->pf_router) {
+        g->pf_router = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EXPERT * sizeof(float));
+        g->pf_selected = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t));
+        g->pf_weights = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EXPERT_USED * sizeof(float));
+        if (!g->pf_router || !g->pf_selected || !g->pf_weights) return false;
+    }
+    if (mode == 2 && !g->pf_xn) {
+        g->pf_xn = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float));
+        g->pf_lo = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC_LOWRANK * sizeof(float));
+        g->pf_inj = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC * DS4_QWEN4_HC_CHUNKS * DS4_N_HC * sizeof(float));
+        g->pf_mixed = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
+        if (!g->pf_xn || !g->pf_lo || !g->pf_inj || !g->pf_mixed) return false;
+    }
+    uint64_t gate_bytes = 0, down_bytes = 0;
+    if (!streaming_layer_gate_down_expert_bytes(ln, &gate_bytes, &down_bytes) ||
+        ln->ffn_gate_exps->type != ln->ffn_up_exps->type ||
+        ln->ffn_gate_exps->bytes != ln->ffn_up_exps->bytes) return true; /* no forecast */
+    const ds4_gpu_tensor *x = g->mixed;
+    bool ok = true;
+    if (mode == 2) {
+        ok = ds4_gpu_qwen4_hc_norm_tensor(g->pf_xn, g->pf_inj, g->R, m->map, m->size, ln->hc_ffn_norm->abs_offset,
+                                          0, DS4_TENSOR_F32, 1u, DS4_N_EMBD, DS4_N_HC, 0u, DS4_RMS_EPS) &&
+             qwen4_gemv(g->pf_lo, m, ln->hc_ffn_down, g->pf_xn, 1u) &&
+             ds4_gpu_qwen4_hc_gate_mix_tensor(g->pf_mixed, g->pf_xn, g->pf_lo, m->map, m->size,
+                                              ln->hc_ffn_up->abs_offset, ln->hc_ffn_up->type, 1u,
+                                              DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
+        x = g->pf_mixed;
+    }
+    ok = ok && qwen4_gemv(g->pf_router, m, ln->ffn_gate_inp, x, 1u) &&
+         ds4_gpu_qwen4_router_topk_tensor(g->pf_selected, g->pf_weights, g->pf_router, NULL, m->map, m->size,
+                                          0, 0, 0, NULL, 1u, DS4_N_EXPERT, DS4_N_EXPERT_USED);
+    if (!ok) return false;
+    const ds4_gpu_stream_expert_table next = {
+        .model_map = m->map, .model_size = m->size, .layer = il_next,
+        .n_total_expert = DS4_N_EXPERT,
+        .gate_offset = ln->ffn_gate_exps->abs_offset,
+        .up_offset = ln->ffn_up_exps->abs_offset,
+        .down_offset = ln->ffn_down_exps->abs_offset,
+        .gate_expert_bytes = gate_bytes, .down_expert_bytes = down_bytes,
+    };
+    ds4_gpu_qwen4_stream_prefetch_arm(&next, g->pf_selected, qwen4_prefetch_n());
+    return true;
+}
+#endif
+
 static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                 uint32_t il, uint32_t T, bool last_only) {
 #ifndef DS4_HAS_QWEN4_METAL
@@ -61452,6 +61539,9 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         if (ok && mm) ok = ds4_gpu_qwen4_moe_build_lists_tensor(
             g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
             DS4_N_EXPERT, g->cap_tokens) != 0;
+        if (ok && T == 1u && !last_only && qwen4_prefetch_mode() > 0 &&
+            il + 1u < DS4_N_LAYER - DS4_N_NEXTN_PREDICT)
+            ok = qwen4_graph_prefetch_forecast(g, m, l + 1, il + 1u);
         if (ok) ok = ds4_gpu_qwen4_moe_stream_tensor(
             g->mid, g->part, g->mixed, g->selected,
             mm ? g->moe_lists : NULL, mm ? g->moe_counts : NULL, &table,

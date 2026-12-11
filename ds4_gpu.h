@@ -3839,6 +3839,14 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         uint32_t in_dim, uint32_t ff_dim, uint32_t list_cap,
         uint64_t shared_gate_offset, uint64_t shared_up_offset, uint64_t shared_down_offset,
         uint32_t shared_type, uint32_t shared_down_type);
+/* qwen_ios patch (DS4_QWEN4_PREFETCH): arm a next-layer expert prefetch for
+ * the next ds4_gpu_qwen4_moe_stream_tensor call.  pred_ids holds n_pred
+ * forecast expert ids for table->layer, written by GPU work encoded before
+ * that call.  The call reads them after its existing router sync and, once
+ * its own misses are loaded and its MoE submitted, starts an asynchronous
+ * load of the uncached ones into the expert cache.  Routing never changes. */
+void ds4_gpu_qwen4_stream_prefetch_arm(const ds4_gpu_stream_expert_table *next,
+        const ds4_gpu_tensor *pred_ids, uint32_t n_pred);
 #endif
 /* weight_type covers both the alpha and the beta projection */
 int ds4_gpu_qwen4_gdn_front_tensor(
