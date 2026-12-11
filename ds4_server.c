@@ -3781,11 +3781,26 @@ static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                             tool_orders, think_mode);
 }
 
+/* qwen_ios T3 (S2) test hook: DS4_TEST_DUMP_PROMPT_IDS=<file> appends one
+ * JSON line {"ids":[...]} per rendered chat request, so the template and
+ * tokenizer can be checked against the model's own Python encoder. */
+static void test_dump_prompt_ids(const ds4_tokens *ids) {
+    const char *path = getenv("DS4_TEST_DUMP_PROMPT_IDS");
+    if (!path || !path[0] || !ids) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fputs("{\"ids\":[", f);
+    for (int i = 0; i < ids->len; i++) fprintf(f, "%s%d", i ? "," : "", ids->v[i]);
+    fputs("]}\n", f);
+    fclose(f);
+}
+
 static void render_request_chat(ds4_engine *e, request *r, const chat_msgs *msgs, const char *schemas) {
     if (ds4_engine_is_qwen4_35b(e)) {
         bool has_images = false;
         for (int i = 0; i < msgs->len; i++) has_images |= msgs->v[i].images.len != 0;
         r->prompt_text = render_qwen4_protocol(e, has_images ? NULL : &r->prompt, msgs, 0, schemas, r->think_mode, false);
+        if (!has_images) test_dump_prompt_ids(&r->prompt);
     } else {
         r->prompt_text = render_chat_prompt_text_for_syntax(r->model_syntax, msgs, schemas, &r->tool_orders, r->think_mode);
     }

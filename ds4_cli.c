@@ -1188,7 +1188,146 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     return 0;
 }
 
+/* qwen_ios T3 (S1): teacher-forced logits through the production session
+ * path (ds4_session_sync / ds4_session_eval), so every CLI option that
+ * shapes inference (--ssd-streaming, cache size, --prefill-chunk, KV paging
+ * env, --mtp) is exercised exactly as in generation.
+ *   DS4_TEST_QWEN4_TF=<file>       comma-separated token ids (n >= 2)
+ *   DS4_TEST_QWEN4_TF_OUT=<file>   [rows][vocab] f32 logits
+ *   DS4_TEST_QWEN4_TF_SYNC=a,b,..  ascending prefill sync points; the last
+ *                                  one is the prefill length P (default 16).
+ *                                  Each sync row predicts token a, b, ...;
+ *                                  then tokens P..n-2 are decoded one by one.
+ *   DS4_TEST_QWEN4_TF_SAVE_AT=k    once k tokens are in the session (k >= P)
+ *                                  save the payload, free the session, and
+ *                                  continue in a new session loaded from it.
+ *   DS4_TEST_QWEN4_TF_OTHER=<file> ids of another conversation run first in
+ *                                  the same session (and between save/load).
+ * Prints one "tf_positions: p0,p1,..." line: the position whose next-token
+ * logits each output row holds. */
+static int tf_read_ids(const char *path, ds4_tokens *out) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 1;
+    long v;
+    int c;
+    while (fscanf(f, "%ld", &v) == 1) {
+        ds4_tokens_push(out, (int)v);
+        while ((c = fgetc(f)) != EOF && c != ',' && c != '\n' && c != ' ') {}
+        if (c == EOF) break;
+    }
+    fclose(f);
+    return out->len > 0 ? 0 : 1;
+}
+
+static int tf_other_conversation(ds4_session *s, const char *path, char *err, size_t errlen) {
+    ds4_tokens other = {0};
+    if (tf_read_ids(path, &other) != 0) {
+        fprintf(stderr, "ds4: DS4_TEST_QWEN4_TF_OTHER unreadable: %s\n", path);
+        return 1;
+    }
+    int rc = ds4_session_sync(s, &other, err, errlen);
+    for (int i = 0; rc == 0 && i < 8; i++) rc = ds4_session_eval(s, ds4_session_argmax(s), err, errlen);
+    ds4_tokens_free(&other);
+    if (rc != 0) fprintf(stderr, "ds4: other conversation failed: %s\n", err);
+    return rc;
+}
+
+static int run_qwen4_tf(ds4_engine *engine, const cli_config *cfg) {
+    const char *ids_path = getenv("DS4_TEST_QWEN4_TF");
+    const char *out_path = getenv("DS4_TEST_QWEN4_TF_OUT");
+    const char *other = getenv("DS4_TEST_QWEN4_TF_OTHER");
+    const char *save_env = getenv("DS4_TEST_QWEN4_TF_SAVE_AT");
+    const char *sync_env = getenv("DS4_TEST_QWEN4_TF_SYNC");
+    char err[256] = {0};
+    ds4_tokens ids = {0};
+    if (!out_path || tf_read_ids(ids_path, &ids) != 0 || ids.len < 2) {
+        fprintf(stderr, "ds4: DS4_TEST_QWEN4_TF needs >= 2 ids and DS4_TEST_QWEN4_TF_OUT\n");
+        ds4_tokens_free(&ids);
+        return 1;
+    }
+    int sync_pts[64], n_sync = 0;
+    for (const char *p = sync_env && sync_env[0] ? sync_env : "16"; *p && n_sync < 64;) {
+        sync_pts[n_sync++] = atoi(p);
+        while (*p && *p != ',') p++;
+        if (*p == ',') p++;
+    }
+    for (int i = 0; i < n_sync; i++) {
+        if (sync_pts[i] < 1 || sync_pts[i] >= ids.len || (i && sync_pts[i] <= sync_pts[i - 1])) {
+            fprintf(stderr, "ds4: bad DS4_TEST_QWEN4_TF_SYNC\n");
+            ds4_tokens_free(&ids);
+            return 1;
+        }
+    }
+    const int P = sync_pts[n_sync - 1];
+    const int save_at = save_env ? atoi(save_env) : -1;
+    ds4_session *s = NULL;
+    if (ds4_session_create(&s, engine, cfg->gen.ctx_size) != 0) {
+        fprintf(stderr, "ds4: DS4_TEST_QWEN4_TF needs a graph session backend\n");
+        ds4_tokens_free(&ids);
+        return 1;
+    }
+    const int cap = 1 << 19;
+    float *row = malloc((size_t)cap * sizeof(float));
+    int vocab = 0;
+    FILE *of = fopen(out_path, "wb");
+    int rc = (of && other) ? tf_other_conversation(s, other, err, sizeof(err)) : (of ? 0 : 1);
+    char *pos_line = malloc((size_t)ids.len * 8 + 32);
+    size_t pl = 0;
+    pl += (size_t)sprintf(pos_line + pl, "tf_positions: ");
+    for (int i = 0; rc == 0 && i < n_sync; i++) {
+        ds4_tokens pre = {0};
+        for (int j = 0; j < sync_pts[i]; j++) ds4_tokens_push(&pre, ids.v[j]);
+        rc = ds4_session_sync(s, &pre, err, sizeof(err));
+        ds4_tokens_free(&pre);
+        if (rc == 0) {
+            vocab = ds4_session_copy_logits(s, row, cap);
+            rc = (vocab > 0 &&
+                  fwrite(row, sizeof(float), (size_t)vocab, of) == (size_t)vocab) ? 0 : 1;
+            pl += (size_t)sprintf(pos_line + pl, "%s%d", i ? "," : "", sync_pts[i] - 1);
+        }
+    }
+    for (int j = P; rc == 0 && j + 1 < ids.len; j++) {
+        if (j == save_at) {
+            const uint64_t bytes = ds4_session_payload_bytes(s);
+            FILE *pf = tmpfile();
+            rc = pf ? ds4_session_save_payload(s, pf, err, sizeof(err)) : 1;
+            ds4_session_free(s);
+            s = NULL;
+            if (rc == 0) rc = ds4_session_create(&s, engine, cfg->gen.ctx_size) != 0;
+            if (rc == 0 && other) rc = tf_other_conversation(s, other, err, sizeof(err));
+            if (rc == 0) {
+                ds4_session_invalidate(s);
+                rewind(pf);
+                rc = ds4_session_load_payload(s, pf, bytes, err, sizeof(err));
+            }
+            if (pf) fclose(pf);
+            if (rc == 0 && ds4_session_pos(s) != j) {
+                snprintf(err, sizeof(err), "payload restored pos %d, expected %d", ds4_session_pos(s), j);
+                rc = 1;
+            }
+            fprintf(stderr, "ds4: tf payload save/load at %d (%llu bytes)%s\n", j,
+                    (unsigned long long)bytes, rc == 0 ? "" : " FAILED");
+            if (rc != 0) break;
+        }
+        rc = ds4_session_eval(s, ids.v[j], err, sizeof(err));
+        if (rc == 0) {
+            rc = (ds4_session_copy_logits(s, row, cap) == vocab &&
+                  fwrite(row, sizeof(float), (size_t)vocab, of) == (size_t)vocab) ? 0 : 1;
+            pl += (size_t)sprintf(pos_line + pl, ",%d", j);
+        }
+    }
+    if (rc != 0) fprintf(stderr, "ds4: DS4_TEST_QWEN4_TF failed: %s\n", err);
+    else printf("%s\ntf_vocab: %d\n", pos_line, vocab);
+    if (of && fclose(of) != 0) rc = 1;
+    free(pos_line);
+    free(row);
+    if (s) ds4_session_free(s);
+    ds4_tokens_free(&ids);
+    return rc;
+}
+
 static int run_generation(ds4_engine *engine, const cli_config *cfg) {
+    if (getenv("DS4_TEST_QWEN4_TF")) return run_qwen4_tf(engine, cfg);
     ds4_tokens prompt = {0};
     build_prompt(engine, &cfg->gen, &prompt);
 

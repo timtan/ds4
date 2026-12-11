@@ -54142,6 +54142,10 @@ static int qwen4_pf_cached(const ds4_gpu_stream_expert_table *t, uint32_t e) {
             t->gate_expert_bytes, t->down_expert_bytes);
 }
 
+int ds4_gpu_qwen4_test_expert_cached(const ds4_gpu_stream_expert_table *t, uint32_t e) {
+    return qwen4_pf_cached(t, e);
+}
+
 /* Start the recorded forecast's loads.  Failure is not an inference error:
  * the forecast layer then loads its misses itself. */
 static void qwen4_pf_start(void) {
