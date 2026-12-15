@@ -22495,6 +22495,100 @@ static void test_kv_cache_eviction_keeps_aligned_continued_frontiers(void) {
     rmdir(dir);
 }
 
+/* The product regression (E5 on the iPad): a store full of old long saves with
+ * hits and a good tokens/byte ratio made every new save (hits=0) the first
+ * victim, so switching back to a conversation re-prefilled it.  Recency must
+ * win; DS4_KV_EVICT_LEGACY=1 keeps the old order as the known-bad control. */
+static void test_kv_cache_eviction_lru_beats_old_hits(void) {
+    for (int legacy = 0; legacy < 2; legacy++) {
+        char tmpl[] = "/tmp/ds4-kv-lru-evict-test.XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        TEST_ASSERT(dir != NULL);
+        if (!dir) return;
+
+        const char *old_sha = "1111111111111111111111111111111111111111";
+        const char *new_sha = "2222222222222222222222222222222222222222";
+        uint64_t now = (uint64_t)time(NULL);
+        test_kv_stub_file(dir, old_sha, KV_REASON_EVICT, 16384, 20, now - 600, 2048);
+        test_kv_stub_file(dir, new_sha, KV_REASON_EVICT, 1024, 0, now, 2048);
+
+        char old_name[44], new_name[44];
+        snprintf(old_name, sizeof(old_name), "%.40s.kv", old_sha);
+        snprintf(new_name, sizeof(new_name), "%.40s.kv", new_sha);
+        char *old_path = path_join(dir, old_name);
+        char *new_path = path_join(dir, new_name);
+
+        kv_disk_cache kc = {0};
+        kc.enabled = true;
+        kc.dir = xstrdup(dir);
+        kc.opt = kv_cache_default_options();
+        kc.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) + 16u;
+        if (legacy) setenv("DS4_KV_EVICT_LEGACY", "1", 1);
+        kv_cache_evict(&kc, NULL, 0, NULL);
+        if (legacy) unsetenv("DS4_KV_EVICT_LEGACY");
+
+        TEST_ASSERT((access(old_path, F_OK) == 0) == (legacy != 0));
+        TEST_ASSERT((access(new_path, F_OK) == 0) == (legacy == 0));
+
+        kv_cache_close(&kc);
+        unlink(old_path);
+        unlink(new_path);
+        free(old_path);
+        free(new_path);
+        rmdir(dir);
+    }
+}
+
+static void test_kv_cache_eviction_never_evicts_last_stored(void) {
+    char tmpl[] = "/tmp/ds4-kv-protect-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    /* Clock skew can make the entry just written look older than another one;
+     * the last stored checkpoint is protected regardless. */
+    const char *stored_sha = "1111111111111111111111111111111111111111";
+    const char *other_sha = "2222222222222222222222222222222222222222";
+    uint64_t now = (uint64_t)time(NULL);
+    test_kv_stub_file(dir, stored_sha, KV_REASON_EVICT, 1024, 0, now - 600, 2048);
+    test_kv_stub_file(dir, other_sha, KV_REASON_EVICT, 1024, 0, now, 2048);
+
+    char stored_name[44], other_name[44];
+    snprintf(stored_name, sizeof(stored_name), "%.40s.kv", stored_sha);
+    snprintf(other_name, sizeof(other_name), "%.40s.kv", other_sha);
+    char *stored_path = path_join(dir, stored_name);
+    char *other_path = path_join(dir, other_name);
+
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    memcpy(kc.protect_sha, stored_sha, 41);
+    kc.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) + 16u;
+    kv_cache_evict(&kc, NULL, 0, NULL);
+    TEST_ASSERT(access(stored_path, F_OK) == 0);
+    TEST_ASSERT(access(other_path, F_OK) != 0);
+
+    /* Only the protected entry left: stop instead of deleting it. */
+    kv_cache_evict(&kc, NULL, KV_CACHE_FIXED_HEADER + 4u + 2048u, NULL);
+    TEST_ASSERT(access(stored_path, F_OK) == 0);
+
+    kv_cache_close(&kc);
+    unlink(stored_path);
+    unlink(other_path);
+    free(stored_path);
+    free(other_path);
+    rmdir(dir);
+}
+
+static void test_kv_cache_max_entry_is_quarter_budget(void) {
+    kv_disk_cache kc = {0};
+    kc.budget_bytes = 8192ull * 1024ull * 1024ull;
+    TEST_ASSERT(ds4_kvstore_max_entry_bytes(&kc) == 2048ull * 1024ull * 1024ull);
+    kc.budget_bytes = 0;
+    TEST_ASSERT(ds4_kvstore_max_entry_bytes(&kc) == UINT64_MAX);
+}
+
 static void test_thinking_checkpoint_canonical_matches_future_prompt(void) {
     /* Simulate: user sends a single message, thinking mode on, no tools.
      * Model generates reasoning + content.  The next request will drop the
@@ -23326,6 +23420,9 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
+    test_kv_cache_eviction_lru_beats_old_hits();
+    test_kv_cache_eviction_never_evicts_last_stored();
+    test_kv_cache_max_entry_is_quarter_budget();
 }
 
 #ifndef DS4_SERVER_TEST_NO_MAIN

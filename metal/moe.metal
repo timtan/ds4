@@ -3381,6 +3381,261 @@ kernel void kernel_mul_mv_q4_K_dense_f32(
     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// qwen_ios roofline: the classic Q4_K matvec for exactly two tokens in one
+// threadgroup, so each weight block is read once for both rows of an MTP
+// verify (the classic kernel puts tokens on grid y and re-reads the matrix).
+// Per-token arithmetic is the same expression sequence as
+// kernel_mul_mv_q4_K_f32_impl, so results are meant to be bit-identical.
+kernel void kernel_mul_mv_q4_K_dense_pair_f32(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int nr0 = N_R0_Q4_K;
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr uint16_t kmask1 = 0x3f3f;
+    constexpr uint16_t kmask2 = 0x0f0f;
+    constexpr uint16_t kmask3 = 0xc0c0;
+
+    const short ix = tiisg / 8;
+    const short it = tiisg % 8;
+    const short iq = it / 4;
+    const short ir = it % 4;
+
+    const int nb = args.ne00 / QK_K;
+    const int first_row = (tgpig.x * NSG + sgitg) * nr0;
+
+    device const block_q4_K *x = (device const block_q4_K *)(src0 + (uint64_t)first_row * args.nb01);
+    device const float *ya = (device const float *)(src1);
+    device const float *yb = (device const float *)(src1 + args.nb11);
+
+    float yla[16], yha[16], ylb[16], yhb[16];
+    float sfa[nr0] = {0.f};
+    float sfb[nr0] = {0.f};
+
+    device const float *y4a = ya + ix * QK_K + 64 * iq + 8 * ir;
+    device const float *y4b = yb + ix * QK_K + 64 * iq + 8 * ir;
+
+    uint16_t sc16[4];
+    thread const uint8_t *sc8 = (thread const uint8_t *)sc16;
+
+    for (int ib = ix; ib < nb; ib += 4) {
+        float4 sya = {0.f, 0.f, 0.f, 0.f};
+        float4 syb = {0.f, 0.f, 0.f, 0.f};
+        for (short i = 0; i < 8; ++i) {
+            yla[i + 0] = y4a[i +   0]; sya[0] += yla[i + 0];
+            yla[i + 8] = y4a[i +  32]; sya[1] += yla[i + 8];
+            yha[i + 0] = y4a[i + 128]; sya[2] += yha[i + 0];
+            yha[i + 8] = y4a[i + 160]; sya[3] += yha[i + 8];
+            ylb[i + 0] = y4b[i +   0]; syb[0] += ylb[i + 0];
+            ylb[i + 8] = y4b[i +  32]; syb[1] += ylb[i + 8];
+            yhb[i + 0] = y4b[i + 128]; syb[2] += yhb[i + 0];
+            yhb[i + 8] = y4b[i + 160]; syb[3] += yhb[i + 8];
+        }
+
+        device const uint16_t *sc = (device const uint16_t *)x[ib].scales + iq;
+        device const uint16_t *q1 = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
+        device const half *dh = &x[ib].d;
+
+        for (short row = 0; row < nr0; row++) {
+            sc16[0] = sc[0] & kmask1;
+            sc16[1] = sc[2] & kmask1;
+            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+
+            device const uint16_t *q2 = q1 + 32;
+            uint16_t w1[4], w2[4];
+            FOR_UNROLL (short i = 0; i < 4; ++i) { w1[i] = q1[i]; w2[i] = q2[i]; }
+            const float d0 = dh[0], d1 = dh[1];
+
+            {
+                float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+                float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+                FOR_UNROLL (short i = 0; i < 4; ++i) {
+                    acc1[0] += yla[2 * i + 0] * (w1[i] & 0x000F);
+                    acc1[1] += yla[2 * i + 1] * (w1[i] & 0x0F00);
+                    acc1[2] += yla[2 * i + 8] * (w1[i] & 0x00F0);
+                    acc1[3] += yla[2 * i + 9] * (w1[i] & 0xF000);
+                    acc2[0] += yha[2 * i + 0] * (w2[i] & 0x000F);
+                    acc2[1] += yha[2 * i + 1] * (w2[i] & 0x0F00);
+                    acc2[2] += yha[2 * i + 8] * (w2[i] & 0x00F0);
+                    acc2[3] += yha[2 * i + 9] * (w2[i] & 0xF000);
+                }
+                sfa[row] += d0 * ((acc1[0] + 1.f / 256.f * acc1[1]) * sc8[0] +
+                                  (acc1[2] + 1.f / 256.f * acc1[3]) * sc8[1] * 1.f / 16.f +
+                                  (acc2[0] + 1.f / 256.f * acc2[1]) * sc8[4] +
+                                  (acc2[2] + 1.f / 256.f * acc2[3]) * sc8[5] * 1.f / 16.f) -
+                            d1 * (sya[0] * sc8[2] + sya[1] * sc8[3] + sya[2] * sc8[6] + sya[3] * sc8[7]);
+            }
+            {
+                float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+                float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+                FOR_UNROLL (short i = 0; i < 4; ++i) {
+                    acc1[0] += ylb[2 * i + 0] * (w1[i] & 0x000F);
+                    acc1[1] += ylb[2 * i + 1] * (w1[i] & 0x0F00);
+                    acc1[2] += ylb[2 * i + 8] * (w1[i] & 0x00F0);
+                    acc1[3] += ylb[2 * i + 9] * (w1[i] & 0xF000);
+                    acc2[0] += yhb[2 * i + 0] * (w2[i] & 0x000F);
+                    acc2[1] += yhb[2 * i + 1] * (w2[i] & 0x0F00);
+                    acc2[2] += yhb[2 * i + 8] * (w2[i] & 0x00F0);
+                    acc2[3] += yhb[2 * i + 9] * (w2[i] & 0xF000);
+                }
+                sfb[row] += d0 * ((acc1[0] + 1.f / 256.f * acc1[1]) * sc8[0] +
+                                  (acc1[2] + 1.f / 256.f * acc1[3]) * sc8[1] * 1.f / 16.f +
+                                  (acc2[0] + 1.f / 256.f * acc2[1]) * sc8[4] +
+                                  (acc2[2] + 1.f / 256.f * acc2[3]) * sc8[5] * 1.f / 16.f) -
+                            d1 * (syb[0] * sc8[2] + syb[1] * sc8[3] + syb[2] * sc8[6] + syb[3] * sc8[7]);
+            }
+
+            q1 += args.nb01 / 2;
+            sc += args.nb01 / 2;
+            dh += args.nb01 / 2;
+        }
+
+        y4a += 4 * QK_K;
+        y4b += 4 * QK_K;
+    }
+
+    device float *da = (device float *)dst;
+    device float *db = (device float *)dst + args.ne0;
+    for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+        float sa = simd_sum(sfa[row]);
+        float sb = simd_sum(sfb[row]);
+        if (tiisg == 0) {
+            da[first_row + row] = sa;
+            db[first_row + row] = sb;
+        }
+    }
+    (void)shmem;
+}
+
+// qwen_ios roofline: NT tokens per simdgroup (each weight block loaded once
+// for all NT token rows of an MTP verify) for the classic Q4_K matvec.
+// Per-token expression sequence and lane/reduction mapping are those of
+// kernel_mul_mv_q4_K_f32_impl; this exact form (half d0/d1, fully unrolled
+// row/token loops, NR0 = 2, NT = 2, scalar loads) was measured bit-identical
+// to the classic kernel on the iPad M5 and Mac (qwen_ios/ios/src/QwenKBench.mm
+// "m2_2_0"), while kernel_mul_mv_q4_K_dense_pair_f32 is not bit-identical on
+// the iPad and is ~25% slower there. Do not "simplify" the expressions: under
+// fast-math, small source changes alter the generated FP sequence.
+template<int NR0, int NT, int VEC>
+kernel void kernel_mul_mv_q4_K_dense_multi_f32(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3 tgpig[[threadgroup_position_in_grid]], ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr uint16_t kmask1 = 0x3f3f;
+    constexpr uint16_t kmask2 = 0x0f0f;
+    constexpr uint16_t kmask3 = 0xc0c0;
+    const short ix = tiisg / 8;
+    const short it = tiisg % 8;
+    const short iq = it / 4;
+    const short ir = it % 4;
+    const int nb = args.ne00 / QK_K;
+    const int first_row = (tgpig.x * NSG + sgitg) * NR0;
+    const int t0 = tgpig.y * NT;
+    device const block_q4_K *x = (device const block_q4_K *)(src0 + (uint64_t)first_row * args.nb01);
+    float yl[NT][16], yh[NT][16];
+    float sumf[NT][NR0];
+    FOR_UNROLL (short t = 0; t < NT; ++t) FOR_UNROLL (short r = 0; r < NR0; ++r) sumf[t][r] = 0.f;
+    device const float *y4[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t)
+        y4[t] = (device const float *)(src1 + (uint64_t)(t0 + t) * args.nb11) + ix * QK_K + 64 * iq + 8 * ir;
+    uint16_t sc16[4];
+    thread const uint8_t *sc8 = (thread const uint8_t *)sc16;
+    for (int ib = ix; ib < nb; ib += 4) {
+        float4 sumy[NT];
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            sumy[t] = float4(0.f);
+            if (VEC) {
+                float4 a0 = *(device const float4 *)(y4[t] + 0),   a1 = *(device const float4 *)(y4[t] + 4);
+                float4 b0 = *(device const float4 *)(y4[t] + 32),  b1 = *(device const float4 *)(y4[t] + 36);
+                float4 c0 = *(device const float4 *)(y4[t] + 128), c1 = *(device const float4 *)(y4[t] + 132);
+                float4 e0 = *(device const float4 *)(y4[t] + 160), e1 = *(device const float4 *)(y4[t] + 164);
+                FOR_UNROLL (short i = 0; i < 4; ++i) {
+                    yl[t][i] = a0[i]; yl[t][i + 4] = a1[i]; yl[t][i + 8] = b0[i]; yl[t][i + 12] = b1[i];
+                    yh[t][i] = c0[i]; yh[t][i + 4] = c1[i]; yh[t][i + 8] = e0[i]; yh[t][i + 12] = e1[i];
+                }
+                for (short i = 0; i < 8; ++i) {
+                    sumy[t][0] += yl[t][i + 0];
+                    sumy[t][1] += yl[t][i + 8];
+                    sumy[t][2] += yh[t][i + 0];
+                    sumy[t][3] += yh[t][i + 8];
+                }
+            } else {
+                for (short i = 0; i < 8; ++i) {
+                    yl[t][i + 0] = y4[t][i +   0]; sumy[t][0] += yl[t][i + 0];
+                    yl[t][i + 8] = y4[t][i +  32]; sumy[t][1] += yl[t][i + 8];
+                    yh[t][i + 0] = y4[t][i + 128]; sumy[t][2] += yh[t][i + 0];
+                    yh[t][i + 8] = y4[t][i + 160]; sumy[t][3] += yh[t][i + 8];
+                }
+            }
+        }
+        device const uint16_t *sc = (device const uint16_t *)x[ib].scales + iq;
+        device const uint16_t *q1 = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
+        device const half *dh = &x[ib].d;
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            sc16[0] = sc[0] & kmask1;
+            sc16[1] = sc[2] & kmask1;
+            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+            device const uint16_t *q2 = q1 + 32;
+            uint16_t w1[4], w2[4];
+            if (VEC) {
+                ushort4 v1 = *(device const ushort4 *)q1, v2 = *(device const ushort4 *)q2;
+                FOR_UNROLL (short i = 0; i < 4; ++i) { w1[i] = v1[i]; w2[i] = v2[i]; }
+            } else {
+                FOR_UNROLL (short i = 0; i < 4; ++i) { w1[i] = q1[i]; w2[i] = q2[i]; }
+            }
+            const half d0 = dh[0], d1 = dh[1];
+            FOR_UNROLL (short t = 0; t < NT; ++t) {
+                float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+                float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+                FOR_UNROLL (short i = 0; i < 4; ++i) {
+                    acc1[0] += yl[t][2 * i + 0] * (w1[i] & 0x000F);
+                    acc1[1] += yl[t][2 * i + 1] * (w1[i] & 0x0F00);
+                    acc1[2] += yl[t][2 * i + 8] * (w1[i] & 0x00F0);
+                    acc1[3] += yl[t][2 * i + 9] * (w1[i] & 0xF000);
+                    acc2[0] += yh[t][2 * i + 0] * (w2[i] & 0x000F);
+                    acc2[1] += yh[t][2 * i + 1] * (w2[i] & 0x0F00);
+                    acc2[2] += yh[t][2 * i + 8] * (w2[i] & 0x00F0);
+                    acc2[3] += yh[t][2 * i + 9] * (w2[i] & 0xF000);
+                }
+                sumf[t][row] += d0 * ((acc1[0] + 1.f / 256.f * acc1[1]) * sc8[0] +
+                                      (acc1[2] + 1.f / 256.f * acc1[3]) * sc8[1] * 1.f / 16.f +
+                                      (acc2[0] + 1.f / 256.f * acc2[1]) * sc8[4] +
+                                      (acc2[2] + 1.f / 256.f * acc2[3]) * sc8[5] * 1.f / 16.f) -
+                                d1 * (sumy[t][0] * sc8[2] + sumy[t][1] * sc8[3] + sumy[t][2] * sc8[6] + sumy[t][3] * sc8[7]);
+            }
+            q1 += args.nb01 / 2;
+            sc += args.nb01 / 2;
+            dh += args.nb01 / 2;
+        }
+        FOR_UNROLL (short t = 0; t < NT; ++t) y4[t] += 4 * QK_K;
+    }
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        device float *d = (device float *)dst + (uint64_t)(t0 + t) * args.ne0;
+        for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
+            float s = simd_sum(sumf[t][row]);
+            if (tiisg == 0) d[first_row + row] = s;
+        }
+    }
+    (void)shmem;
+}
+
+template [[host_name("kernel_mul_mv_q4_K_dense_pair2_f32")]]
+kernel void kernel_mul_mv_q4_K_dense_multi_f32<2, 2, 0>(constant ds4_metal_args_mul_mv &, device const char *, device const char *,
+        device char *, threadgroup char *, uint3, ushort, ushort);
+
 // DS4 attention output low projection, specialized for the fixed block
 // diagonal mapping used by the model:
 //

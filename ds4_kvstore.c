@@ -535,6 +535,9 @@ static bool kv_cache_reason_is_anchor(uint8_t reason) {
            reason == DS4_KVSTORE_REASON_SHUTDOWN;
 }
 
+/* Value density (tokens per byte, decayed hits, anchor prior).  Eviction now
+ * orders by recency first (kv_cache_victim_cmp); this is only a tie-break and
+ * the DS4_KV_EVICT_LEGACY order. */
 double ds4_kvstore_entry_eviction_score(
         const ds4_kvstore_entry *e,
         const ds4_tokens *live,
@@ -564,6 +567,41 @@ double ds4_kvstore_entry_eviction_score(
     return score;
 }
 
+static uint64_t kv_cache_entry_used_at(const ds4_kvstore_entry *e) {
+    return e->last_used ? e->last_used : e->created_at;
+}
+
+/* Eviction order (first victim first):
+ *   1. continued checkpoints that are a strict byte prefix of the incoming
+ *      store: the same conversation, now saved further along;
+ *   2. least recently used (last_used, else created_at);
+ *   3. ties: fewer hits, then the old value-density score (tokens per byte,
+ *      anchor reasons x2), then older creation time.
+ * Recency decides, not value density: a just-saved conversation (hits=0) must
+ * outlive old long saves, or switching back to it re-prefills. */
+static int kv_cache_victim_cmp(const ds4_kvstore_entry *a, bool sa,
+                               const ds4_kvstore_entry *b, bool sb,
+                               const ds4_tokens *live,
+                               uint64_t now) {
+    if (sa != sb) return sa ? -1 : 1;
+    const uint64_t ua = kv_cache_entry_used_at(a);
+    const uint64_t ub = kv_cache_entry_used_at(b);
+    if (ua != ub) return ua < ub ? -1 : 1;
+    if (a->hits != b->hits) return a->hits < b->hits ? -1 : 1;
+    const double va = ds4_kvstore_entry_eviction_score(a, live, now, NULL);
+    const double vb = ds4_kvstore_entry_eviction_score(b, live, now, NULL);
+    if (va != vb) return va < vb ? -1 : 1;
+    if (a->created_at != b->created_at) return a->created_at < b->created_at ? -1 : 1;
+    return 0;
+}
+
+/* DS4_KV_EVICT_LEGACY=1: the pre-2026-12 density-score order, kept only as
+ * the known-bad control for the switch-back tests. */
+static bool kv_cache_evict_legacy(void) {
+    const char *v = getenv("DS4_KV_EVICT_LEGACY");
+    return v && !strcmp(v, "1");
+}
+
 void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                        uint64_t extra_bytes,
                        const ds4_kvstore_eviction_context *incoming) {
@@ -571,45 +609,86 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     if (extra_bytes > kc->budget_bytes) return;
     kv_cache_refresh(kc);
     const uint64_t now = (uint64_t)time(NULL);
+    const bool legacy = kv_cache_evict_legacy();
+    char incoming_sha[41] = {0};
+    if (incoming && incoming->text)
+        ds4_kvstore_sha1_bytes_hex(incoming->text, incoming->text_len,
+                                   incoming_sha);
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
     const uint64_t target = kc->budget_bytes - extra_bytes;
+    if (total <= target) return;
+    bool *superseded = kv_xmalloc((size_t)(kc->len > 0 ? kc->len : 1) * sizeof(bool));
+    for (int i = 0; i < kc->len; i++)
+        superseded[i] = kv_cache_incoming_supersedes_continued(&kc->entry[i],
+                                                               incoming);
     while (total > target && kc->len > 0) {
-        int victim = 0;
-        double victim_score =
-            ds4_kvstore_entry_eviction_score(&kc->entry[0], live, now,
-                                             incoming);
-        for (int i = 1; i < kc->len; i++) {
+        int victim = -1;
+        double victim_score = 0.0;
+        for (int i = 0; i < kc->len; i++) {
+            const ds4_kvstore_entry *e = &kc->entry[i];
+            if (!legacy) {
+                /* The checkpoint being saved and the one saved last are the
+                 * conversations in use: never victims. */
+                if (incoming_sha[0] && !strcmp(e->sha, incoming_sha)) continue;
+                if (kc->protect_sha[0] && !strcmp(e->sha, kc->protect_sha)) continue;
+                if (victim < 0 ||
+                    kv_cache_victim_cmp(e, superseded[i],
+                                        &kc->entry[victim], superseded[victim],
+                                        live, now) < 0)
+                    victim = i;
+                continue;
+            }
             double score =
-                ds4_kvstore_entry_eviction_score(&kc->entry[i], live, now,
-                                                 incoming);
-            if (score < victim_score ||
+                ds4_kvstore_entry_eviction_score(e, live, now, incoming);
+            if (victim < 0 || score < victim_score ||
                 (score == victim_score &&
-                 kc->entry[i].last_used < kc->entry[victim].last_used))
+                 e->last_used < kc->entry[victim].last_used))
             {
                 victim = i;
                 victim_score = score;
             }
         }
-        ds4_kvstore_entry e = kc->entry[victim];
-        if (unlink(e.path) == 0) {
+        if (victim < 0) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
+                    "%s: kv cache over budget by %.2f MiB but only protected entries remain",
+                    kv_log_name(kc),
+                    (double)(total - target) / (1024.0 * 1024.0));
+            break;
+        }
+        ds4_kvstore_entry e = kc->entry[victim];
+        const int unlinked = unlink(e.path) == 0;
+        const int gone = unlinked || errno == ENOENT;   /* already deleted elsewhere: same effect */
+        if (gone) {
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB age=%llus file=%s",
                     kv_log_name(kc),
                     e.tokens,
                     e.hits,
                     (double)e.file_size / (1024.0 * 1024.0),
+                    (unsigned long long)(now > kv_cache_entry_used_at(&e) ?
+                                         now - kv_cache_entry_used_at(&e) : 0),
                     e.path ? e.path : "?");
             if (total >= e.file_size) total -= e.file_size;
             else total = 0;
         } else {
-            total = 0;
+            /* Could not delete: drop it from this pass (it no longer counts
+             * against the target, the next refresh sees it again) and keep
+             * evicting others instead of abandoning the pass (DeepSeek review). */
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache evict failed (%s) file=%s",
+                    kv_log_name(kc), strerror(errno), e.path ? e.path : "?");
+            if (total >= e.file_size) total -= e.file_size;
+            else total = 0;
         }
         ds4_kvstore_entry_free(&e);
         memmove(kc->entry + victim, kc->entry + victim + 1,
                 (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
+        memmove(superseded + victim, superseded + victim + 1,
+                (size_t)(kc->len - victim - 1) * sizeof(superseded[0]));
         kc->len--;
     }
+    free(superseded);
 }
 
 bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
@@ -797,6 +876,13 @@ static bool kv_cache_budget_required(uint64_t file_bytes,
     if (UINT64_MAX - file_bytes < slack) return false;
     if (required_bytes) *required_bytes = file_bytes + slack;
     return true;
+}
+
+uint64_t ds4_kvstore_max_entry_bytes(const ds4_kvstore *kc) {
+    if (!kc || kc->budget_bytes == 0) return UINT64_MAX;
+    const uint64_t b = kc->budget_bytes;
+    return b / 100u * DS4_KVSTORE_MAX_ENTRY_PERCENT +
+           b % 100u * DS4_KVSTORE_MAX_ENTRY_PERCENT / 100u;
 }
 
 bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
@@ -1004,6 +1090,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                      model_id,
                                      quant_bits, ds4_session_ctx(session))) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
+        memcpy(kc->protect_sha, sha, sizeof(kc->protect_sha));
         free(text);
         free(path);
         ds4_tokens_free(&store_tokens);
@@ -1039,6 +1126,27 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                 reason,
                 (double)est_file_bytes / (1024.0 * 1024.0),
                 (double)est_required_bytes / (1024.0 * 1024.0),
+                (double)kc->budget_bytes / (1024.0 * 1024.0));
+        ds4_session_payload_file_free(&staged);
+        free(text);
+        free(path);
+        ds4_tokens_free(&store_tokens);
+        return false;
+    }
+
+    /* A checkpoint is the full live state at store_len tokens and its key is
+     * the whole rendered prefix, so it cannot keep only the newest part.  One
+     * checkpoint above the per-entry cap would flush most of the store (every
+     * other conversation), so skip it instead. */
+    if (est_required_bytes > ds4_kvstore_max_entry_bytes(kc)) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache skipped tokens=%d reason=%s because file size %.2f MiB exceeds the per-entry cap %.2f MiB (%u%% of budget %.2f MiB); a checkpoint cannot be truncated, so this conversation will re-prefill on switch-back",
+                kv_log_name(kc),
+                store_tokens.len,
+                reason,
+                (double)est_required_bytes / (1024.0 * 1024.0),
+                (double)ds4_kvstore_max_entry_bytes(kc) / (1024.0 * 1024.0),
+                DS4_KVSTORE_MAX_ENTRY_PERCENT,
                 (double)kc->budget_bytes / (1024.0 * 1024.0));
         ds4_session_payload_file_free(&staged);
         free(text);
@@ -1142,6 +1250,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         }
         unlink(tmp);
     } else {
+        memcpy(kc->protect_sha, sha, sizeof(kc->protect_sha));
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache stored tokens=%d trimmed=%d reason=%s key=%s size=%.2f MiB save=%.1f ms",
                 kv_log_name(kc),
