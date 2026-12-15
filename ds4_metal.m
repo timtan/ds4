@@ -21308,11 +21308,18 @@ static int ds4_gpu_matmul_quant_impl_tensor(
              * once for a 2-token batch (MTP verify) instead of once per token. */
             static int q4_pair = -1;
             if (q4_pair < 0) { const char *e = getenv("DS4_QWEN4_Q4_PAIR"); q4_pair = e && e[0] == '1'; }
-            /* The pair kernel assumes exactly this call shape: 2 tokens,
+            /* DS4_QWEN4_Q4_PAIR2=1: same idea, the kernel_mul_mv_q4_K_dense_multi_f32<2,2>
+             * form that is bit-identical to the classic kernel on the iPad
+             * and runs at ~130-140 GB/s there (PAIR=1 is neither). */
+            static int q4_pair2 = -1;
+            if (q4_pair2 < 0) { const char *e = getenv("DS4_QWEN4_Q4_PAIR2"); q4_pair2 = e && e[0] == '1' && e[1] == 0; }
+            /* The pair kernels assume exactly this call shape: 2 tokens,
              * ne12 = 1, nr0 = N_R0_Q4_K, grid y = z = 1. */
-            const int pair = q4_pair && n_tok == 2u;
+            const int pair2 = q4_pair2 && n_tok == 2u;
+            const int pair = !pair2 && q4_pair && n_tok == 2u;
             id<MTLComputePipelineState> pipeline =
-                ds4_gpu_get_mul_mv_ext_pipeline(pair ? "kernel_mul_mv_q4_K_dense_pair_f32" : "kernel_mul_mv_q4_K_dense_f32", nsg, 8);
+                ds4_gpu_get_mul_mv_ext_pipeline(pair2 ? "kernel_mul_mv_q4_K_dense_pair2_f32" :
+                                                pair ? "kernel_mul_mv_q4_K_dense_pair_f32" : "kernel_mul_mv_q4_K_dense_f32", nsg, 8);
             if (pipeline) {
                 ds4_gpu_q8_0_matvec_args args = {
                     .ne00 = (int32_t)in_dim,
@@ -21345,7 +21352,7 @@ static int ds4_gpu_matmul_quant_impl_tensor(
                 [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
                 [enc setThreadgroupMemoryLength:32 atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + rows_ptg - 1u) / rows_ptg,
-                                                      pair ? 1u : (NSUInteger)n_tok,
+                                                      (pair || pair2) ? 1u : (NSUInteger)n_tok,
                                                       1)
                      threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
                 ds4_gpu_end_compute_encoder(cb, enc);
@@ -53226,7 +53233,11 @@ int ds4_gpu_qwen4_moe_mid_tensor(
      * Keep explicit generic-specialization settings on their existing path. */
     const bool iq2_nr1 = iq2 && !specialize && nsg == 4u &&
         n_tokens == 1u && in_dim == 2560u && ff_dim == 640u && dispatch_slots >= 8u;
-    const bool iq2xxs = weight_type == 16u && !g_qwen4_stream_weights && !getenv("DS4_QWEN4_NO_IQ2XXS_MID");
+    /* qwen_ios roofline: DS4_QWEN4_IQ2XXS_MID_STREAM=1 also uses the staged-grid
+     * IQ2_XXS mid kernel under SSD streaming (expert address table + masked slots). */
+    static int iq2xxs_stream = -1;
+    if (iq2xxs_stream < 0) { const char *e = getenv("DS4_QWEN4_IQ2XXS_MID_STREAM"); iq2xxs_stream = e && e[0] == '1' && e[1] == 0; }
+    const bool iq2xxs = weight_type == 16u && (!g_qwen4_stream_weights || iq2xxs_stream) && !getenv("DS4_QWEN4_NO_IQ2XXS_MID");
     const uint32_t rows_per_tg = (iq2_nr1 ? 1u : nr) * nsg;
     const int kernel = iq2_nr1 ? QWEN4_K_MOE_MID_IQ2_NR1 : iq2 ? QWEN4_K_MOE_MID_IQ2 :
         iq2xxs ? QWEN4_K_MOE_MID_IQ2XXS : !q4k ? QWEN4_K_MOE_MID : nr == 1u ? QWEN4_K_MOE_MID_Q4K_NR1 : QWEN4_K_MOE_MID_Q4K;
