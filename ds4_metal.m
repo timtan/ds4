@@ -1017,6 +1017,8 @@ static int ds4_gpu_qwen4_hs_drain(void);
 static int qwen4_hs_enabled(void);
 static int g_qwen4_hs_in_service;
 static void qwen4_hs2_note_all_complete(void);
+static void qwen4_hs_before_cache_clear(void);
+static void qwen4_hs2_release_buffers(void);
 static int ds4_gpu_stream_expert_timing_summary_enabled(void);
 static int ds4_gpu_stream_expert_cache_entry_protected(
         uint32_t       layer,
@@ -12276,6 +12278,7 @@ void ds4_gpu_cleanup(void) {
         [g_transient_buffers removeAllObjects];
         ds4_gpu_stream_expert_pread_pool_shutdown();
         ds4_gpu_stream_expert_cache_clear_all(1);
+        qwen4_hs2_release_buffers();
         for (uint32_t layer = 0; layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER; layer++) {
             g_stream_expert_cache_gate_addr_buffers[layer] = nil;
             g_stream_expert_cache_up_addr_buffers[layer] = nil;
@@ -16191,6 +16194,8 @@ static void ds4_gpu_stream_expert_cache_clear_entry(
 }
 
 static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
+    /* queued handshake jobs reference these slabs and address tables */
+    qwen4_hs_before_cache_clear();
     ds4_gpu_stream_expert_pending_load_clear();
     g_stream_expert_cache_done_seq = g_stream_expert_cache_cb_seq;
     g_stream_expert_cache_batch_seq = 0;
@@ -54665,6 +54670,7 @@ typedef struct {
     uint64_t seq;
     __strong id<MTLCommandBuffer> cb;   /* holds the router signal: a failed buffer ends the wait */
     __unsafe_unretained id<MTLBuffer> addr[3];   /* address tables the passes were encoded with */
+    int own_sel;               /* mode 1: selected is our own view, freed after service */
     NSUInteger btab_off;       /* pass B's tables in g_qwen4_hs2_btab */
 } qwen4_hs_job;
 static qwen4_hs_job g_qwen4_hs_q[QWEN4_HS_QUEUE];
@@ -54695,20 +54701,36 @@ static uint32_t qwen4_hs2_ring(void) {
     return n;
 }
 #define QWEN4_HS2_RING qwen4_hs2_ring()
-static id<MTLBuffer> g_qwen4_hs2_args;
 /* Pass B reads its expert addresses from a per-job table, not the layer's:
  * on the M5 (iPad) a cache line the GPU read earlier in the same command
  * buffer (pass A reads the layer table) is not refreshed by an event wait, so
  * addresses the host writes after pass A has started must live in memory the
  * command buffer has not touched yet.  3 tables of n_total_expert entries. */
-static id<MTLBuffer> g_qwen4_hs2_btab;
 #define QWEN4_HS2_BTAB_BYTES ((NSUInteger)3u * DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT * sizeof(uint64_t))
-static uint64_t g_qwen4_hs2_seq, g_qwen4_hs2_done, g_qwen4_hs2_stats_grown_slabs;
+/* seq: jobs numbered so far; committed: jobs whose command buffer was
+ * committed; done: every job below it is known complete. */
+static uint64_t g_qwen4_hs2_seq, g_qwen4_hs2_committed, g_qwen4_hs2_done, g_qwen4_hs2_stats_grown_slabs;
 static double qwen4_hs2_margin_us(void);
+/* Service every queued job and wait for the GPU, then forget the cached
+ * resident slab set (the slabs are about to go). */
+static void qwen4_hs_before_cache_clear(void) {
+    if (g_qwen4_hs_count) {
+        if (!ds4_gpu_wait_pending_command_buffers("expert cache clear") || g_qwen4_hs_count)
+            fprintf(stderr, "ds4: Qwen4 handshake: %u jobs still queued at cache clear\n", g_qwen4_hs_count);
+    }
+    g_qwen4_hs_slabs = nil;
+    g_qwen4_hs_slab_count = 0;
+}
 static void qwen4_hs2_note_all_complete(void) {
-    if (!g_qwen4_hs_count) g_qwen4_hs2_done = g_qwen4_hs2_seq;
+    /* after waiting every pending (= committed) command buffer */
+    if (!g_qwen4_hs_count) g_qwen4_hs2_done = g_qwen4_hs2_committed;
 }
 static id<MTLSharedEvent> g_qwen4_hs2_trace_event;
+static id<MTLBuffer> g_qwen4_hs2_args, g_qwen4_hs2_btab;
+static void qwen4_hs2_release_buffers(void) {   /* cleanup: the GPU is idle */
+    g_qwen4_hs2_args = nil;
+    g_qwen4_hs2_btab = nil;
+}
 static uint64_t g_qwen4_hs2_trace_value;
 static MTLSharedEventListener *g_qwen4_hs2_listener API_AVAILABLE(macos(10.14), ios(12.0));
 
@@ -54717,7 +54739,7 @@ static int qwen4_hs_enabled(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("DS4_QWEN4_EVENT_HANDSHAKE");
-        on = e && e[0] == '1' && e[1] == 0 ? 1 : e && e[0] == '2' && e[1] == 0 ? 2 : 0;
+        on = !e ? 0 : strcmp(e, "1") == 0 ? 1 : strcmp(e, "2") == 0 ? 2 : 0;
     }
     return on;
 }
@@ -54987,6 +55009,9 @@ static int qwen4_hs_service_one(int blocking) {
         }
         g_qwen4_hs_stats.post_ms += ds4_gpu_now_ms() - t_sig;
     }
+    if (job->own_sel) ds4_gpu_tensor_free((ds4_gpu_tensor *)job->selected);
+    job->selected = NULL;
+    job->own_sel = 0;
     g_qwen4_hs_in_service = 0;
     g_qwen4_hs_stats.jobs++;
     g_qwen4_hs_head = (g_qwen4_hs_head + 1u) % QWEN4_HS_QUEUE;
@@ -55019,7 +55044,7 @@ static int qwen4_hs_encode(
         const ds4_gpu_tensor *pf_ids, uint32_t pf_n) {
     const uint32_t budget = ds4_sec_budget_for(table->gate_expert_bytes, table->down_expert_bytes);
     if (!g_batch_cb || g_qwen4_hs_failed || budget == 0 || n_tokens == 0 || n_tokens > QWEN4_HS_MAX_T ||
-        n_tokens * n_slots > budget ||
+        n_slots > DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED || n_tokens * n_slots > budget ||
         !ds4_gpu_stream_expert_slab_enabled() || g_stream_expert_cache_slab_count == 0 ||
         ds4_sec_slots_for(table->gate_expert_bytes, table->down_expert_bytes) < budget ||
         !ds4_gpu_stream_expert_cache_note_expert_size(table->gate_expert_bytes, table->down_expert_bytes) ||
@@ -55075,6 +55100,11 @@ static int qwen4_hs_encode(
         .pf_armed = pf_armed, .pf_ids = pf_ids, .pf_n = pf_n,
     };
     if (pf_armed) job->pf_next = *pf_next;
+    /* The caller's routing tensor may be a temporary view (MTP last-row pass,
+     * freed before the job is serviced): hold a view of our own. */
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_view(selected, 0, (uint64_t)n_tokens * n_slots * sizeof(int32_t));
+    if (sel) { job->selected = sel; job->own_sel = 1; }
+    else ok = 0;   /* serviced (with the caller's tensor, still alive) and failed */
     /* Queue the job before committing: even a failed encode must be released. */
     g_qwen4_hs_count++;
     if (!ds4_gpu_flush_commands()) ok = 0;
@@ -55454,7 +55484,8 @@ static int qwen4_hs2_service_one(int blocking) {
              * skip every slot not yet released.  The call reports failure. */
             g_qwen4_hs_failed = 1;
             const uint32_t zero[3] = {0};
-            qwen4_hs2_write_masks(job, released_a ? mask_a : zero, zero);
+            if (!released_a) qwen4_hs2_write_pass(job, 1u, zero);   /* else pass A may be running */
+            qwen4_hs2_write_pass(job, 2u, zero);
             fprintf(stderr, "ds4: Qwen4 handshake2: layer %u expert service failed\n", table->layer);
         } else if (!split) {
             qwen4_hs2_write_masks(job, mask_a, mask_b);
@@ -55560,6 +55591,8 @@ static int qwen4_hs2_encode(
         uint32_t shared_type, uint32_t shared_down_type,
         int pf_armed, const ds4_gpu_stream_expert_table *pf_next,
         const ds4_gpu_tensor *pf_ids, uint32_t pf_n) {
+    if (n_slots > DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED) return -1;
+    if (g_qwen4_hs_count && !pthread_equal(pthread_self(), g_qwen4_hs_thread)) return -1;
     if (g_batch_cb && !g_qwen4_hs_failed && n_tokens <= QWEN4_HS_MAX_T && g_stream_expert_cache_slab_count != 0 &&
         ds4_gpu_stream_expert_cache_note_expert_size(table->gate_expert_bytes, table->down_expert_bytes) &&
         ds4_sec_slots_for(table->gate_expert_bytes, table->down_expert_bytes) <
@@ -55567,7 +55600,7 @@ static int qwen4_hs2_encode(
         getenv("DS4_QWEN4_HS2_NO_GROW") == NULL) {
         /* queued jobs were encoded with the current slab set: service them
          * first (rare: once per size class when the budget grows) */
-        if (ds4_gpu_qwen4_hs_drain())
+        if (ds4_gpu_qwen4_hs_drain() && g_qwen4_hs_count == 0)
             (void)qwen4_hs2_complete_slabs(table->gate_expert_bytes, table->down_expert_bytes);
     }
     const uint32_t budget = ds4_sec_budget_for(table->gate_expert_bytes, table->down_expert_bytes);
@@ -55715,6 +55748,7 @@ static int qwen4_hs2_encode(
     /* Queue the job before committing: even a failed encode must be released. */
     g_qwen4_hs_count++;
     if (!ds4_gpu_flush_commands()) ok = 0;
+    else g_qwen4_hs2_committed = seq + 1u;
     if (!ok) (void)ds4_gpu_qwen4_hs_drain();
     else qwen4_hs_poll();
     g_qwen4_hs_stats.encode_ms += ds4_gpu_now_ms() - t_enc;
@@ -55776,13 +55810,15 @@ static void qwen_ios_footprint_mib(double *out) {
 
 /* Decode (inference thread, layer 0): lend the prefill reserve to the cache.
  * Only once every base slab is fully allocated, so every slab created while
- * borrowing is appended after them and holds only borrowed slots.  Changing
- * the budget alone is safe with queued handshake jobs: they only see a larger
- * budget. */
+ * borrowing is appended after them and holds only borrowed slots.  A larger
+ * budget lets a load create a slab that a queued handshake-2 job did not
+ * declare resident (its service would fail): service queued jobs first and
+ * do not lend if they cannot be serviced on this thread. */
 static void qwen_ios_borrow_try_activate(void) {
     if (g_qwen_ios_borrow_active || !g_qwen_ios_borrow_bytes || g_qwen_ios_cache_cap ||
         g_qwen_ios_cache_cap_request || g_qwen_ios_borrow_paused || g_stream_expert_cache_mlock_budget_cap ||
         !ds4_gpu_stream_expert_slab_enabled()) return;
+    if (g_qwen4_hs_count && (!ds4_gpu_qwen4_hs_drain() || g_qwen4_hs_count)) return;
     const uint32_t base = ds4_gpu_stream_expert_cache_configured_budget();
     if (!base) return;
     uint64_t slot0 = 0, guard = 0;
