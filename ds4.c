@@ -75263,6 +75263,26 @@ static DS4_MAYBE_UNUSED bool qwen4_streaming_staging_bytes(
     return true;
 }
 
+/* qwen_ios (DS4_QWEN4_DECODE_BORROW=1): the part of the prefill staging
+ * reserve decode may lend to the expert cache.  Decode itself can still
+ * allocate transient compact payloads (a layer outside every cache size
+ * class: up to 3 rows x N_EXPERT_USED experts plus three address tables,
+ * two layers in flight), so that much stays reserved. */
+static DS4_MAYBE_UNUSED uint64_t qwen4_decode_borrow_bytes(
+        const ds4_weights *weights, uint64_t staging) {
+    const char *env = getenv("DS4_QWEN4_DECODE_BORROW");
+    if (!env || env[0] != '1' || !weights || !staging) return 0;
+    uint64_t max_expert = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        uint64_t b = 0;
+        if (streaming_layer_routed_expert_bytes(&weights->layer[il], &b) && b > max_expert) max_expert = b;
+    }
+    const uint64_t addresses = ds4_mul_sat_u64(DS4_N_EXPERT, 3u * sizeof(uint64_t));
+    const uint64_t keep = ds4_mul_sat_u64(ds4_add_sat_u64(
+        ds4_mul_sat_u64(max_expert, 3u * DS4_N_EXPERT_USED), addresses), 2u);
+    return staging > keep ? staging - keep : 0;
+}
+
 /* Leave host headroom while respecting Metal's working-set recommendation.
  * Do not discount that recommendation again: admission separately reserves
  * graph/staging storage and another 2 GiB for the runtime. */
@@ -76392,6 +76412,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         ds4_gpu_set_streaming_expert_cache_budget(e->ssd_streaming_cache_experts);
+#ifdef DS4_HAS_QWEN4_METAL
+        if (qwen4_ssd) {
+            const uint64_t borrow = qwen4_decode_borrow_bytes(&e->weights,
+                                                              e->ssd_streaming_prefill_headroom_bytes);
+            ds4_gpu_qwen_ios_set_decode_borrow(borrow);
+            if (borrow) fprintf(stderr, "ds4: Qwen SSD: decode may borrow %.2f GiB of the %.2f GiB prefill "
+                                        "expert reserve as cache slots\n",
+                                ds4_bytes_to_gib(borrow),
+                                ds4_bytes_to_gib(e->ssd_streaming_prefill_headroom_bytes));
+        }
+#endif
 #if defined(__APPLE__)
         /* Keep the weights used by every token from competing with streamed
          * experts in the file cache. These bytes are already in the model

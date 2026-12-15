@@ -238,6 +238,10 @@ int ds4_gpu_synchronize(void);
 /* qwen_ios (G4): cap the streaming expert cache at runtime (any thread; UINT32_MAX lifts). */
 void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts);
 uint32_t ds4_gpu_qwen_ios_cache_slots(void);
+/* qwen_ios (DS4_QWEN4_DECODE_BORROW): bytes of the prefill expert reserve that
+ * decode may lend to the expert cache; released before any prefill MoE call.
+ * 0 disables (default). */
+void ds4_gpu_qwen_ios_set_decode_borrow(uint64_t bytes);
 
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);
