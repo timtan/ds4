@@ -61913,6 +61913,9 @@ static bool qwen4_graph_prefetch_forecast(ds4_qwen4_gpu_graph *g, const ds4_mode
  *       with the given ids; weights become the router softmax renormalized
  *       over the forced set, as the router itself would weight them.
  *       L may be '*' for every layer.
+ *   DS4_TEST_QWEN4_FORCE_ROUTE=<file>  replace the top-8 of every (pos, layer)
+ *       found in a DS4_TEST_QWEN4_DUMP_ROUTE file (weighted like FORCE_EXPERTS),
+ *       so two devices can be compared on the same expert choices.
  *   DS4_TEST_QWEN4_INJECT_EXPERT_SHIFT=1  known-bad injection: every
  *       selected id becomes (id + 1) mod n_expert.
  *   DS4_TEST_QWEN4_INJECT_GATE_OFFSET=L  known-bad injection (SSD streaming
@@ -61936,6 +61939,8 @@ static struct {
     int active;
     int n_force;
     qwen4_test_force_rule force[QWEN4_TEST_MAX_RULES];
+    int32_t *route;         /* FORCE_ROUTE records {pos, layer, ids[k]} */
+    uint64_t n_route;
     int shift;
     int gate_offset_layer;  /* known-bad: streamed gate rows read one expert late */
     int input_layer;
@@ -61970,6 +61975,20 @@ static void qwen4_test_init(void) {
         if (*p == ';') p++;
         g_qwen4_test.n_force++;
     }
+    const char *fr = getenv("DS4_TEST_QWEN4_FORCE_ROUTE");
+    if (fr && fr[0]) {
+        FILE *f = fopen(fr, "rb");
+        if (!f) ds4_die("DS4_TEST_QWEN4_FORCE_ROUTE: cannot open file");
+        fseek(f, 0, SEEK_END);
+        const long bytes = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        const uint64_t rs = (2u + DS4_N_EXPERT_USED) * sizeof(int32_t);
+        g_qwen4_test.n_route = (uint64_t)bytes / rs;
+        g_qwen4_test.route = xmalloc((size_t)(g_qwen4_test.n_route * rs + 1));
+        if (fread(g_qwen4_test.route, rs, g_qwen4_test.n_route, f) != g_qwen4_test.n_route)
+            ds4_die("DS4_TEST_QWEN4_FORCE_ROUTE: short read");
+        fclose(f);
+    }
     const char *sh = getenv("DS4_TEST_QWEN4_INJECT_EXPERT_SHIFT");
     g_qwen4_test.shift = sh && atoi(sh) != 0;
     const char *go = getenv("DS4_TEST_QWEN4_INJECT_GATE_OFFSET");
@@ -61994,7 +62013,7 @@ static void qwen4_test_init(void) {
         g_qwen4_test.dump_p0 = (uint32_t)strtoul(dp, &end, 10);
         g_qwen4_test.dump_p1 = end && *end == '-' ? (uint32_t)strtoul(end + 1, NULL, 10) : g_qwen4_test.dump_p0;
     }
-    g_qwen4_test.active = g_qwen4_test.n_force || g_qwen4_test.shift || g_qwen4_test.gate_offset_layer >= 0 || g_qwen4_test.input || g_qwen4_test.dump_dir;
+    g_qwen4_test.active = g_qwen4_test.n_force || g_qwen4_test.n_route || g_qwen4_test.shift || g_qwen4_test.gate_offset_layer >= 0 || g_qwen4_test.input || g_qwen4_test.dump_dir;
     if (g_qwen4_test.active)
         fprintf(stderr, "ds4: qwen_ios test hooks on (force rules %d, shift %d, input layer %d, dump %s)\n",
                 g_qwen4_test.n_force, g_qwen4_test.shift, g_qwen4_test.input_layer,
@@ -62022,9 +62041,9 @@ static bool qwen4_test_moe_input(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T
 }
 
 static bool qwen4_test_moe_route(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
-    if (!g_qwen4_test.n_force && !g_qwen4_test.shift) return true;
+    if (!g_qwen4_test.n_force && !g_qwen4_test.n_route && !g_qwen4_test.shift) return true;
     const uint32_t K = DS4_N_EXPERT_USED, NE = DS4_N_EXPERT;
-    bool any = g_qwen4_test.shift != 0;
+    bool any = g_qwen4_test.shift != 0 || g_qwen4_test.n_route != 0;
     for (int i = 0; !any && i < g_qwen4_test.n_force; i++) {
         const qwen4_test_force_rule *r = &g_qwen4_test.force[i];
         any = (r->layer < 0 || r->layer == (int)il) && r->p0 < g->pos + T && r->p1 >= g->pos;
@@ -62047,6 +62066,12 @@ static bool qwen4_test_moe_route(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T
         if (hit) {
             if (hit->n != (int)K) ds4_die("DS4_TEST_QWEN4_FORCE_EXPERTS: each rule needs n_expert_used ids");
             for (uint32_t k = 0; k < K; k++) s[k] = hit->ids[k];
+        }
+        for (uint64_t i = 0; i < g_qwen4_test.n_route; i++) {
+            const int32_t *r = g_qwen4_test.route + i * (2u + K);
+            if (r[0] == (int32_t)pos && r[1] == (int32_t)il) {
+                for (uint32_t k = 0; k < K; k++) s[k] = r[2 + k];
+            }
         }
         if (g_qwen4_test.shift) for (uint32_t k = 0; k < K; k++) s[k] = (s[k] + 1) % (int32_t)NE;
         /* Weights: router softmax over all experts, renormalized over the
@@ -72059,12 +72084,16 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
         float kth = FLT_MAX;
         for (uint32_t i = 0; i < K; i++) if (logits[sel[i]] < kth) kth = logits[sel[i]];
         bool differs = false, ok = true;
+        float worst_gap = 0.0f;
         for (uint32_t i = 0; i < K; i++) {
             bool in = false;
             for (uint32_t j = 0; j < K; j++) in |= eng[i] == sel[j];
             if (!in) {
                 differs = true;
-                if (eng[i] < 0 || (uint32_t)eng[i] >= NE || kth - logits[eng[i]] > g_qwen4_ref_route.tie) ok = false;
+                if (eng[i] < 0 || (uint32_t)eng[i] >= NE) { ok = false; continue; }
+                const float gap = kth - logits[eng[i]];
+                if (gap > worst_gap) worst_gap = gap;
+                if (gap > g_qwen4_ref_route.tie) ok = false;
             }
         }
         if (differs && ok) {
@@ -72075,8 +72104,8 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
                     g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
         } else if (differs) {
             g_qwen4_ref_route.refused++;
-            fprintf(stderr, "ds4: CPU reference keeps its routing (gap > tie): pos %u layer %d\n",
-                    g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
+            fprintf(stderr, "ds4: CPU reference keeps its routing (gap > tie): pos %u layer %d gap %.5f\n",
+                    g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer, (double)worst_gap);
         }
     }
     for (uint32_t d = 0; d < E; d++) out[d] = 0.0f;
