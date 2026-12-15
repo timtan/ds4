@@ -13492,11 +13492,13 @@ int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size) {
 
 /* qwen_ios roofline: DS4_QWEN4_EXPERT_NOCACHE=1 does the explicit expert
  * preads through a second descriptor of the same file with F_NOCACHE (no
- * unified-buffer-cache copy; same bytes). The mmap and other readers of the
- * original descriptor are unaffected. */
+ * pages kept in the unified buffer cache; same bytes). Readahead hints
+ * (F_RDADVISE) keep using the original descriptor, g_model_fd_cached. */
+static int g_model_fd_cached = -1;
 int ds4_gpu_set_model_fd(int fd) {
     if (g_model_fd_nocache >= 0) { close(g_model_fd_nocache); g_model_fd_nocache = -1; }
     g_model_fd = fd;
+    g_model_fd_cached = fd;
     const char *e = getenv("DS4_QWEN4_EXPERT_NOCACHE");
     if (fd >= 0 && e && e[0] == '1') {
         char path[MAXPATHLEN];
@@ -14001,14 +14003,14 @@ static void ds4_gpu_advise_file_range(int fd, uint64_t offset, uint64_t len) {
 }
 
 static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len) {
-    if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd < 0 || len == 0) {
+    if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd_cached < 0 || len == 0) {
         return;
     }
 
 #if defined(F_RDADVISE)
     const int timing = ds4_gpu_stream_expert_timing_summary_enabled();
     const double t0 = timing ? ds4_gpu_now_ms() : 0.0;
-    ds4_gpu_advise_file_range(g_model_fd, offset, len);
+    ds4_gpu_advise_file_range(g_model_fd_cached, offset, len);
     if (timing) {
         g_stream_expert_timing_readahead_calls++;
         g_stream_expert_timing_readahead_bytes += len;
@@ -17648,7 +17650,7 @@ void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
     static dispatch_semaphore_t idle;
     dispatch_once(&once, ^{ idle = dispatch_semaphore_create(1); });
     if (dispatch_semaphore_wait(idle, DISPATCH_TIME_NOW) != 0) return;
-    const int fd = fcntl(g_model_fd, F_DUPFD_CLOEXEC, 0);
+    const int fd = fcntl(g_model_fd_cached >= 0 ? g_model_fd_cached : g_model_fd, F_DUPFD_CLOEXEC, 0);
     if (fd < 0) { dispatch_semaphore_signal(idle); return; }
     const uint64_t gate = table->gate_offset, up = table->up_offset, down = table->down_offset;
     const uint64_t gate_bytes = table->gate_expert_bytes, down_bytes = table->down_expert_bytes;
