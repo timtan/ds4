@@ -55605,7 +55605,11 @@ int ds4_gpu_qwen4_moe_stream_tensor(
     /* DS4_QWEN4_DECODE_BORROW: give the prefill reserve back before any
      * prefill-shaped MoE call; lend it again at the next decode step. */
     if (g_qwen_ios_borrow_active && (mm || n_tokens > 3u) && !qwen_ios_borrow_release()) return 0;
-    if (g_qwen_ios_borrow_bytes && !mm && n_tokens <= 3u && table->layer == 0u) qwen_ios_borrow_try_activate();
+    /* Not in batched mode: lending / releasing mutates the slab table and
+     * syncs the GPU, which must not run beside another slot's forward
+     * (DeepSeek review round 4). */
+    if (g_qwen_ios_borrow_bytes && !g_qwen_ios_caps_disabled && !mm && n_tokens <= 3u && table->layer == 0u)
+        qwen_ios_borrow_try_activate();
     if (n_tokens == 1u && table->layer == 0u) {
         /* qwen_ios diagnostic: DS4_QWEN4_DEBUG_SLEEP_US idles the host (and so
          * the GPU) once per decode token, to test whether added stalls cost
