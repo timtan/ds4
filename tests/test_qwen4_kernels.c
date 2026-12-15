@@ -451,6 +451,57 @@ static uint64_t arena_iq2_xxs(arena_t *a, uint64_t rows, uint64_t cols, double *
 
 #include "../ds4_iq_grids.inc"
 
+/* Independent double shadows following ggml dequantize_row_iq2_xs,
+ * dequantize_row_iq2_s and dequantize_row_iq3_s, in 32-value subblocks. */
+static uint64_t arena_iq_s(arena_t *a, uint32_t type, uint64_t rows, uint64_t cols, double **shadow) {
+    const unsigned bytes = type == 17 ? 74 : type == 22 ? 82 : 110;
+    const uint64_t blocks = rows * (cols / 256);
+    const uint64_t off = arena_alloc(a, blocks * bytes);
+    if (shadow) *shadow = malloc(rows * cols * sizeof(double));
+    for (uint64_t b = 0; b < blocks; b++) {
+        uint8_t *blk = a->base + off + b * bytes;
+        const uint16_t dh = f32_to_f16(0.05f / 64.0f / (1.0f + 0.5f * frand()));
+        const double d = f16_to_f32(dh);
+        memcpy(blk, &dh, 2);
+        for (unsigned i = 2; i < bytes; i++) blk[i] = (uint8_t)rand();
+        const uint8_t *qs = blk + 2, *qh = blk + 66;
+        for (int ib = 0; shadow && ib < 8; ib++) {
+            for (int l = 0; l < 4; l++) {
+                double *y = *shadow + 256*b + 32*ib + 8*l;
+                if (type == 21) {
+                    const int sc = blk[106 + ib/2];
+                    const double db = d * (1 + 2 * (ib % 2 ? sc >> 4 : sc & 15));
+                    const uint8_t signs = blk[74 + 4*ib + l];
+                    for (int h = 0; h < 2; h++) {
+                        const int i = 2*l + h;
+                        const int idx = qs[8*ib + i] | ((qh[ib] << (8-i)) & 256);
+                        const uint8_t *grid = (const uint8_t *)&ds4_iq3s_grid[idx];
+                        for (int j = 0; j < 4; j++)
+                            y[4*h+j] = db * grid[j] * (signs & (1 << (4*h+j)) ? -1 : 1);
+                    }
+                } else {
+                    const int sc = blk[(type == 17 ? 66 : 74) + ib];
+                    const double db = d * (0.5 + (l < 2 ? sc & 15 : sc >> 4)) * 0.25;
+                    const uint8_t *grid;
+                    uint8_t signs;
+                    if (type == 17) {
+                        const int q = qs[8*ib + 2*l] + 256 * qs[8*ib + 2*l + 1];
+                        grid = (const uint8_t *)&ds4_iq2xs_grid[q & 511];
+                        signs = ksigns_iq2xs[q >> 9];
+                    } else {
+                        const int idx = qs[4*ib + l] | ((qh[ib] << (8-2*l)) & 0x300);
+                        grid = (const uint8_t *)&ds4_iq2s_grid[idx];
+                        signs = qs[32 + 4*ib + l];
+                    }
+                    for (int j = 0; j < 8; j++)
+                        y[j] = db * grid[j] * (signs & (1 << j) ? -1 : 1);
+                }
+            }
+        }
+    }
+    return off;
+}
+
 /* qwen_ios patch: iq3_xxs rows: 98-byte super-blocks of 256 (d, 64 grid
  * indices, then per 32 one u32 of 4 x 7 sign bits + 4-bit scale); the shadow
  * follows llama.cpp's dequantize_row_iq3_xxs. */
@@ -1714,6 +1765,7 @@ static void test_attention_rows(arena_t *a) {
 /* ---- routed experts ---- */
 
 static uint64_t arena_tier(arena_t *a, uint32_t wtype, uint64_t rows, uint64_t cols, double **shadow) {
+    if (wtype == 17u || wtype == 21u || wtype == 22u) return arena_iq_s(a, wtype, rows, cols, shadow);
     if (wtype == 39u) return arena_mxfp4(a, rows, cols, shadow);
     return wtype == 12u ? arena_q4_K(a, rows, cols, shadow, 0.05f) :
            wtype == 10u ? arena_q2_K(a, rows, cols, shadow, 0.05f) :
@@ -1830,11 +1882,15 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     double *gate_w, *up_w, *down_w, *sg_w, *su_w, *sd_w;
     uint64_t gate_off, up_off, down_off, sg_off, su_off, sd_off;
     const bool q8 = wtype != 0u;
-    const char *tier_name = wtype == 12u ? "q4_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 18u ? "iq3_xxs" : wtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+    const char *tier_name = wtype == 12u ? "q4_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 18u ? "iq3_xxs" :
+                        wtype == 17u ? "iq2_xs" : wtype == 22u ? "iq2_s" : wtype == 21u ? "iq3_s" : wtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
     if (q8) {
         gate_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &gate_w);
         up_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &up_w);
         down_off = arena_tier(a, dtype, (uint64_t)NE * E, DF, &down_w);
+        /* Negative control: expert zero is selected first. Change one IQ2_XS
+         * sign index after computing its independent shadow. */
+        if (dtype == 17 && getenv("DS4_TEST_QWEN4_IQ_S_CORRUPT")) a->base[down_off + 3] ^= 0xfe;
         sg_off = arena_q8_0(a, F, E, &sg_w, 0.05f);
         su_off = arena_q8_0(a, F, E, &su_w, 0.05f);
         sd_off = arena_q8_0(a, E, F, &sd_w, 0.05f);
@@ -1985,6 +2041,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *ginj = upload(injv, (uint64_t)T * 4 * CH * 4);
     require_ok(ds4_gpu_qwen4_moe_reduce_tensor(gout, gpart, gw, gsg, NULL, gR, ginj, T, slots, n_out, E, 4), "moe reduce");
     const char *dname = dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : dtype == 18u ? "iq3_xxs" :
+                        dtype == 17u ? "iq2_xs" : dtype == 22u ? "iq2_s" : dtype == 21u ? "iq3_s" :
                         dtype == 16u ? "iq2_xxs" : q8 ? "q8_0" : "f32";
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: reduce+combine", dname, E, F, slots, T);
     check_tensor(name, gR, R_ref, (uint64_t)T * 4 * E, 2e-5);
@@ -2021,7 +2078,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
         free(cnt);
         snprintf(name, sizeof(name), "moe mm %s E=%u F=%u slots=%u T=%u: mid", tier_name, E, F, slots, T);
         check_tensor(name, gmid2, mid_r, (uint64_t)T * slots * F, 3e-3);
-        snprintf(name, sizeof(name), "moe mm %s E=%u F=%u slots=%u T=%u: down", tier_name, E, F, slots, T);
+        snprintf(name, sizeof(name), "moe mm %s E=%u F=%u slots=%u T=%u: down", dname, E, F, slots, T);
         check_tensor(name, gpart2, part_r, (uint64_t)T * slots * E, 3e-3);
         free(part_r); free(mid_r);
         ds4_gpu_tensor_free(gpart2); ds4_gpu_tensor_free(gmid2); ds4_gpu_tensor_free(gcounts); ds4_gpu_tensor_free(glists);
@@ -4713,6 +4770,21 @@ int main(void) {
     }
 #endif
     if (getenv("DS4_TEST_QWEN4_DECODE_FUSIONS")) { test_decode_fusions(&arena); return 0; }
+    if (getenv("DS4_TEST_QWEN4_IQ_S_ONLY")) {
+        const uint32_t types[] = {17, 22, 21};
+        const uint32_t Ts[] = {1, 2, 3, 37, 100};
+        for (unsigned f = 0; f < 3; f++) {
+            for (unsigned i = 0; i < 5; i++) {
+                test_moe_types(&arena, 16, 8, 2048, 512, Ts[i], 16, types[f]);
+                test_moe_types(&arena, 16, 8, 2048, 512, Ts[i], types[f], 10);
+                test_moe_types(&arena, 16, 8, 2048, 512, Ts[i], types[f], types[f]);
+            }
+        }
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        puts("all Qwen IQ2_XS, IQ2_S and IQ3_S routed expert tests passed");
+        return 0;
+    }
     if (getenv("DS4_TEST_QWEN4_IQ3_ONLY")) {
         /* qwen_ios patch: IQ3_XXS routed experts (Qwen4-35B-A3B shape E=2048 F=512),
          * as down beside IQ2_XXS gate/up and as gate/up beside Q2_K / IQ3_XXS down;
