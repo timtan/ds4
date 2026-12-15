@@ -52243,6 +52243,9 @@ static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
     case 12u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 144u;   /* q4_K */
     case 10u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 84u;    /* q2_K */
     case 16u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 66u;    /* iq2_xxs */
+    case 17u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 74u;    /* iq2_xs */
+    case 21u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 110u;   /* iq3_s */
+    case 22u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 82u;    /* iq2_s */
     case 18u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 98u;    /* iq3_xxs (qwen_ios patch) */
     case 39u: return (in_dim / 32u) * 17u;   /* mxfp4 */
     case 2u:  return (in_dim / 32u) * 18u;   /* q4_0 */
@@ -53878,7 +53881,7 @@ static ds4_gpu_tensor *qwen4_nax_half_operand(ds4_gpu_tensor **slot, uint64_t *s
 
 static bool qwen4_moe_mm_weight_type(uint32_t t) {
     return t == 8u || t == 39u || t == 12u || t == 10u || t == 16u || t == 2u || t == 30u ||
-           t == 18u;   /* qwen_ios patch: IQ3_XXS: simdgroup tiles only (no tensor-op tiles) */
+           t == 17u || t == 18u || t == 21u || t == 22u;   /* IQ: simdgroup tiles only (no tensor-op tiles) */
 }
 
 static bool qwen4_moe_mm_tails(uint32_t type, uint32_t nt) {
