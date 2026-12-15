@@ -38,7 +38,7 @@
 #include <mach/mach_time.h>
 typedef struct { double t; int16_t kind; int16_t layer; int32_t aux; } ds4_rl_ev;
 static int32_t g_rl_cbseq;
-static ds4_rl_ev *g_rl_ev; static uint32_t g_rl_n, g_rl_cap;
+static ds4_rl_ev *g_rl_ev; static uint32_t g_rl_n, g_rl_cap, g_rl_dropped;
 static int g_rl_state = -1; /* -1 unread, 0 off, 1 on */
 static int g_rl_first, g_rl_count, g_rl_step = -1, g_rl_active;
 static pthread_mutex_t g_rl_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -64,9 +64,13 @@ static int ds4_rl_enabled(void) {
 static void ds4_rl_push(double t, int kind, int layer, int aux) {
     pthread_mutex_lock(&g_rl_mu);
     if (g_rl_n < g_rl_cap) g_rl_ev[g_rl_n++] = (ds4_rl_ev){t, (int16_t)kind, (int16_t)layer, aux};
+    else g_rl_dropped++;
     pthread_mutex_unlock(&g_rl_mu);
 }
-/* kind: 1 step begin; 10/11 sync wait begin/end; 12/13 pread begin/end;
+/* Single-threaded by design: marks come from the session thread that
+ * encodes; only the completion handlers run elsewhere (they take g_rl_mu).
+ * Layer tags are approximate outside marked phases (-2 verify, 40 draft,
+ * -3/-4 after them).  kind: 1 step begin; 10/11 sync wait begin/end; 12/13 pread begin/end;
  * 14 moe commit; 16/17 cb wait begin/end; 18/19 ngram begin/end;
  * 20/21 draft begin/end; 22/23 verify begin/end; 30/31 cb gpu start/end */
 void ds4_rl_mark(int kind, int layer) {
@@ -90,7 +94,7 @@ static void ds4_rl_attach_cb(id<MTLCommandBuffer> cb, int layer, int waited) {
 static void ds4_rl_dump(void) {
     if (!ds4_rl_enabled()) return;
     pthread_mutex_lock(&g_rl_mu);
-    fprintf(stderr, "ds4: RL trace %u events (steps %d..%d)\n", g_rl_n, g_rl_first, g_rl_first + g_rl_count - 1);
+    fprintf(stderr, "ds4: RL trace %u events, %u dropped (steps %d..%d)\n", g_rl_n, g_rl_dropped, g_rl_first, g_rl_first + g_rl_count - 1);
     for (uint32_t i = 0; i < g_rl_n; i++)
         fprintf(stderr, "RL %.4f %d %d %d\n", g_rl_ev[i].t * 1e3, g_rl_ev[i].kind, g_rl_ev[i].layer, g_rl_ev[i].aux);
     g_rl_n = 0;
@@ -21304,6 +21308,8 @@ static int ds4_gpu_matmul_quant_impl_tensor(
              * once for a 2-token batch (MTP verify) instead of once per token. */
             static int q4_pair = -1;
             if (q4_pair < 0) { const char *e = getenv("DS4_QWEN4_Q4_PAIR"); q4_pair = e && e[0] == '1'; }
+            /* The pair kernel assumes exactly this call shape: 2 tokens,
+             * ne12 = 1, nr0 = N_R0_Q4_K, grid y = z = 1. */
             const int pair = q4_pair && n_tok == 2u;
             id<MTLComputePipelineState> pipeline =
                 ds4_gpu_get_mul_mv_ext_pipeline(pair ? "kernel_mul_mv_q4_K_dense_pair_f32" : "kernel_mul_mv_q4_K_dense_f32", nsg, 8);

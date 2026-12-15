@@ -53,8 +53,10 @@ int proc_pid_rusage(int pid, int flavor, void **buffer);
 #include <time.h>
 #include <unistd.h>
 
-void ds4_rl_mark(int kind, int layer);
-void ds4_rl_set_layer(int layer);
+/* qwen_ios roofline trace (DS4_QWEN4_TRACE): real definitions live in
+ * ds4_metal.m; these weak no-ops keep CPU / CUDA builds linking. */
+__attribute__((weak)) void ds4_rl_mark(int kind, int layer) { (void)kind; (void)layer; }
+__attribute__((weak)) void ds4_rl_set_layer(int layer) { (void)layer; }
 #include "ds4.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
@@ -62799,7 +62801,7 @@ qwen_layer_done:
         ok = ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * DS4_N_VOCAB * sizeof(float)) != 0;
         /* qwen_ios roofline: DS4_TEST_QWEN4_LOGIT_HASH=1 prints an FNV-1a hash of
          * every logits row read back (bit-identity checks for lossless changes). */
-        if (ok && getenv("DS4_TEST_QWEN4_LOGIT_HASH")) {
+        if (ok && getenv("DS4_TEST_QWEN4_LOGIT_HASH") && getenv("DS4_TEST_QWEN4_LOGIT_HASH")[0] == '1') {
             static uint64_t lh_n;
             for (uint32_t r = 0; r < rows; r++) {
                 const unsigned char *b = (const unsigned char *)(logits_out + (size_t)r * DS4_N_VOCAB);
