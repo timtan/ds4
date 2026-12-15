@@ -60408,7 +60408,8 @@ static void qwen4_test_check_ids(const int32_t *ids, uint32_t k, const char *wha
 
 /* Load a DS4_TEST_QWEN4_DUMP_ROUTE file: records {i32 pos, i32 layer,
  * i32 ids[k]}. Dies on open/seek/read errors, a trailing partial record,
- * an empty file, negative pos/layer, or bad ids. */
+ * an empty file, negative pos/layer, bad ids, or two records for the same
+ * (pos, layer). */
 static int32_t *qwen4_test_load_route(const char *path, const char *what, uint64_t *n_out) {
     const uint64_t K = DS4_N_EXPERT_USED, rs = (2u + K) * sizeof(int32_t);
     FILE *f = fopen(path, "rb");
@@ -60433,6 +60434,16 @@ static int32_t *qwen4_test_load_route(const char *path, const char *what, uint64
             exit(1);
         }
         qwen4_test_check_ids(r + 2, (uint32_t)K, what);
+        /* one record per (pos, layer): a repeat (e.g. two runs appended to the
+         * same dump file) would silently replace the earlier choice */
+        for (uint64_t j = 0; j < i; j++) {
+            const int32_t *q = rec + j * (2u + K);
+            if (q[0] == r[0] && q[1] == r[1]) {
+                fprintf(stderr, "ds4: %s: records %llu and %llu both give pos %d layer %d\n", what,
+                        (unsigned long long)j, (unsigned long long)i, r[0], r[1]);
+                exit(1);
+            }
+        }
     }
     *n_out = n;
     return rec;
