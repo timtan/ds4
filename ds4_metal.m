@@ -13784,9 +13784,9 @@ static uint32_t ds4_gpu_stream_expert_cache_requested_budget(void) {
 /* qwen_ios patch (G4): a runtime cap on the expert cache, set by
  * ds4_gpu_qwen_ios_request_cache_cap() (memory warnings) and applied at the next
  * Qwen4 MoE layer 0 after a full GPU sync.  0 = no cap. */
-static uint32_t g_qwen_ios_cache_cap;
+static _Atomic uint32_t g_qwen_ios_cache_cap;   /* also read by the async expert-load worker */
 static _Atomic uint32_t g_qwen_ios_cache_cap_request;   /* 0 = none, UINT32_MAX = lift the cap */
-static _Atomic uint32_t g_qwen_ios_cache_cap_applied;
+static _Atomic uint32_t g_qwen_ios_cache_cap_applied = UINT32_MAX;   /* last applied request; UINT32_MAX = none */
 static int g_qwen_ios_cache_cap_debug_next;
 static __weak id<MTLBuffer> g_qwen_ios_dbg_weak_slab;   /* slots after the last apply, for the app */
 
@@ -13805,10 +13805,9 @@ static uint64_t g_qwen_ios_borrow_stats[4];   /* activations, releases, evicted 
 /* qwen_ios (adaptive cap): the app pauses lending while an artifact WebView is
  * open; a lent reserve is given back at the next layer 0. */
 static _Atomic int g_qwen_ios_borrow_paused;
-/* Per slab, the local slot range [lo, hi) a partial cap gave back with
- * MADV_FREE_REUSABLE; MADV_FREE_REUSE'd again when a later cap allows it. */
-static uint32_t g_qwen_ios_slab_rel_lo[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
-static uint32_t g_qwen_ios_slab_rel_hi[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
+/* Per slab, its original slot count while a cap has cut it (0 = not cut);
+ * a slab with buffer nil, count 0 and full != 0 is dormant. */
+static uint32_t g_qwen_ios_slab_full[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
 
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
     uint32_t budget = ds4_gpu_stream_expert_cache_requested_budget();
@@ -16213,6 +16212,7 @@ static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
     g_stream_expert_cache_free_slot_count = 0;
     g_stream_expert_cache_slab_slot_bytes = 0;
     g_qwen_ios_borrow_active = 0;   /* every slab is gone; re-armed by the next decode */
+    memset(g_qwen_ios_slab_full, 0, sizeof(g_qwen_ios_slab_full));   /* no dormant / cut slabs left */
     memset(g_sec_class_entries, 0, sizeof(g_sec_class_entries));
     memset(g_sec_class_free_count, 0, sizeof(g_sec_class_free_count));
     memset(g_sec_slab_slot_bytes, 0, sizeof(g_sec_slab_slot_bytes));
@@ -55125,6 +55125,7 @@ static int qwen_ios_borrow_release(void) {
             g_stream_expert_cache_slab_slots_used[i] = 0;
             g_sec_slab_slot_bytes[i] = 0;
             g_sec_slab_class[i] = 0;
+            g_qwen_ios_slab_full[i] = 0;
         }
         g_stream_expert_cache_slab_count = first_slab;
         g_stream_expert_cache_slab_total_slots = first_slot;
@@ -55145,24 +55146,32 @@ static int qwen_ios_borrow_release(void) {
     return 1;
 }
 
-/* Usable expert slots: every allocated slot, or fewer while a cap holds the
- * budget below what the slabs could hold. */
+/* Usable expert slots: the slots of every live slab (a cap shrinks the
+ * per-slab slot count, see qwen_ios_apply_cache_cap). */
 uint32_t ds4_gpu_qwen_ios_cache_slots(void) {
-    const uint32_t total = g_stream_expert_cache_slab_total_slots;
-    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
-    return budget && budget < total ? budget : total;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_stream_expert_cache_slab_count; i++)
+        if (g_stream_expert_cache_slabs[i]) n += g_stream_expert_cache_slab_slot_count[i];
+    return n;
 }
 
-/* Apply a pending cap (inference thread, layer 0).  Slot-level and partial:
- * the borrowed reserve goes first; then, per slab and size class, every slot
- * beyond the class's capped budget loses its expert (only those experts are
- * evicted, the rest stay resident), is unlocked and its pages are given back
- * (MADV_FREE_REUSABLE).  Slabs keep their size, so raising the cap later only
- * lets the cache refill those slots (after MADV_FREE_REUSE).  Output is
- * unchanged: only residency changes. */
-static int qwen_ios_apply_cache_cap(void) {
-    const uint32_t req = __c11_atomic_exchange(&g_qwen_ios_cache_cap_request, 0u, __ATOMIC_SEQ_CST);
-    if (!req) return 1;
+/* The cap the engine last applied (UINT32_MAX = none); the app compares it
+ * with what it requested and re-sends when an apply failed. */
+uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void) {
+    return g_qwen_ios_cache_cap_applied;
+}
+
+/* Apply a pending cap (inference thread, between forwards or at layer 0).
+ * Slot-level and partial: the borrowed reserve goes first; then, per slab and
+ * size class, the slab's slot count is cut to what fits the capped class
+ * budget (the allocator never hands out a slot beyond it), the experts in the
+ * cut slots are evicted (the rest stay resident), those slots are unlocked and
+ * their pages given back.  A slab cut to zero slots is released (its pages
+ * really return: the no-copy deallocator unmaps them) and stays in the table
+ * as dormant (count 0, buffer nil, g_qwen_ios_slab_full = its size) until a
+ * larger cap revives it.  Raising the cap restores slot counts up to the
+ * original slab sizes.  Output is unchanged: only residency changes. */
+static int qwen_ios_apply_cache_cap_req(uint32_t req) {
     const double t0 = ds4_gpu_now_ms();
     if (!qwen_ios_borrow_release()) return 0;   /* no-op unless lending */
     if (!ds4_gpu_qwen4_hs_drain()) return 0;
@@ -55181,33 +55190,27 @@ static int qwen_ios_apply_cache_cap(void) {
         /* no slabs: per-expert buffers, drop them all (refills up to the cap) */
         if (g_qwen_ios_cache_cap) { @autoreleasepool { ds4_gpu_stream_expert_cache_clear_all(0); } evicted = entries0; }
     } else {
-        /* keep[i]: slots of slab i (local, from its start) inside its class budget */
+        /* keep[i]: slots of slab i (from its start) inside its class's capped budget,
+         * counted over the slabs' full (original) sizes */
         uint32_t keep[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
         uint32_t cum[DS4_STREAM_EXPERT_MAX_CLASSES] = {0};
         const uint32_t n_slabs = g_stream_expert_cache_slab_count;
         for (uint32_t i = 0; i < n_slabs; i++) {
             const uint32_t c = g_sec_n_classes ? g_sec_slab_class[i] : 0u;
-            const uint32_t count = g_stream_expert_cache_slab_slot_count[i];
-            const uint32_t budget = c >= DS4_STREAM_EXPERT_MAX_CLASSES ? 0u :
-                g_sec_n_classes ? ds4_sec_class_budget(c) : ds4_gpu_stream_expert_cache_configured_budget();
-            if (c >= DS4_STREAM_EXPERT_MAX_CLASSES || budget == 0) { keep[i] = count; continue; }
-            keep[i] = cum[c] >= budget ? 0u : (budget - cum[c] < count ? budget - cum[c] : count);
-            cum[c] += count;
+            const uint32_t full = g_qwen_ios_slab_full[i] ? g_qwen_ios_slab_full[i] : g_stream_expert_cache_slab_slot_count[i];
+            if (c >= DS4_STREAM_EXPERT_MAX_CLASSES) { keep[i] = g_stream_expert_cache_slab_slot_count[i]; continue; }
+            /* a class whose share rounds to zero gets no slots (its experts take the overflow path) */
+            const uint32_t budget = g_sec_n_classes ? ds4_sec_class_budget(c) : ds4_gpu_stream_expert_cache_configured_budget();
+            keep[i] = cum[c] >= budget ? 0u : (budget - cum[c] < full ? budget - cum[c] : full);
+            cum[c] += full;
         }
-        if (getenv("DS4_QWEN_IOS_CAP_DEBUG")) {
-            uint32_t in_slab[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS] = {0};
-            for (uint32_t l = 0; l < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER; l++)
-                for (uint32_t x = 0; x < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT; x++) {
-                    const ds4_gpu_stream_expert_cache_entry *e = &g_stream_expert_cache[l][x];
-                    uint32_t slab = UINT32_MAX;
-                    if (e->valid && e->slab_backed && ds4_gpu_stream_expert_slab_slot_range(e->slab_slot, &slab, NULL) && slab < n_slabs) in_slab[slab]++;
-                }
+        if (getenv("DS4_QWEN_IOS_CAP_DEBUG"))
             for (uint32_t i = 0; i < n_slabs; i++)
-                fprintf(stderr, "ds4: cap debug slab %u class %u start %u count %u used %u keep %u entries %u%s\n", i,
+                fprintf(stderr, "ds4: cap debug slab %u class %u start %u count %u full %u used %u keep %u%s\n", i,
                         (unsigned)g_sec_slab_class[i], g_stream_expert_cache_slab_start_slot[i], g_stream_expert_cache_slab_slot_count[i],
-                        g_stream_expert_cache_slab_slots_used[i], keep[i], in_slab[i], g_stream_expert_cache_slabs[i] ? "" : " dormant");
-        }
-        /* evict the experts held in dropped slots (the GPU is idle) */
+                        g_qwen_ios_slab_full[i], g_stream_expert_cache_slab_slots_used[i], keep[i],
+                        g_stream_expert_cache_slabs[i] ? "" : " dormant");
+        /* evict the experts held in cut slots (the GPU is idle) */
         for (uint32_t l = 0; l < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER; l++) {
             if (!g_stream_expert_cache_layer_count[l]) continue;
             for (uint32_t x = 0; x < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT; x++) {
@@ -55225,7 +55228,7 @@ static int qwen_ios_apply_cache_cap(void) {
                 evicted++;
             }
         }
-        /* free lists: only slots that stay */
+        /* free lists: only slots that stay (checked against the live counts, before they change) */
 #define QWEN_IOS_SLOT_KEPT(s) ({ uint32_t sl_ = UINT32_MAX; \
             ds4_gpu_stream_expert_slab_slot_range((s), &sl_, NULL) && sl_ < n_slabs && \
             (s) < g_stream_expert_cache_slab_start_slot[sl_] + keep[sl_]; })
@@ -55248,74 +55251,104 @@ static int qwen_ios_apply_cache_cap(void) {
             const uint64_t sb = g_sec_slab_slot_bytes[i];
             const uint32_t start = g_stream_expert_cache_slab_start_slot[i];
             const uint32_t count = g_stream_expert_cache_slab_slot_count[i];
-            if (!sb || !count) continue;
+            const uint32_t full = g_qwen_ios_slab_full[i] ? g_qwen_ios_slab_full[i] : count;
+            const uint32_t used = g_stream_expert_cache_slab_slots_used[i];
+            if (!sb || !full) continue;
             if (!g_stream_expert_cache_slabs[i]) {
-                /* dormant (dropped by an earlier cap): revive when the cap allows it again */
-                if (!keep[i]) continue;
-                id<MTLBuffer> nb = ds4_gpu_stream_expert_alloc_slab_buffer((uint64_t)count * sb, @"ds4_stream_expert_slab");
-                if (!nb) { keep[i] = 0; continue; }
+                if (!g_qwen_ios_slab_full[i] || !keep[i]) continue;   /* not ours / stays dormant */
+                /* revive: map the slab's full (virtual) size so slot offsets stay
+                 * fixed; pages are only touched for the keep[i] usable slots */
+                id<MTLBuffer> nb = ds4_gpu_stream_expert_alloc_slab_buffer((uint64_t)full * sb, @"ds4_stream_expert_slab");
+                if (!nb) continue;
                 g_stream_expert_cache_slabs[i] = nb;
-                g_qwen_ios_slab_rel_lo[i] = g_qwen_ios_slab_rel_hi[i] = 0;
+                g_stream_expert_cache_slab_slot_count[i] = keep[i];
                 for (uint32_t k = keep[i]; k > 0; k--) ds4_gpu_stream_expert_slab_push_free_slot(start + k - 1);
-                g_stream_expert_cache_slab_slots_used[i] = keep[i];   /* slots beyond: handed out fresh */
+                g_stream_expert_cache_slab_slots_used[i] = keep[i];
+                g_qwen_ios_slab_full[i] = keep[i] == full ? 0u : full;
                 reused += (uint64_t)keep[i] * sb;
                 slabs_changed = 1;
                 continue;
             }
             uint8_t *base = (uint8_t *)[g_stream_expert_cache_slabs[i] contents];
-            const uint32_t used = g_stream_expert_cache_slab_slots_used[i];
             if (!base) continue;
-            uint32_t lo = g_qwen_ios_slab_rel_lo[i], hi = g_qwen_ios_slab_rel_hi[i];
-            if (hi > count) hi = count;
-            if (lo >= hi) lo = hi = 0;
-            if (lo < hi && keep[i] > lo) {   /* re-allowed slots: count their pages again */
-                const uint32_t end = keep[i] < hi ? keep[i] : hi;
-                (void)madvise(base + (uint64_t)lo * sb, (size_t)((uint64_t)(end - lo) * sb), MADV_FREE_REUSE);
-                reused += (uint64_t)(end - lo) * sb;
-                lo = end;
-                if (lo >= hi) lo = hi = 0;
-            }
-            if (used < keep[i]) {   /* hand the re-allowed fresh slots out through the free list */
+            if (keep[i] > count) {
+                /* grow: count the pages of the re-allowed slots again, and hand
+                 * them out through the free list */
+                (void)madvise(base + (uint64_t)count * sb, (size_t)((uint64_t)(keep[i] - count) * sb), MADV_FREE_REUSE);
+                reused += (uint64_t)(keep[i] - count) * sb;
+                g_stream_expert_cache_slab_slot_count[i] = keep[i];
                 for (uint32_t k = keep[i]; k > used; k--) ds4_gpu_stream_expert_slab_push_free_slot(start + k - 1);
                 g_stream_expert_cache_slab_slots_used[i] = keep[i];
-            }
-            if (used > keep[i]) {
-                for (uint32_t s = start + keep[i]; s < start + used && s < DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES; s++) {
+            } else if (keep[i] < count) {
+                const uint32_t hi = used > keep[i] ? used : keep[i];
+                for (uint32_t s = start + keep[i]; s < start + hi && s < DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES; s++) {
                     if (g_stream_expert_cache_slab_slot_locked[s]) (void)ds4_gpu_stream_expert_slab_unlock_slot(s);
                     g_stream_expert_cache_slab_slot_locked[s] = 0;
                 }
-                const uint64_t off = (uint64_t)keep[i] * sb, len = (uint64_t)(used - keep[i]) * sb;
-                (void)madvise(base + off, (size_t)len, MADV_FREE_REUSABLE);
-                released += len;
-                if (!keep[i]) {
-                    /* the whole slab is beyond the cap: drop it so its pages really
-                     * return (the no-copy deallocator unmaps them); it stays in the
-                     * table as dormant, full and without slots, until revived */
-                    @autoreleasepool { g_stream_expert_cache_slabs[i] = nil; }
-                    g_stream_expert_cache_slab_slots_used[i] = count;
-                    lo = hi = 0;
-                    slabs_changed = 1;
-                } else {
-                    lo = lo < hi ? (lo < keep[i] ? lo : keep[i]) : keep[i];
-                    hi = hi > used ? hi : used;
-                    g_stream_expert_cache_slab_slots_used[i] = keep[i];
+                if (hi > keep[i]) {
+                    const uint64_t len = (uint64_t)(hi - keep[i]) * sb;
+                    (void)madvise(base + (uint64_t)keep[i] * sb, (size_t)len, MADV_FREE_REUSABLE);
+                    released += len;
                 }
+                if (!keep[i]) {
+                    /* the whole slab is beyond the cap: drop it so its pages really return */
+                    @autoreleasepool { g_stream_expert_cache_slabs[i] = nil; }
+                    slabs_changed = 1;
+                }
+                g_stream_expert_cache_slab_slot_count[i] = keep[i];
+                if (g_stream_expert_cache_slab_slots_used[i] > keep[i]) g_stream_expert_cache_slab_slots_used[i] = keep[i];
             }
-            g_qwen_ios_slab_rel_lo[i] = lo;
-            g_qwen_ios_slab_rel_hi[i] = hi;
+            g_qwen_ios_slab_full[i] = g_stream_expert_cache_slab_slot_count[i] == full ? 0u : full;
         }
         if (slabs_changed) { g_qwen4_hs_slabs = nil; g_qwen4_hs_slab_count = 0; }
     }
-    g_qwen_ios_cache_cap_applied = ds4_gpu_qwen_ios_cache_slots();
+    g_qwen_ios_cache_cap_applied = req;
     g_qwen_ios_cache_cap_debug_next = 1;
     double fp1 = 0.0;
     qwen_ios_footprint_mib(&fp1);
     fprintf(stderr, "ds4: qwen_ios cache cap: phys_footprint after release %.0f MiB (rss %.0f MiB)\n", fp1, qwen_ios_rss_mib());
     fprintf(stderr, "ds4: qwen_ios cache cap %s: slots %u -> %u (cap %u), experts %u -> %u (evicted %u), released %.0f MiB, reused %.0f MiB, %.1f ms\n",
-            g_qwen_ios_cache_cap ? "set" : "lifted", before, ds4_gpu_qwen_ios_cache_slots(), g_qwen_ios_cache_cap,
+            g_qwen_ios_cache_cap ? "set" : "lifted", before, ds4_gpu_qwen_ios_cache_slots(), (uint32_t)g_qwen_ios_cache_cap,
             entries0, g_stream_expert_cache_entry_count, evicted, released / 1048576.0, reused / 1048576.0, ds4_gpu_now_ms() - t0);
     if (had_batch && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
     return 1;
+}
+
+static int qwen_ios_apply_cache_cap(void) {
+    const uint32_t req = __c11_atomic_exchange(&g_qwen_ios_cache_cap_request, 0u, __ATOMIC_SEQ_CST);
+    if (!req) return 1;
+    if (qwen_ios_apply_cache_cap_req(req)) return 1;
+    /* failed: re-arm unless a newer request arrived meanwhile */
+    uint32_t zero = 0;
+    (void)__c11_atomic_compare_exchange_strong(&g_qwen_ios_cache_cap_request, &zero, req, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    fprintf(stderr, "ds4: qwen_ios cache cap %u failed; re-armed\n", req);
+    return 0;
+}
+
+/* Pending work for the idle path: a cap request, or a lent reserve while
+ * lending is paused. */
+int ds4_gpu_qwen_ios_cap_pending(void) {
+    return g_qwen_ios_cache_cap_request != 0 || (g_qwen_ios_borrow_paused && g_qwen_ios_borrow_active);
+}
+
+/* Idle path (the server's cap thread, holding its inference lock, so no
+ * forward is running and none can start): apply a pending cap / give a lent
+ * reserve back now instead of at the next layer 0. */
+int ds4_gpu_qwen_ios_apply_pending_cap(void) {
+    if (!g_initialized || !ds4_gpu_qwen_ios_cap_pending()) return 1;
+    int ok = 1;
+    @autoreleasepool {
+        if (g_qwen_ios_borrow_paused && g_qwen_ios_borrow_active) {
+            const uint32_t lent = g_stream_expert_cache_slab_total_slots - g_qwen_ios_borrow_first_slot;
+            ok = qwen_ios_borrow_release();
+            if (ok) fprintf(stderr, "ds4: decode borrow paused (idle): released %u lent slots\n", lent);
+        }
+        if (ok && g_qwen_ios_cache_cap_request) {
+            fprintf(stderr, "ds4: qwen_ios cache cap: applying while idle\n");
+            ok = qwen_ios_apply_cache_cap();
+        }
+    }
+    return ok;
 }
 
 int ds4_gpu_qwen4_moe_stream_tensor(

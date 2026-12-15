@@ -15119,6 +15119,27 @@ static void *worker_main(void *arg) {
     return NULL;
 }
 
+/* qwen_ios (G4 adaptive cap): apply a pending expert-cache cap while the
+ * engine is idle.  Every engine call runs under inference_mu and holds it for
+ * whole forward passes, so taking it here means no forward is running and
+ * none can start; the engine otherwise applies caps only at the next layer 0.
+ * Weak symbols: only the Metal backend has them. */
+int ds4_gpu_qwen_ios_cap_pending(void) __attribute__((weak));
+int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
+
+static void *qwen_ios_cap_worker_main(void *arg) {
+    server *s = arg;
+    while (!g_stop_requested) {
+        usleep(100 * 1000);
+        if (!ds4_gpu_qwen_ios_cap_pending()) continue;
+        pthread_mutex_lock(&s->inference_mu);
+        if (!ds4_gpu_qwen_ios_apply_pending_cap())
+            server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios idle cache cap apply failed (re-armed)");
+        pthread_mutex_unlock(&s->inference_mu);
+    }
+    return NULL;
+}
+
 static void *slot_worker_main(void *arg) {
     server_slot *slot = arg;
     server *s = slot->srv;
@@ -16216,6 +16237,11 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: failed to start worker");
         server_close_resources(&s);
         return 1;
+    }
+    if (ds4_gpu_qwen_ios_cap_pending && ds4_gpu_qwen_ios_apply_pending_cap &&
+        !getenv("DS4_QWEN_IOS_NO_IDLE_CAP")) {
+        pthread_t cap_thread;
+        if (pthread_create(&cap_thread, NULL, qwen_ios_cap_worker_main, &s) == 0) pthread_detach(cap_thread);
     }
 
     int lfd = listen_on(cfg.host, cfg.port);

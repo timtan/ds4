@@ -249,6 +249,12 @@ void ds4_gpu_qwen_ios_pause_decode_borrow(int paused);
  * one budget unit (class-0 slot; 0 before the first expert load). */
 uint32_t ds4_gpu_qwen_ios_cache_budget(void);
 uint64_t ds4_gpu_qwen_ios_cache_slot_bytes(void);
+/* Last cap the engine applied (UINT32_MAX = none); compare with the request. */
+uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void);
+/* Idle path: is a cap / borrow release pending, and apply it now.  Call only
+ * while holding the lock that serializes inference (no forward running). */
+int ds4_gpu_qwen_ios_cap_pending(void);
+int ds4_gpu_qwen_ios_apply_pending_cap(void);
 
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);
