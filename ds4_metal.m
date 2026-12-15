@@ -51530,6 +51530,8 @@ enum {
     QWEN4_K_MOE_MID_Q4K_NR1,
     QWEN4_K_MOE_DOWN,
     QWEN4_K_MOE_DOWN_Q2K,
+    QWEN4_K_MOE_DOWN_IQ3S,
+    QWEN4_K_MOE_DOWN_Q2K_512,
     QWEN4_K_MOE_DOWN_MXFP4_PF,
     QWEN4_K_MOE_DOWN_REDUCE,
     QWEN4_K_MOE_MID_Q4K_GROUPED,
@@ -51660,6 +51662,8 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_mid_q4k_nr1",
     "kernel_qwen4_moe_down",
     "kernel_qwen4_moe_down_q2k",
+    "kernel_qwen4_moe_down_iq3s",
+    "kernel_qwen4_moe_down_q2k_512",
     "kernel_qwen4_moe_down_mxfp4_pf",
     "kernel_qwen4_moe_down_reduce",
     "kernel_qwen4_moe_mid_q4k_grouped",
@@ -51863,10 +51867,11 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
         const bool addresses = g_qwen4_stream_weights && g_qwen4_stream_weights->addresses;
         const bool q4_mid = kernel == QWEN4_K_MOE_MID_Q4K || kernel == QWEN4_K_MOE_MID_Q4K_NR1;
         const bool iq2_mid = kernel == QWEN4_K_MOE_MID_IQ2 || kernel == QWEN4_K_MOE_MID_IQ2_NR1;
-        const bool q2_down = kernel == QWEN4_K_MOE_DOWN_Q2K;
+        const bool q2_down = kernel == QWEN4_K_MOE_DOWN_Q2K || kernel == QWEN4_K_MOE_DOWN_Q2K_512;
         id<MTLComputePipelineState> pipeline = nil;
         if (kernel == QWEN4_K_MOE_MID || kernel == QWEN4_K_MOE_DOWN || kernel == QWEN4_K_MOE_DOWN_MXFP4_PF ||
-            kernel == QWEN4_K_MOE_MID_IQ2XXS || kernel == QWEN4_K_MOE_DOWN_REDUCE || q4_mid || iq2_mid || q2_down) {
+            kernel == QWEN4_K_MOE_MID_IQ2XXS || kernel == QWEN4_K_MOE_DOWN_REDUCE || kernel == QWEN4_K_MOE_DOWN_IQ3S ||
+            q4_mid || iq2_mid || q2_down) {
             const qwen4_moe_args *a = args;
             const bool specialize = !q4_mid && !iq2_mid && !q2_down && qwen4_moe_mv_specialize(a->weight_type, a->in_dim);
             const uint32_t values[] = {a->weight_type, a->shared_type, specialize ? a->in_dim : 0u, specialize ? qwen4_moe_mv_rows(a->weight_type, a->in_dim) : 0u};
@@ -53238,6 +53243,17 @@ int ds4_gpu_qwen4_moe_mid_tensor(
     static int iq2xxs_stream = -1;
     if (iq2xxs_stream < 0) { const char *e = getenv("DS4_QWEN4_IQ2XXS_MID_STREAM"); iq2xxs_stream = e && e[0] == '1' && e[1] == 0; }
     const bool iq2xxs = weight_type == 16u && (!g_qwen4_stream_weights || iq2xxs_stream) && !getenv("DS4_QWEN4_NO_IQ2XXS_MID");
+    /* qwen_ios roofline: DS4_QWEN4_IQ2_MID=1|2 forces the legacy IQ2 mid kernel
+     * (gate/up share activation loads; NR1 / NR2 rows per SIMD group) on any
+     * device; it already handles the streaming address table and masks. */
+    static int iq2_force = -1;
+    if (iq2_force < 0) { const char *e = getenv("DS4_QWEN4_IQ2_MID"); iq2_force = e && (e[0] == '1' || e[0] == '2') && e[1] == 0 ? e[0] - '0' : 0; }
+    if (weight_type == 16u && iq2_force) {
+        const uint32_t rpt = (uint32_t)iq2_force * nsg;
+        return qwen4_dispatch(iq2_force == 1 ? QWEN4_K_MOE_MID_IQ2_NR1 : QWEN4_K_MOE_MID_IQ2, &args, sizeof(args), b, 7,
+                              MTLSizeMake((ff_dim + rpt - 1) / rpt, dispatch_slots, n_tokens),
+                              MTLSizeMake(32u * nsg, 1, 1), 0);
+    }
     const uint32_t rows_per_tg = (iq2_nr1 ? 1u : nr) * nsg;
     const int kernel = iq2_nr1 ? QWEN4_K_MOE_MID_IQ2_NR1 : iq2 ? QWEN4_K_MOE_MID_IQ2 :
         iq2xxs ? QWEN4_K_MOE_MID_IQ2XXS : !q4k ? QWEN4_K_MOE_MID : nr == 1u ? QWEN4_K_MOE_MID_Q4K_NR1 : QWEN4_K_MOE_MID_Q4K;
@@ -53296,7 +53312,23 @@ int ds4_gpu_qwen4_moe_down_tensor(
          (ff_dim == 640u && out_dim == 2560u && ds4_gpu_qwen4_legacy_moe_tuning()));
     const uint32_t dispatch_slots = qwen4_moe_dispatch_slots(&args, n_out);
     if (!dispatch_slots) return 1;
-    return qwen4_dispatch(q2 ? QWEN4_K_MOE_DOWN_Q2K : prefetch ? QWEN4_K_MOE_DOWN_MXFP4_PF : QWEN4_K_MOE_DOWN, &args, sizeof(args), b, 5,
+    /* qwen_ios roofline: DS4_QWEN4_IQ3XXS_DOWN_TG=1 stages the IQ3_XXS grid in
+     * threadgroup memory (same lane map and accumulation order). */
+    static int iq3_tg = -1;
+    if (iq3_tg < 0) { const char *e = getenv("DS4_QWEN4_IQ3XXS_DOWN_TG"); iq3_tg = e && e[0] == '1' && e[1] == 0; }
+    const bool iq3s = iq3_tg && weight_type == 18u && !q2 && !prefetch;
+    /* qwen_ios roofline: DS4_QWEN4_Q2K_DOWN=1 uses the two-row Q2_K down kernel
+     * (activation loads shared by two rows) for 512-wide rows. */
+    static int q2k512 = -1;
+    if (q2k512 < 0) { const char *e = getenv("DS4_QWEN4_Q2K_DOWN"); q2k512 = e && e[0] == '1' && e[1] == 0; }
+    if (q2k512 && weight_type == 10u && ff_dim == 512u && !q2) {
+        const uint32_t rpt = nsg * 2u;
+        if (!dispatch_slots) return 1;
+        return qwen4_dispatch(QWEN4_K_MOE_DOWN_Q2K_512, &args, sizeof(args), b, 5,
+                              MTLSizeMake((out_dim + rpt - 1) / rpt, dispatch_slots, n_tokens),
+                              MTLSizeMake(32u * nsg, 1, 1), 0);
+    }
+    return qwen4_dispatch(iq3s ? QWEN4_K_MOE_DOWN_IQ3S : q2 ? QWEN4_K_MOE_DOWN_Q2K : prefetch ? QWEN4_K_MOE_DOWN_MXFP4_PF : QWEN4_K_MOE_DOWN, &args, sizeof(args), b, 5,
                           MTLSizeMake((out_dim + rows_per_tg - 1) / rows_per_tg, dispatch_slots, n_tokens),
                           MTLSizeMake(32u * nsg, 1, 1), 0);
 }

@@ -3196,7 +3196,10 @@ kernel void kernel_qwen4_moe_mid_iq2xxs(
         ushort3 ntg [[threads_per_threadgroup]]) {
     threadgroup uint64_t sgrid[256];
     threadgroup uchar ssigns[128];
-    const uint slot = tgpig.y;
+    /* qwen_ios: masked SSD-streaming passes compact the slot grid; the
+     * whole threadgroup shares tgpig, so the early return precedes the
+     * barrier uniformly. Without addresses this is tgpig.y as before. */
+    const uint slot = qwen4_moe_slot(args, tgpig.y, tgpig.z);
     const uint tok = tgpig.z;
     const uint n_out = args.n_slots + args.has_shared;
     if (slot >= n_out || tok >= args.n_tokens) return;
@@ -3219,11 +3222,15 @@ kernel void kernel_qwen4_moe_mid_iq2xxs(
         if (i < 128u) ssigns[i] = ds4_metal_ksigns_iq2xs[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint64_t ebase = (uint64_t)(uint)selected[(uint64_t)tok * args.n_slots + slot] * args.expert_bytes;
+    /* qwen4_expert_base: plain base + expert * bytes, or the SSD-streaming
+     * per-expert GPU address table (function constant 906). */
+    const uint expert = (uint)selected[(uint64_t)tok * args.n_slots + slot];
+    device const char *gb = qwen4_expert_base(gate_base, expert, args.expert_bytes);
+    device const char *ub = qwen4_expert_base(up_base, expert, args.expert_bytes);
     for (uint r = row0; r < row0 + nr && r < args.out_rows; r++) {
-        const uint64_t off = ebase + (uint64_t)r * args.row_bytes;
-        const float g = qwen4_iq2xxs_row_dot_tg(gate_base + off, xt, dim, tiisg, sgrid, ssigns);
-        const float u = qwen4_iq2xxs_row_dot_tg(up_base + off, xt, dim, tiisg, sgrid, ssigns);
+        const uint64_t off = (uint64_t)r * args.row_bytes;
+        const float g = qwen4_iq2xxs_row_dot_tg(gb + off, xt, dim, tiisg, sgrid, ssigns);
+        const float u = qwen4_iq2xxs_row_dot_tg(ub + off, xt, dim, tiisg, sgrid, ssigns);
         if (tiisg == 0) mid[((uint64_t)tok * n_out + slot) * args.out_rows + r] = qwen4_silu(g) * u;
     }
 }
@@ -3613,6 +3620,83 @@ kernel void kernel_qwen4_moe_down(
     }
 }
 
+/* qwen_ios roofline: IQ3_XXS (type 18) routed down rows with the 256-entry
+ * grid and the sign table staged in threadgroup memory (lanes index them
+ * divergently, which serializes in the constant address space), as
+ * kernel_qwen4_moe_mid_iq2xxs does for IQ2_XXS. Lane map, the eight-value
+ * part and the ordered dl * part additions are qwen4_row_dot's type-18 path;
+ * other slot types (the shared expert) use qwen4_row_dot unchanged.
+ * Selected by DS4_QWEN4_IQ3XXS_DOWN_TG=1. */
+static inline float qwen4_iq3xxs_row_dot_tg(device const char *row, device const float *x, uint in_dim,
+                                            ushort tiisg, threadgroup const uint *sgrid,
+                                            threadgroup const uchar *ssigns) {
+    float acc = 0.0f;
+    const uint nb = in_dim / 256, bb = 98u;
+    const uint ib32 = tiisg / 4, j = tiisg % 4;
+    for (uint ib = 0; ib < nb; ib++) {
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)ib * bb);
+        qwen4_iq8 g;
+        const float d = (float)(*(device const half *)blk);
+        device const ushort *ss = (device const ushort *)(blk + 66 + 4u * ib32);
+        const uint aux = (uint)ss[0] | ((uint)ss[1] << 16);
+        g.dl = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        g.signs = ssigns[(aux >> (7u * j)) & 127u];
+        g.lo = as_type<uchar4>(sgrid[blk[2 + 8u * ib32 + 2u * j]]);
+        g.hi = as_type<uchar4>(sgrid[blk[3 + 8u * ib32 + 2u * j]]);
+        device const float *y = x + ib * 256 + ib32 * 32 + j * 8;
+        float part = 0.0f;
+        for (uint i = 0; i < 4; i++) part += (float)g.lo[i] * ((g.signs >> i) & 1u ? -y[i] : y[i]);
+        for (uint i = 0; i < 4; i++) part += (float)g.hi[i] * ((g.signs >> (i + 4)) & 1u ? -y[4 + i] : y[4 + i]);
+        acc += g.dl * part;
+    }
+    return simd_sum(acc);
+}
+
+kernel void kernel_qwen4_moe_down_iq3s(
+        constant ds4_metal_args_qwen4_moe & args,
+        device const char    *down_base,
+        device const int32_t *selected,   /* [T][n_slots] */
+        device const float   *mid,        /* [T][n_slots+has_shared][in_dim] */
+        device float         *part,       /* [T][n_slots+has_shared][out_rows] */
+        device const char    *sh_down,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    threadgroup uint sgrid[256];
+    threadgroup uchar ssigns[128];
+    const uint slot = qwen4_moe_slot(args, tgpig.y, tgpig.z);
+    const uint tok = tgpig.z;
+    const uint n_out = args.n_slots + args.has_shared;
+    const uint nr = is_function_constant_defined(qwen4_mv_rows) ? qwen4_mv_rows : 2u;
+    const uint dim = is_function_constant_defined(qwen4_mv_dim) ? qwen4_mv_dim : args.in_dim;
+    const uint st = is_function_constant_defined(qwen4_mv_shared_type) ? qwen4_mv_shared_type : args.shared_type;
+    /* Uniform per threadgroup: exits before the barrier together. */
+    if (slot >= n_out || tok >= args.n_tokens) return;
+    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * nr;
+    const uint64_t pair = (uint64_t)tok * n_out + slot;
+    device const float *m = mid + pair * args.in_dim;
+    if (slot == args.n_slots) {
+        for (uint r = row0; r < row0 + nr && r < args.out_rows; r++) {
+            const float v = qwen4_row_dot(sh_down + (uint64_t)r * args.shared_row_bytes, m, st, dim, tiisg);
+            if (tiisg == 0) part[pair * args.out_rows + r] = v;
+        }
+        return;
+    }
+    for (uint i = (uint)sgitg * 32u + tiisg; i < 256u; i += ntg.x) {
+        sgrid[i] = ds4_metal_iq3xxs_grid[i];
+        if (i < 128u) ssigns[i] = ds4_metal_ksigns_iq2xs[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row0 >= args.out_rows) return;
+    const uint expert = (uint)selected[(uint64_t)tok * args.n_slots + slot];
+    device const char *db = qwen4_expert_base(down_base, expert, args.expert_bytes);
+    for (uint r = row0; r < row0 + nr && r < args.out_rows; r++) {
+        const float v = qwen4_iq3xxs_row_dot_tg(db + (uint64_t)r * args.row_bytes, m, dim, tiisg, sgrid, ssigns);
+        if (tiisg == 0) part[pair * args.out_rows + r] = v;
+    }
+}
+
 /* Single-token routed down rows with the weighted reduce folded in.  A
  * threadgroup holds one simdgroup per slot (the shared expert last) over the
  * same few output rows; each computes kernel_qwen4_moe_down's row dot, then
@@ -3749,6 +3833,94 @@ kernel void kernel_qwen4_moe_down_q2k(
     if (tiisg < 16u) {
         const uint ib = 2u;
         const uint column = 512u + group * 16u + l;
+        /* Widen loads only; preserve the eight-element FP32 chain below.
+         * Packed types retain scalar activation and half-scale alignment. */
+        const packed_float4 y0 = *(device const packed_float4 *)(m + column);
+        const packed_float4 y1 = *(device const packed_float4 *)(m + column + 4u);
+        const float y[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+        for (uint r = 0; r < 2u && row0 + r < args.out_rows; r++) {
+            device const uchar *blk = (device const uchar *)(db +
+                (uint64_t)(row0 + r) * args.row_bytes + (uint64_t)ib * 84u);
+            const packed_half2 scales = *(device const packed_half2 *)(blk + 80);
+            const float d = (float)scales.x;
+            const float dmin = (float)scales.y;
+            const uint sc = blk[group];
+            const float ds = d * (float)(sc & 0xFu), dm = dmin * (float)(sc >> 4);
+            device const uchar *qs = blk + 16u + q_base + l;
+            const packed_uchar4 q0 = *(device const packed_uchar4 *)qs;
+            const packed_uchar4 q1 = *(device const packed_uchar4 *)(qs + 4u);
+            const uchar q[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            for (uint i = 0; i < 8u; i++) acc[r] += (ds * (float)((q[i] >> shift) & 3u) - dm) * y[i];
+        }
+    }
+    for (uint r = 0; r < 2u && row0 + r < args.out_rows; r++) {
+        const float v = simd_sum(acc[r]);
+        if (tiisg == 0) part[pair * args.out_rows + row0 + r] = v;
+    }
+}
+
+/* qwen_ios roofline: kernel_qwen4_moe_down_q2k for 512-wide down rows
+ * (two complete Q2_K blocks, no 128-value tail): the same lane map, widened
+ * loads and eight-element FP32 chain. Selected by DS4_QWEN4_Q2K_DOWN=1. */
+kernel void kernel_qwen4_moe_down_q2k_512(
+        constant ds4_metal_args_qwen4_moe & args,
+        device const char *down_base,
+        device const int32_t *selected,
+        device const float *mid,
+        device float *part,
+        device const char *sh_down,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint slot = qwen4_moe_slot(args, tgpig.y, tgpig.z), tok = tgpig.z;
+    const uint n_out = args.n_slots + args.has_shared;
+    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * 2u;
+    if (row0 >= args.out_rows || slot >= n_out || tok >= args.n_tokens) return;
+    const uint64_t pair = (uint64_t)tok * n_out + slot;
+    device const float *m = mid + pair * args.in_dim;
+    if (slot == args.n_slots) {
+        if (args.shared_type == 8u) {
+            // Keep each Q8 row's lane mapping, block order, four-term
+            // expression and SIMD reduction; reuse m loads across rows.
+            const short ix = tiisg / 8, it = tiisg % 8;
+            const uint nb = args.in_dim / 32u;
+            float acc[2] = {0.0f, 0.0f};
+            for (uint ib = (uint)ix; ib < nb; ib += 4) {
+                device const float *y = m + ib * 32 + (uint)it * 2;
+                const float y0 = y[0], y1 = y[1], y16 = y[16], y17 = y[17];
+                for (uint r = 0; r < 2u && row0 + r < args.out_rows; r++) {
+                    device const char *b = sh_down +
+                        (uint64_t)(row0 + r) * args.shared_row_bytes + (uint64_t)ib * 34;
+                    const float d = (float)(*(device const half *)b);
+                    device const char *q = b + 2 + it * 2;
+                    acc[r] += d * (y0 * (float)q[0] + y1 * (float)q[1] +
+                                    y16 * (float)q[16] + y17 * (float)q[17]);
+                }
+            }
+            for (uint r = 0; r < 2u && row0 + r < args.out_rows; r++) {
+                const float v = simd_sum(acc[r]);
+                if (tiisg == 0) part[pair * args.out_rows + row0 + r] = v;
+            }
+        } else {
+            for (uint r = row0; r < row0 + 2u && r < args.out_rows; r++) {
+                const float v = qwen4_row_dot(sh_down + (uint64_t)r * args.shared_row_bytes,
+                                              m, args.shared_type, args.in_dim, tiisg);
+                if (tiisg == 0) part[pair * args.out_rows + r] = v;
+            }
+        }
+        return;
+    }
+    device const char *db = qwen4_expert_base(down_base,
+        (uint)selected[(uint64_t)tok * args.n_slots + slot], args.expert_bytes);
+    const uint group = tiisg / 2u, l = (tiisg % 2u) * 8u;
+    const uint q_base = 32u * (group / 8u) + 16u * (group & 1u);
+    const uint shift = ((group / 2u) & 3u) * 2u;
+    float acc[2] = {0.0f, 0.0f};
+    /* Complete blocks keep all lanes active; only the last block has
+     * 128 live values. No padded activation addresses are formed. */
+    for (uint ib = 0; ib < 2u; ib++) {
+        const uint column = ib * 256u + group * 16u + l;
         /* Widen loads only; preserve the eight-element FP32 chain below.
          * Packed types retain scalar activation and half-scale alignment. */
         const packed_float4 y0 = *(device const packed_float4 *)(m + column);
