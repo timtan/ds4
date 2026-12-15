@@ -255,6 +255,8 @@ uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void);
  * while holding the lock that serializes inference (no forward running). */
 int ds4_gpu_qwen_ios_cap_pending(void);
 int ds4_gpu_qwen_ios_apply_pending_cap(void);
+/* Wake-up called (any thread) when a cap / borrow pause is requested; NULL clears. */
+void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void));
 
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);

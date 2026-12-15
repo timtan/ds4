@@ -13798,7 +13798,7 @@ static __weak id<MTLBuffer> g_qwen_ios_dbg_weak_slab;   /* slots after the last 
  * a G4 cap or an mlock cap is set; clear_all() deactivates. */
 static uint64_t g_qwen_ios_borrow_bytes;
 static uint32_t g_qwen_ios_borrow_units;
-static int g_qwen_ios_borrow_active;
+static _Atomic int g_qwen_ios_borrow_active;   /* also read by the server's idle cap thread */
 static uint32_t g_qwen_ios_borrow_first_slab;
 static uint32_t g_qwen_ios_borrow_first_slot;
 static uint64_t g_qwen_ios_borrow_stats[4];   /* activations, releases, evicted experts, released slots */
@@ -13808,6 +13808,14 @@ static _Atomic int g_qwen_ios_borrow_paused;
 /* Per slab, its original slot count while a cap has cut it (0 = not cut);
  * a slab with buffer nil, count 0 and full != 0 is dormant. */
 static uint32_t g_qwen_ios_slab_full[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
+/* Published for other threads (the app's 100 ms timer, the server's cap thread). */
+static _Atomic uint32_t g_qwen_ios_slots_pub;      /* usable slots, updated by the inference / cap thread */
+static _Atomic int g_qwen_ios_engine_ready;        /* set at the first streamed Qwen4 MoE call */
+static void (*_Atomic g_qwen_ios_cap_notify)(void);   /* wakes the server's idle cap thread */
+/* Failed applies back off (inference / cap thread only). */
+static uint32_t g_qwen_ios_cap_failures;
+static double g_qwen_ios_cap_retry_ms;
+static int g_qwen_ios_apply_idle;
 
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
     uint32_t budget = ds4_gpu_stream_expert_cache_requested_budget();
@@ -54988,6 +54996,13 @@ static int qwen4_hs_encode(
  * refill up to the new cap.  Output is unchanged (only residency changes). */
 void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts) {
     g_qwen_ios_cache_cap_request = cap_experts ? cap_experts : UINT32_MAX;
+    void (*fn)(void) = g_qwen_ios_cap_notify;
+    if (fn) fn();
+}
+
+/* The server registers a wake-up for its idle cap thread (NULL clears). */
+void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void)) {
+    g_qwen_ios_cap_notify = fn;
 }
 
 void ds4_gpu_qwen_ios_set_decode_borrow(uint64_t bytes) {
@@ -54998,6 +55013,8 @@ void ds4_gpu_qwen_ios_set_decode_borrow(uint64_t bytes) {
  * (a lent reserve is released at the next layer 0) / allow it again. */
 void ds4_gpu_qwen_ios_pause_decode_borrow(int paused) {
     g_qwen_ios_borrow_paused = paused != 0;
+    void (*fn)(void) = g_qwen_ios_cap_notify;
+    if (paused && fn) fn();
 }
 
 /* The configured expert budget without any cap or borrow (0 = no cache). */
@@ -55147,12 +55164,21 @@ static int qwen_ios_borrow_release(void) {
 }
 
 /* Usable expert slots: the slots of every live slab (a cap shrinks the
- * per-slab slot count, see qwen_ios_apply_cache_cap). */
-uint32_t ds4_gpu_qwen_ios_cache_slots(void) {
+ * per-slab slot count, see qwen_ios_apply_cache_cap).  Inference / cap thread. */
+static uint32_t qwen_ios_slots_now(void) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < g_stream_expert_cache_slab_count; i++)
         if (g_stream_expert_cache_slabs[i]) n += g_stream_expert_cache_slab_slot_count[i];
     return n;
+}
+
+static void qwen_ios_publish_slots(void) {
+    g_qwen_ios_slots_pub = qwen_ios_slots_now();
+}
+
+/* Any thread: the usable slots as of the last decode step / cap apply. */
+uint32_t ds4_gpu_qwen_ios_cache_slots(void) {
+    return g_qwen_ios_slots_pub;
 }
 
 /* The cap the engine last applied (UINT32_MAX = none); the app compares it
@@ -55178,7 +55204,7 @@ static int qwen_ios_apply_cache_cap_req(uint32_t req) {
     const int had_batch = g_batch_cb != nil;
     if (!ds4_gpu_synchronize()) return 0;
     ds4_gpu_stream_expert_pending_load_clear();
-    const uint32_t before = ds4_gpu_qwen_ios_cache_slots();
+    const uint32_t before = qwen_ios_slots_now();
     const uint32_t entries0 = g_stream_expert_cache_entry_count;
     double fp0 = 0.0;
     qwen_ios_footprint_mib(&fp0);
@@ -55221,8 +55247,9 @@ static int qwen_ios_apply_cache_cap_req(uint32_t req) {
                     e->slab_slot < g_stream_expert_cache_slab_start_slot[slab] + keep[slab]) continue;
                 e->inflight_seq = 0;
                 ds4_gpu_stream_expert_cache_clear_entry_internal(l, x, 0, 0, NULL);
-                if (e->valid) {
+                if (e->valid) {   /* nothing cut yet: the cache stays consistent */
                     fprintf(stderr, "ds4: qwen_ios cache cap: cannot evict layer %u expert %u\n", l, x);
+                    if (had_batch && !g_batch_cb) (void)ds4_gpu_begin_commands();
                     return 0;
                 }
                 evicted++;
@@ -55302,32 +55329,56 @@ static int qwen_ios_apply_cache_cap_req(uint32_t req) {
         }
         if (slabs_changed) { g_qwen4_hs_slabs = nil; g_qwen4_hs_slab_count = 0; }
     }
-    g_qwen_ios_cache_cap_applied = req;
     g_qwen_ios_cache_cap_debug_next = 1;
     double fp1 = 0.0;
     qwen_ios_footprint_mib(&fp1);
     fprintf(stderr, "ds4: qwen_ios cache cap: phys_footprint after release %.0f MiB (rss %.0f MiB)\n", fp1, qwen_ios_rss_mib());
-    fprintf(stderr, "ds4: qwen_ios cache cap %s: slots %u -> %u (cap %u), experts %u -> %u (evicted %u), released %.0f MiB, reused %.0f MiB, %.1f ms\n",
-            g_qwen_ios_cache_cap ? "set" : "lifted", before, ds4_gpu_qwen_ios_cache_slots(), (uint32_t)g_qwen_ios_cache_cap,
-            entries0, g_stream_expert_cache_entry_count, evicted, released / 1048576.0, reused / 1048576.0, ds4_gpu_now_ms() - t0);
+    fprintf(stderr, "ds4: qwen_ios cache cap %s%s: slots %u -> %u (cap %u), experts %u -> %u (evicted %u), released %.0f MiB, reused %.0f MiB, %.1f ms\n",
+            g_qwen_ios_cache_cap ? "set" : "lifted", g_qwen_ios_apply_idle ? " (idle)" : "", before, qwen_ios_slots_now(),
+            (uint32_t)g_qwen_ios_cache_cap, entries0, g_stream_expert_cache_entry_count, evicted,
+            released / 1048576.0, reused / 1048576.0, ds4_gpu_now_ms() - t0);
     if (had_batch && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
+    g_qwen_ios_cache_cap_applied = req;   /* only once everything succeeded */
     return 1;
 }
 
+enum { QWEN_IOS_CAP_MAX_FAILURES = 6 };
+
+static int qwen_ios_cap_backing_off(void) {
+    return g_qwen_ios_cap_failures != 0 && ds4_gpu_now_ms() < g_qwen_ios_cap_retry_ms;
+}
+
+/* A failed apply is re-armed with exponential backoff (0.2 s .. 6.4 s), so
+ * neither decode steps nor the idle thread pay a sync + scan each time; after
+ * QWEN_IOS_CAP_MAX_FAILURES in a row the request is dropped (one log line; the
+ * app sees ds4_gpu_qwen_ios_cache_cap_applied() unchanged and may re-send). */
 static int qwen_ios_apply_cache_cap(void) {
+    if (qwen_ios_cap_backing_off()) return 1;
     const uint32_t req = __c11_atomic_exchange(&g_qwen_ios_cache_cap_request, 0u, __ATOMIC_SEQ_CST);
     if (!req) return 1;
-    if (qwen_ios_apply_cache_cap_req(req)) return 1;
-    /* failed: re-arm unless a newer request arrived meanwhile */
-    uint32_t zero = 0;
+    const int ok = qwen_ios_apply_cache_cap_req(req);
+    qwen_ios_publish_slots();
+    if (ok) {
+        if (g_qwen_ios_cap_failures) fprintf(stderr, "ds4: qwen_ios cache cap applied after %u failed attempts\n", g_qwen_ios_cap_failures);
+        g_qwen_ios_cap_failures = 0;
+        return 1;
+    }
+    if (++g_qwen_ios_cap_failures >= QWEN_IOS_CAP_MAX_FAILURES) {
+        fprintf(stderr, "ds4: qwen_ios cache cap %u failed %u times; giving up on this request\n", req, g_qwen_ios_cap_failures);
+        g_qwen_ios_cap_failures = 0;
+        return 0;
+    }
+    g_qwen_ios_cap_retry_ms = ds4_gpu_now_ms() + 100.0 * (double)(1u << g_qwen_ios_cap_failures);
+    uint32_t zero = 0;   /* re-arm unless a newer request arrived meanwhile */
     (void)__c11_atomic_compare_exchange_strong(&g_qwen_ios_cache_cap_request, &zero, req, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    fprintf(stderr, "ds4: qwen_ios cache cap %u failed; re-armed\n", req);
+    if (g_qwen_ios_cap_failures == 1) fprintf(stderr, "ds4: qwen_ios cache cap %u failed; retrying with backoff\n", req);
     return 0;
 }
 
 /* Pending work for the idle path: a cap request, or a lent reserve while
  * lending is paused. */
 int ds4_gpu_qwen_ios_cap_pending(void) {
+    if (!g_qwen_ios_engine_ready) return 0;
     return g_qwen_ios_cache_cap_request != 0 || (g_qwen_ios_borrow_paused && g_qwen_ios_borrow_active);
 }
 
@@ -55335,17 +55386,23 @@ int ds4_gpu_qwen_ios_cap_pending(void) {
  * forward is running and none can start): apply a pending cap / give a lent
  * reserve back now instead of at the next layer 0. */
 int ds4_gpu_qwen_ios_apply_pending_cap(void) {
-    if (!g_initialized || !ds4_gpu_qwen_ios_cap_pending()) return 1;
+    if (!ds4_gpu_qwen_ios_cap_pending()) return 1;
     int ok = 1;
     @autoreleasepool {
         if (g_qwen_ios_borrow_paused && g_qwen_ios_borrow_active) {
             const uint32_t lent = g_stream_expert_cache_slab_total_slots - g_qwen_ios_borrow_first_slot;
-            ok = qwen_ios_borrow_release();
-            if (ok) fprintf(stderr, "ds4: decode borrow paused (idle): released %u lent slots\n", lent);
+            if (qwen_ios_borrow_release()) {
+                fprintf(stderr, "ds4: decode borrow paused (idle): released %u lent slots\n", lent);
+            } else {
+                fprintf(stderr, "ds4: decode borrow paused (idle): releasing the lent slots failed\n");
+                ok = 0;
+            }
+            qwen_ios_publish_slots();
         }
         if (ok && g_qwen_ios_cache_cap_request) {
-            fprintf(stderr, "ds4: qwen_ios cache cap: applying while idle\n");
+            g_qwen_ios_apply_idle = 1;
             ok = qwen_ios_apply_cache_cap();
+            g_qwen_ios_apply_idle = 0;
         }
     }
     return ok;
@@ -55474,7 +55531,11 @@ int ds4_gpu_qwen4_moe_stream_tensor(
                     vm.phys_footprint / 1048576.0, g_stream_expert_cache_slab_total_slots, g_qwen_ios_dbg_weak_slab != nil,
                     g_qwen_ios_dbg_weak_slab ? (long)CFGetRetainCount((__bridge CFTypeRef)g_qwen_ios_dbg_weak_slab) : 0L);
     }
-    if (table->layer == 0u && g_qwen_ios_cache_cap_request && !qwen_ios_apply_cache_cap()) return 0;
+    if (table->layer == 0u) {
+        g_qwen_ios_engine_ready = 1;
+        if (g_qwen_ios_cache_cap_request && !qwen_ios_apply_cache_cap()) return 0;
+        qwen_ios_publish_slots();
+    }
     /* DS4_QWEN4_DECODE_BORROW: give the prefill reserve back before any
      * prefill-shaped MoE call; lend it again at the next decode step. */
     if (g_qwen_ios_borrow_active && (mm || n_tokens > 3u) && !qwen_ios_borrow_release()) return 0;
