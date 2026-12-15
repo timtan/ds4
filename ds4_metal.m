@@ -30,6 +30,75 @@
 #include "ds4_image.h"
 #include "ds4_metal_device.h"
 
+/* qwen_ios roofline: DS4_QWEN4_TRACE=<first_step>,<n_steps> records host phase
+ * marks and every committed command buffer's GPU start/end for a window of
+ * decode steps, then prints them ("RL" lines) at cleanup.  Same timebase:
+ * mach_absolute_time seconds (= MTLCommandBuffer GPUStartTime). Off = one
+ * branch per mark. */
+#include <mach/mach_time.h>
+typedef struct { double t; int16_t kind; int16_t layer; int32_t aux; } ds4_rl_ev;
+static int32_t g_rl_cbseq;
+static ds4_rl_ev *g_rl_ev; static uint32_t g_rl_n, g_rl_cap;
+static int g_rl_state = -1; /* -1 unread, 0 off, 1 on */
+static int g_rl_first, g_rl_count, g_rl_step = -1, g_rl_active;
+static pthread_mutex_t g_rl_mu = PTHREAD_MUTEX_INITIALIZER;
+double ds4_rl_now(void) {
+    static double scale;
+    if (scale == 0.0) { mach_timebase_info_data_t tb; mach_timebase_info(&tb); scale = (double)tb.numer / tb.denom / 1e9; }
+    return (double)mach_absolute_time() * scale;
+}
+static int ds4_rl_enabled(void) {
+    if (g_rl_state < 0) {
+        const char *e = getenv("DS4_QWEN4_TRACE");
+        g_rl_state = 0;
+        if (e && e[0]) {
+            g_rl_first = 20; g_rl_count = 12;
+            sscanf(e, "%d,%d", &g_rl_first, &g_rl_count);
+            g_rl_cap = 1u << 18;
+            g_rl_ev = calloc(g_rl_cap, sizeof(*g_rl_ev));
+            g_rl_state = g_rl_ev != NULL;
+        }
+    }
+    return g_rl_state > 0;
+}
+static void ds4_rl_push(double t, int kind, int layer, int aux) {
+    pthread_mutex_lock(&g_rl_mu);
+    if (g_rl_n < g_rl_cap) g_rl_ev[g_rl_n++] = (ds4_rl_ev){t, (int16_t)kind, (int16_t)layer, aux};
+    pthread_mutex_unlock(&g_rl_mu);
+}
+/* kind: 1 step begin; 10/11 sync wait begin/end; 12/13 pread begin/end;
+ * 14 moe commit; 16/17 cb wait begin/end; 18/19 ngram begin/end;
+ * 20/21 draft begin/end; 22/23 verify begin/end; 30/31 cb gpu start/end */
+void ds4_rl_mark(int kind, int layer) {
+    if (!ds4_rl_enabled()) return;
+    if (kind == 1) {
+        g_rl_step++;
+        g_rl_active = g_rl_step >= g_rl_first && g_rl_step < g_rl_first + g_rl_count;
+    }
+    if (!g_rl_active) return;
+    ds4_rl_push(ds4_rl_now(), kind, kind == 1 ? g_rl_step : layer, 0);
+}
+static void ds4_rl_attach_cb(id<MTLCommandBuffer> cb, int layer, int waited) {
+    if (!ds4_rl_enabled() || !g_rl_active || !cb) return;
+    const int32_t seq = ++g_rl_cbseq;
+    ds4_rl_push(ds4_rl_now(), waited ? 27 : 29, layer, seq);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        ds4_rl_push(done.GPUStartTime, 30, layer, seq);
+        ds4_rl_push(done.GPUEndTime, 31, layer, seq);
+    }];
+}
+static void ds4_rl_dump(void) {
+    if (!ds4_rl_enabled()) return;
+    pthread_mutex_lock(&g_rl_mu);
+    fprintf(stderr, "ds4: RL trace %u events (steps %d..%d)\n", g_rl_n, g_rl_first, g_rl_first + g_rl_count - 1);
+    for (uint32_t i = 0; i < g_rl_n; i++)
+        fprintf(stderr, "RL %.4f %d %d %d\n", g_rl_ev[i].t * 1e3, g_rl_ev[i].kind, g_rl_ev[i].layer, g_rl_ev[i].aux);
+    g_rl_n = 0;
+    pthread_mutex_unlock(&g_rl_mu);
+}
+static int g_rl_layer = -1;
+void ds4_rl_set_layer(int layer) { g_rl_layer = layer; }
+
 /*
  * Objective-C Metal glue for the C engine.
  *
@@ -1723,12 +1792,15 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
     if (!owned) return 1;
 
     const double t_commit = ds4_gpu_now_ms();
+    ds4_rl_attach_cb(cb, g_rl_layer, 1);
     [cb commit];
+    ds4_rl_mark(16, g_rl_layer);
     int ok = ds4_gpu_wait_pending_command_buffers(label);
     if (!ds4_gpu_wait_command_buffer(cb, label)) {
         ok = 0;
         ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
     }
+    ds4_rl_mark(17, g_rl_layer);
     if (getenv("DS4_METAL_CB_TIMES")) {
         const double t_done = ds4_gpu_now_ms();
         struct timespec ts_mono;
@@ -9894,6 +9966,7 @@ int ds4_gpu_flush_commands(void) {
     id<MTLCommandBuffer> cb = g_batch_cb;
     g_batch_cb = nil;
     g_batch_has_work = NO;
+    ds4_rl_attach_cb(cb, g_rl_layer, 0);
     [cb commit];
     [g_pending_cbs addObject:cb];
     ds4_gpu_stream_expert_cache_note_batch_committed();
@@ -12138,6 +12211,8 @@ void ds4_gpu_cleanup(void) {
             g_stream_expert_cache_batch_seq = 0;
         }
         (void)ds4_gpu_wait_pending_command_buffers("cleanup");
+        usleep(20000);
+        ds4_rl_dump();
         if (ds4_gpu_stream_expert_timing_summary_enabled() &&
             getenv("DS4_METAL_MEMORY_REPORT") == NULL) {
             ds4_gpu_print_memory_report("at cleanup");
@@ -14241,6 +14316,7 @@ static int ds4_gpu_stream_expert_pread_tasks(
     if (total_bytes) *total_bytes = 0;
     if (wall_ms) *wall_ms = 0.0;
     if (!tasks || n_tasks == 0) return 1;
+    ds4_rl_mark(12, (int)n_tasks);
 
     const uint32_t n_workers =
         ds4_gpu_stream_expert_pread_thread_count(n_tasks);
@@ -14295,6 +14371,7 @@ static int ds4_gpu_stream_expert_pread_tasks(
     }
     if (total_bytes) *total_bytes = bytes;
     if (wall_ms) *wall_ms = dt;
+    ds4_rl_mark(13, (int)n_tasks);
     return ok;
 }
 
@@ -54826,7 +54903,10 @@ int ds4_gpu_qwen4_moe_stream_tensor(
             g_qwen4_pf_last.n_load = 0;
         }
     }
+    if (table) g_rl_layer = (int)table->layer;
+    ds4_rl_mark(10, g_rl_layer);
     ok = ok && ds4_gpu_synchronize();
+    ds4_rl_mark(11, g_rl_layer);
     if (timing) { sync_ms = ds4_gpu_now_ms() - t0; t0 = ds4_gpu_now_ms(); }
     if (!ok) goto done;
     /* The row path cannot consume prefill shadows or unpacked Q8 weights.
@@ -55011,6 +55091,7 @@ int ds4_gpu_qwen4_moe_stream_tensor(
             flush_on = !(e && e[0] == '0');
         }
         if (flush_on && !ds4_gpu_flush_commands()) ok = 0;
+        ds4_rl_mark(14, g_rl_layer);
     }
     if (ok && pf_n_pred) {
         /* This layer's misses are installed and its MoE is encoded (its

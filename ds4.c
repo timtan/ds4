@@ -53,6 +53,8 @@ int proc_pid_rusage(int pid, int flavor, void **buffer);
 #include <time.h>
 #include <unistd.h>
 
+void ds4_rl_mark(int kind, int layer);
+void ds4_rl_set_layer(int layer);
 #include "ds4.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
@@ -60235,7 +60237,14 @@ static void *qwen4_ngram_thread(void *context) {
 
 /* Bound sorting memory and I/O concurrency independently of context size.
  * Metal also overlaps the uncached rows of a single decode token. */
+static bool qwen4_ngram_read_impl(const ds4_model *m, const uint32_t *rows, size_t count, float *out);
 static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
+    ds4_rl_mark(18, (int)count);
+    const bool r = qwen4_ngram_read_impl(m, rows, count, out);
+    ds4_rl_mark(19, (int)count);
+    return r;
+}
+static bool qwen4_ngram_read_impl(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
     if (!m || !m->ngram_tensor || m->ngram_fd < 0 || (count && (!rows || !out)) ||
         count > SIZE_MAX / (160u * sizeof(float))) {
         errno = EINVAL;
@@ -63149,7 +63158,18 @@ static bool qwen4_graph_mtp_cache_cold(ds4_qwen4_gpu_graph *g, const ds4_model *
 
 /* Catch up one to three consecutive predictor rows. Only the final row's
  * output feeds the head or recursive draft; earlier rows contribute KV. */
+static bool qwen4_graph_mtp_steps_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                 uint32_t row, const int *next_tokens, uint32_t T, uint32_t idx, bool want_logits,
+                                 float *logits_out, int *draft_out);
 static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                 uint32_t row, const int *next_tokens, uint32_t T, uint32_t idx, bool want_logits,
+                                 float *logits_out, int *draft_out) {
+    ds4_rl_mark(20, (int)T); ds4_rl_set_layer(40);
+    const bool r = qwen4_graph_mtp_steps_impl(g, m, w, row, next_tokens, T, idx, want_logits, logits_out, draft_out);
+    ds4_rl_mark(21, (int)T); ds4_rl_set_layer(-4);
+    return r;
+}
+static bool qwen4_graph_mtp_steps_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                  uint32_t row, const int *next_tokens, uint32_t T, uint32_t idx, bool want_logits,
                                  float *logits_out, int *draft_out) {
     if (!g->mtp_R || T == 0u || T > 3u || idx > g->mtp_pos || idx > g->ctx_cap || T > g->ctx_cap - idx ||
@@ -79272,6 +79292,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     const ds4_model *m = &e->model;
     const ds4_weights *w = &e->weights;
     if (qwen4_session_replay_if_stale(s, err, errlen) != 0) return -1;
+    ds4_rl_mark(1, 0);
     g->draft_prefix = qwen4_draft_prefix(s, first_token);
     const uint32_t pos = g->pos;
     const uint32_t V = DS4_N_VOCAB;
@@ -79359,7 +79380,9 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     g->snap2_valid = false;
     g->verify_rows_exact = deep;
     ds4_gpu_qwen4_set_verify_rows_exact(deep);
+    ds4_rl_mark(22, (int)T); ds4_rl_set_layer(-2);
     const bool ok = qwen4_graph_forward_tokens(g, m, w, toks, T, rows, true);
+    ds4_rl_mark(23, (int)T); ds4_rl_set_layer(-3);
     ds4_gpu_qwen4_set_verify_rows_exact(false);
     g->verify_rows_exact = false;
     g->snap_after_second = false;
