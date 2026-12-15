@@ -54681,7 +54681,7 @@ static struct {
     double wait_ms, service_ms, post_ms, encode_ms, hit_service_ms;
     /* mode 2 */
     uint64_t split_jobs, ring_fallbacks;
-    double release_a_ms, load_ms;
+    double release_a_ms, load_ms, spin_ms, sleep_ms;
 } g_qwen4_hs_stats;
 /* mode 2: per-job argument records (pass A + pass B) in a ring.  A record is
  * reused only after the job that last used it is known complete: every job
@@ -54704,6 +54704,7 @@ static id<MTLBuffer> g_qwen4_hs2_args;
 static id<MTLBuffer> g_qwen4_hs2_btab;
 #define QWEN4_HS2_BTAB_BYTES ((NSUInteger)3u * DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT * sizeof(uint64_t))
 static uint64_t g_qwen4_hs2_seq, g_qwen4_hs2_done, g_qwen4_hs2_stats_grown_slabs;
+static double qwen4_hs2_margin_us(void);
 static void qwen4_hs2_note_all_complete(void) {
     if (!g_qwen4_hs_count) g_qwen4_hs2_done = g_qwen4_hs2_seq;
 }
@@ -54725,8 +54726,9 @@ static double qwen4_hs_spin_us(void) {
     static double us = -1.0;
     if (us < 0.0) {
         const char *e = getenv("DS4_QWEN4_HS_SPIN_US");
-        /* mode 2 waits often and briefly: spin less to spare the P-core */
-        us = e ? atof(e) : qwen4_hs_enabled() == 2 ? 250.0 : 3000.0;
+        /* mode 2 paces its wait (sleeps until shortly before the expected
+         * signal, see qwen4_hs2_wait_value), so a short spin suffices */
+        us = e ? atof(e) : qwen4_hs_enabled() == 2 ? 1000.0 : 3000.0;
         if (us < 0.0) us = 0.0;
     }
     return us;
@@ -54753,11 +54755,12 @@ static void ds4_gpu_qwen4_hs_report(void) {
             s->jobs ? s->encode_ms / (double)s->jobs : 0.0,
             (unsigned long long)s->hit_jobs, s->hit_jobs ? s->hit_service_ms / (double)s->hit_jobs : 0.0);
     if (qwen4_hs_enabled() == 2)
-        fprintf(stderr, "ds4:   qwen4 handshake2 split_jobs=%llu ring_fallbacks=%llu grown_slabs=%llu release_a_avg=%.3f ms load_avg=%.3f ms spin_us=%.0f\n",
+        fprintf(stderr, "ds4:   qwen4 handshake2 split_jobs=%llu ring_fallbacks=%llu grown_slabs=%llu release_a_avg=%.3f ms load_avg=%.3f ms spin_us=%.0f margin_us=%.0f spin_total=%.1f ms sleep_total=%.1f ms\n",
                 (unsigned long long)s->split_jobs, (unsigned long long)s->ring_fallbacks,
                 (unsigned long long)g_qwen4_hs2_stats_grown_slabs,
                 s->split_jobs ? s->release_a_ms / (double)s->split_jobs : 0.0,
-                s->split_jobs ? s->load_ms / (double)s->split_jobs : 0.0, qwen4_hs_spin_us());
+                s->split_jobs ? s->load_ms / (double)s->split_jobs : 0.0, qwen4_hs_spin_us(), qwen4_hs2_margin_us(),
+                s->spin_ms, s->sleep_ms);
 }
 
 static NSSet<id<MTLBuffer>> *qwen4_hs_slab_set(void) {
@@ -55108,15 +55111,59 @@ static int qwen4_hs_encode(
  * same.  Slot safety is that of mode 1 (resident entries are marked in-flight
  * with this command buffer and are protected from eviction by the load, which
  * only takes victims outside this layer's routing). */
-static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb) {
+/* Paced wait: when the previous layer's job was released in this same
+ * forward pass, the router of this one is expected about ema[layer] later
+ * (GPU time of that stretch).  Sleep until margin before it, then spin, so
+ * the host catches the signal at once without spinning a whole layer. */
+static double g_qwen4_hs2_ema[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
+static double g_qwen4_hs2_last_release_ms;
+static int g_qwen4_hs2_last_layer = -1;
+static double qwen4_hs2_margin_us(void) {
+    static double us = -1.0;
+    if (us < 0.0) {
+        const char *e = getenv("DS4_QWEN4_HS2_SLEEP_MARGIN_US");
+        us = e ? atof(e) : 200.0;
+        if (us < 0.0) us = 0.0;
+    }
+    return us;
+}
+
+static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb, uint32_t layer) {
     id<MTLSharedEvent> ev = g_qwen4_hs_event;
     if (ev.signaledValue >= v) return 1;
+    const int paced = layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER && qwen4_hs2_margin_us() > 0.0 &&
+        g_qwen4_hs2_last_layer >= 0 && (uint32_t)g_qwen4_hs2_last_layer + 1u == layer && g_qwen4_hs2_ema[layer] > 0.0;
+    if (paced) {
+        const double wake = g_qwen4_hs2_last_release_ms + g_qwen4_hs2_ema[layer] - qwen4_hs2_margin_us() / 1000.0;
+        const double now = ds4_gpu_now_ms();
+        if (wake - now > 0.05 && wake - now < 5.0) {
+            usleep((useconds_t)((wake - now) * 1000.0));
+            g_qwen4_hs_stats.sleep_ms += ds4_gpu_now_ms() - now;
+            if (ev.signaledValue >= v) {   /* overslept: aim earlier next time */
+                g_qwen4_hs2_ema[layer] *= 0.9;
+                return 1;
+            }
+        }
+        if (ev.signaledValue >= v) return 1;
+    }
+    const double t_spin = ds4_gpu_now_ms();
+    int ok = 0;
     const double spin_us = qwen4_hs_spin_us();
     if (spin_us > 0.0) {
-        const double end = ds4_gpu_now_ms() + spin_us / 1000.0;
+        const double end = t_spin + spin_us / 1000.0;
         do {
-            if (ev.signaledValue >= v) return 1;
+            if (ev.signaledValue >= v) { ok = 1; break; }
         } while (ds4_gpu_now_ms() < end);
+        g_qwen4_hs_stats.spin_ms += ds4_gpu_now_ms() - t_spin;
+    }
+    if (ok) {
+        /* learn the stretch only from waits that saw the signal arrive */
+        if (layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER && g_qwen4_hs2_last_layer >= 0 &&
+            (uint32_t)g_qwen4_hs2_last_layer + 1u == layer && ds4_gpu_now_ms() - t_spin > 0.002) {
+            const double d = ds4_gpu_now_ms() - g_qwen4_hs2_last_release_ms;
+            g_qwen4_hs2_ema[layer] = g_qwen4_hs2_ema[layer] > 0.0 ? 0.8 * g_qwen4_hs2_ema[layer] + 0.2 * d : d;
+        }
+        return 1;
     }
     /* DS4_QWEN4_HS2_WAITCB=1 (experiment): block in waitUntilCompleted on a
      * watcher command buffer (second queue) that waits for the router signal,
@@ -55212,7 +55259,7 @@ static int qwen4_hs2_service_one(int blocking) {
         else g_qwen4_hs_stats.ready_at_poll++;
     }
     ds4_rl_mark_aux(54, (int)table->layer, jid);
-    int ok = qwen4_hs2_wait_value(job->value, job->cb);
+    int ok = qwen4_hs2_wait_value(job->value, job->cb, table->layer);
     ds4_rl_mark_aux(55, (int)table->layer, jid);
     const double t0 = ds4_gpu_now_ms();
     g_qwen4_hs_stats.wait_ms += t0 - t_wait;
@@ -55419,6 +55466,8 @@ static int qwen4_hs2_service_one(int blocking) {
         if (!split) ds4_rl_mark_aux(51, (int)table->layer, jid);
         ds4_rl_mark_aux(52, (int)table->layer, jid);
         g_qwen4_hs_event.signaledValue = job->value + 2u;
+        g_qwen4_hs2_last_release_ms = ds4_gpu_now_ms();
+        g_qwen4_hs2_last_layer = (int)table->layer;
         if (timing) ds4_gpu_stream_expert_timing_note_selected(t0 - t_wait, 0.0, t_sig - t0);
         if (ok && pf_n_pred) {
             g_qwen4_pf_last.valid = 1;
