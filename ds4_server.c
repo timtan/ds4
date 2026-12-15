@@ -15099,6 +15099,7 @@ int ds4_gpu_qwen_ios_cap_pending(void) __attribute__((weak));
 int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
 void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void)) __attribute__((weak));
 void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts) __attribute__((weak));
+void ds4_gpu_qwen_ios_disable_caps(const char *why) __attribute__((weak));
 
 static pthread_mutex_t g_qcap_mu = PTHREAD_MUTEX_INITIALIZER;
 static server *g_qcap_server;   /* guarded by g_qcap_mu; NULL = no wake-ups */
@@ -15119,7 +15120,13 @@ static void qwen_ios_cap_notify(void) {
 }
 
 static void qwen_ios_idle_cap_attach(server *s) {
-    if (!qwen_ios_idle_cap_enabled() || s->batched_mode) return;
+    /* Batched: slot workers and the decode coordinator run forwards without a
+     * common lock, so there is no point where a cap could be applied safely. */
+    if (s->batched_mode) {
+        if (ds4_gpu_qwen_ios_disable_caps) ds4_gpu_qwen_ios_disable_caps("batched ds4-server");
+        return;
+    }
+    if (!qwen_ios_idle_cap_enabled()) return;
     pthread_mutex_lock(&g_qcap_mu);
     g_qcap_server = s;
     pthread_mutex_unlock(&g_qcap_mu);

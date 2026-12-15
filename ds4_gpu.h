@@ -257,6 +257,8 @@ int ds4_gpu_qwen_ios_cap_pending(void);
 int ds4_gpu_qwen_ios_apply_pending_cap(void);
 /* Wake-up called (any thread) when a cap / borrow pause is requested; NULL clears. */
 void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void));
+/* Batched server: refuse caps and paused-borrow releases (no quiescent apply point). */
+void ds4_gpu_qwen_ios_disable_caps(const char *why);
 
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);

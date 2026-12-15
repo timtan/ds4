@@ -13812,9 +13812,12 @@ static uint32_t g_qwen_ios_slab_full[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS];
 static _Atomic uint32_t g_qwen_ios_slots_pub;      /* usable slots, updated by the inference / cap thread */
 static _Atomic int g_qwen_ios_engine_ready;        /* set at the first streamed Qwen4 MoE call */
 static void (*_Atomic g_qwen_ios_cap_notify)(void);   /* wakes the server's idle cap thread */
-/* Failed applies back off (inference / cap thread only). */
-static uint32_t g_qwen_ios_cap_failures;
-static double g_qwen_ios_cap_retry_ms;
+/* Failed cap applies / paused-borrow releases back off; after
+ * QWEN_IOS_CAP_MAX_FAILURES in a row they are dropped (see qwen_ios_backoff_fail). */
+typedef struct { _Atomic uint32_t failures; _Atomic uint64_t retry_us; } qwen_ios_backoff;
+static qwen_ios_backoff g_qwen_ios_cap_bo, g_qwen_ios_borrow_bo;
+static _Atomic int g_qwen_ios_borrow_rel_dropped;   /* gave up releasing for this pause */
+static _Atomic int g_qwen_ios_caps_disabled;        /* batched server: caps refused */
 static int g_qwen_ios_apply_idle;
 
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
@@ -54995,6 +54998,12 @@ static int qwen4_hs_encode(
  * release the slabs (their memory returns to the system), and let the cache
  * refill up to the new cap.  Output is unchanged (only residency changes). */
 void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts) {
+    if (g_qwen_ios_caps_disabled) {
+        static _Atomic int logged;
+        if (!__c11_atomic_exchange(&logged, 1, __ATOMIC_SEQ_CST))
+            fprintf(stderr, "ds4: qwen_ios cache cap request ignored: caps are disabled (batched server)\n");
+        return;
+    }
     g_qwen_ios_cache_cap_request = cap_experts ? cap_experts : UINT32_MAX;
     void (*fn)(void) = g_qwen_ios_cap_notify;
     if (fn) fn();
@@ -55011,7 +55020,20 @@ void ds4_gpu_qwen_ios_set_decode_borrow(uint64_t bytes) {
 
 /* qwen_ios (adaptive cap).  Any thread: stop lending the prefill reserve
  * (a lent reserve is released at the next layer 0) / allow it again. */
+/* Batched ds4-server: several threads run forwards, so no apply point is
+ * known to be quiescent; refuse caps and paused-borrow releases entirely. */
+void ds4_gpu_qwen_ios_disable_caps(const char *why) {
+    g_qwen_ios_caps_disabled = 1;
+    g_qwen_ios_cache_cap_request = 0;
+    fprintf(stderr, "ds4: qwen_ios cache caps disabled (%s)\n", why ? why : "?");
+}
+
 void ds4_gpu_qwen_ios_pause_decode_borrow(int paused) {
+    if (g_qwen_ios_caps_disabled) return;
+    if ((g_qwen_ios_borrow_paused != 0) != (paused != 0)) {   /* a new pause gets fresh attempts */
+        g_qwen_ios_borrow_rel_dropped = 0;
+        g_qwen_ios_borrow_bo.failures = 0;
+    }
     g_qwen_ios_borrow_paused = paused != 0;
     void (*fn)(void) = g_qwen_ios_cap_notify;
     if (paused && fn) fn();
@@ -55209,6 +55231,7 @@ static int qwen_ios_apply_cache_cap_req(uint32_t req) {
     double fp0 = 0.0;
     qwen_ios_footprint_mib(&fp0);
     fprintf(stderr, "ds4: qwen_ios cache cap: phys_footprint before %.0f MiB (rss %.0f MiB)\n", fp0, qwen_ios_rss_mib());
+    const uint32_t old_cap = g_qwen_ios_cache_cap;
     g_qwen_ios_cache_cap = req == UINT32_MAX ? 0u : (req < 480u ? 480u : req);   /* never below one token's working set */
     uint64_t released = 0, reused = 0;
     uint32_t evicted = 0;
@@ -55247,8 +55270,9 @@ static int qwen_ios_apply_cache_cap_req(uint32_t req) {
                     e->slab_slot < g_stream_expert_cache_slab_start_slot[slab] + keep[slab]) continue;
                 e->inflight_seq = 0;
                 ds4_gpu_stream_expert_cache_clear_entry_internal(l, x, 0, 0, NULL);
-                if (e->valid) {   /* nothing cut yet: the cache stays consistent */
+                if (e->valid) {   /* nothing cut yet: the cache stays consistent, the old cap stays */
                     fprintf(stderr, "ds4: qwen_ios cache cap: cannot evict layer %u expert %u\n", l, x);
+                    g_qwen_ios_cache_cap = old_cap;
                     if (had_batch && !g_batch_cb) (void)ds4_gpu_begin_commands();
                     return 0;
                 }
@@ -55344,66 +55368,102 @@ static int qwen_ios_apply_cache_cap_req(uint32_t req) {
 
 enum { QWEN_IOS_CAP_MAX_FAILURES = 6 };
 
-static int qwen_ios_cap_backing_off(void) {
-    return g_qwen_ios_cap_failures != 0 && ds4_gpu_now_ms() < g_qwen_ios_cap_retry_ms;
+static uint64_t qwen_ios_now_us(void) { return (uint64_t)(ds4_gpu_now_ms() * 1000.0); }
+
+static int qwen_ios_backing_off(qwen_ios_backoff *bo) {
+    return bo->failures != 0 && qwen_ios_now_us() < bo->retry_us;
 }
 
-/* A failed apply is re-armed with exponential backoff (0.2 s .. 6.4 s), so
- * neither decode steps nor the idle thread pay a sync + scan each time; after
- * QWEN_IOS_CAP_MAX_FAILURES in a row the request is dropped (one log line; the
- * app sees ds4_gpu_qwen_ios_cache_cap_applied() unchanged and may re-send). */
-static int qwen_ios_apply_cache_cap(void) {
-    if (qwen_ios_cap_backing_off()) return 1;
-    const uint32_t req = __c11_atomic_exchange(&g_qwen_ios_cache_cap_request, 0u, __ATOMIC_SEQ_CST);
-    if (!req) return 1;
-    const int ok = qwen_ios_apply_cache_cap_req(req);
-    qwen_ios_publish_slots();
-    if (ok) {
-        if (g_qwen_ios_cap_failures) fprintf(stderr, "ds4: qwen_ios cache cap applied after %u failed attempts\n", g_qwen_ios_cap_failures);
-        g_qwen_ios_cap_failures = 0;
-        return 1;
-    }
-    if (++g_qwen_ios_cap_failures >= QWEN_IOS_CAP_MAX_FAILURES) {
-        fprintf(stderr, "ds4: qwen_ios cache cap %u failed %u times; giving up on this request\n", req, g_qwen_ios_cap_failures);
-        g_qwen_ios_cap_failures = 0;
-        return 0;
-    }
-    g_qwen_ios_cap_retry_ms = ds4_gpu_now_ms() + 100.0 * (double)(1u << g_qwen_ios_cap_failures);
-    uint32_t zero = 0;   /* re-arm unless a newer request arrived meanwhile */
-    (void)__c11_atomic_compare_exchange_strong(&g_qwen_ios_cache_cap_request, &zero, req, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    if (g_qwen_ios_cap_failures == 1) fprintf(stderr, "ds4: qwen_ios cache cap %u failed; retrying with backoff\n", req);
+/* One more failure: back off 0.2, 0.4, 0.8, 1.6, 3.2 s; the 6th failure in a
+ * row returns 1 (= drop: the caller logs once and stops retrying). */
+static int qwen_ios_backoff_fail(qwen_ios_backoff *bo) {
+    const uint32_t n = ++bo->failures;
+    if (n >= QWEN_IOS_CAP_MAX_FAILURES) { bo->failures = 0; return 1; }
+    bo->retry_us = qwen_ios_now_us() + 100000ull * (1ull << n);
     return 0;
 }
 
-/* Pending work for the idle path: a cap request, or a lent reserve while
- * lending is paused. */
-int ds4_gpu_qwen_ios_cap_pending(void) {
-    if (!g_qwen_ios_engine_ready) return 0;
-    return g_qwen_ios_cache_cap_request != 0 || (g_qwen_ios_borrow_paused && g_qwen_ios_borrow_active);
+/* test hook: DS4_QWEN_IOS_TEST_CAP_FAIL=<n> / DS4_QWEN_IOS_TEST_BORROW_FAIL=<n>
+ * make the first n cap applies / paused-borrow releases fail (before any change). */
+static int qwen_ios_test_fail(const char *env, int *left) {
+    if (*left < 0) { const char *e = getenv(env); *left = e ? atoi(e) : 0; }
+    if (*left > 0) { (*left)--; return 1; }
+    return 0;
 }
 
-/* Idle path (the server's cap thread, holding its inference lock, so no
- * forward is running and none can start): apply a pending cap / give a lent
- * reserve back now instead of at the next layer 0. */
+/* Best effort, never fails the caller's forward: apply a pending cap; on
+ * failure re-arm with backoff, after QWEN_IOS_CAP_MAX_FAILURES drop it (one
+ * log line; the app sees ds4_gpu_qwen_ios_cache_cap_applied() unchanged and
+ * may re-send).  The caller restores its command batch. */
+static int qwen_ios_apply_cache_cap(void) {
+    static int test_left = -1;
+    if (g_qwen_ios_caps_disabled || qwen_ios_backing_off(&g_qwen_ios_cap_bo)) return 1;
+    const uint32_t req = __c11_atomic_exchange(&g_qwen_ios_cache_cap_request, 0u, __ATOMIC_SEQ_CST);
+    if (!req) return 1;
+    const int ok = !qwen_ios_test_fail("DS4_QWEN_IOS_TEST_CAP_FAIL", &test_left) && qwen_ios_apply_cache_cap_req(req);
+    qwen_ios_publish_slots();
+    if (ok) {
+        if (g_qwen_ios_cap_bo.failures)
+            fprintf(stderr, "ds4: qwen_ios cache cap applied after %u failed attempts\n", (uint32_t)g_qwen_ios_cap_bo.failures);
+        g_qwen_ios_cap_bo.failures = 0;
+        return 1;
+    }
+    if (qwen_ios_backoff_fail(&g_qwen_ios_cap_bo)) {
+        fprintf(stderr, "ds4: qwen_ios cache cap %u failed %d times; dropping this request\n", req, QWEN_IOS_CAP_MAX_FAILURES);
+        return 0;
+    }
+    uint32_t zero = 0;   /* re-arm unless a newer request arrived meanwhile */
+    (void)__c11_atomic_compare_exchange_strong(&g_qwen_ios_cache_cap_request, &zero, req, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (g_qwen_ios_cap_bo.failures == 1) fprintf(stderr, "ds4: qwen_ios cache cap %u failed; retrying with backoff\n", req);
+    return 0;
+}
+
+static int qwen_ios_borrow_release_due(void) {
+    return g_qwen_ios_borrow_paused && g_qwen_ios_borrow_active && !g_qwen_ios_borrow_rel_dropped &&
+           !g_qwen_ios_caps_disabled && !qwen_ios_backing_off(&g_qwen_ios_borrow_bo);
+}
+
+/* Best effort, like qwen_ios_apply_cache_cap: give a lent reserve back while
+ * lending is paused. */
+static int qwen_ios_paused_borrow_release(const char *where) {
+    static int test_left = -1;
+    if (!qwen_ios_borrow_release_due()) return 1;
+    const uint32_t lent = g_stream_expert_cache_slab_total_slots - g_qwen_ios_borrow_first_slot;
+    const int ok = !qwen_ios_test_fail("DS4_QWEN_IOS_TEST_BORROW_FAIL", &test_left) && qwen_ios_borrow_release();
+    qwen_ios_publish_slots();
+    if (ok) {
+        g_qwen_ios_borrow_bo.failures = 0;
+        fprintf(stderr, "ds4: decode borrow paused%s: released %u lent slots\n", where, lent);
+    } else if (qwen_ios_backoff_fail(&g_qwen_ios_borrow_bo)) {
+        g_qwen_ios_borrow_rel_dropped = 1;
+        fprintf(stderr, "ds4: decode borrow paused%s: releasing the lent slots failed %d times; giving up for this pause\n",
+                where, QWEN_IOS_CAP_MAX_FAILURES);
+    } else if (g_qwen_ios_borrow_bo.failures == 1) {
+        fprintf(stderr, "ds4: decode borrow paused%s: releasing the lent slots failed; retrying with backoff\n", where);
+    }
+    return ok;
+}
+
+/* Pending work for the idle path (respects the backoff deadlines, so a
+ * waiting worker never spins). */
+int ds4_gpu_qwen_ios_cap_pending(void) {
+    if (!g_qwen_ios_engine_ready || g_qwen_ios_caps_disabled) return 0;
+    return (g_qwen_ios_cache_cap_request != 0 && !qwen_ios_backing_off(&g_qwen_ios_cap_bo)) ||
+           qwen_ios_borrow_release_due();
+}
+
+/* Idle path (the non-batched server worker between jobs, holding
+ * inference_mu, so no forward is running and none can start): apply a pending
+ * cap / give a lent reserve back now instead of at the next layer 0.
+ * Returns 0 if something failed (it is retried with backoff or dropped). */
 int ds4_gpu_qwen_ios_apply_pending_cap(void) {
     if (!ds4_gpu_qwen_ios_cap_pending()) return 1;
-    int ok = 1;
+    int ok;
     @autoreleasepool {
-        if (g_qwen_ios_borrow_paused && g_qwen_ios_borrow_active) {
-            const uint32_t lent = g_stream_expert_cache_slab_total_slots - g_qwen_ios_borrow_first_slot;
-            if (qwen_ios_borrow_release()) {
-                fprintf(stderr, "ds4: decode borrow paused (idle): released %u lent slots\n", lent);
-            } else {
-                fprintf(stderr, "ds4: decode borrow paused (idle): releasing the lent slots failed\n");
-                ok = 0;
-            }
-            qwen_ios_publish_slots();
-        }
-        if (ok && g_qwen_ios_cache_cap_request) {
-            g_qwen_ios_apply_idle = 1;
-            ok = qwen_ios_apply_cache_cap();
-            g_qwen_ios_apply_idle = 0;
-        }
+        ok = qwen_ios_paused_borrow_release(" (idle)");
+        g_qwen_ios_apply_idle = 1;
+        ok = qwen_ios_apply_cache_cap() && ok;
+        g_qwen_ios_apply_idle = 0;
     }
     return ok;
 }
@@ -55533,17 +55593,18 @@ int ds4_gpu_qwen4_moe_stream_tensor(
     }
     if (table->layer == 0u) {
         g_qwen_ios_engine_ready = 1;
-        if (g_qwen_ios_cache_cap_request && !qwen_ios_apply_cache_cap()) return 0;
+        if (!g_qwen_ios_caps_disabled && (g_qwen_ios_cache_cap_request || qwen_ios_borrow_release_due())) {
+            /* best effort: a failed or dropped cap never fails this forward */
+            const int hb = g_batch_cb != nil;
+            (void)qwen_ios_paused_borrow_release("");
+            (void)qwen_ios_apply_cache_cap();
+            if (hb && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
+        }
         qwen_ios_publish_slots();
     }
     /* DS4_QWEN4_DECODE_BORROW: give the prefill reserve back before any
      * prefill-shaped MoE call; lend it again at the next decode step. */
     if (g_qwen_ios_borrow_active && (mm || n_tokens > 3u) && !qwen_ios_borrow_release()) return 0;
-    if (g_qwen_ios_borrow_active && g_qwen_ios_borrow_paused && table->layer == 0u) {
-        const uint32_t lent = g_stream_expert_cache_slab_total_slots - g_qwen_ios_borrow_first_slot;
-        if (!qwen_ios_borrow_release()) return 0;
-        fprintf(stderr, "ds4: decode borrow paused: released %u lent slots\n", lent);
-    }
     if (g_qwen_ios_borrow_bytes && !mm && n_tokens <= 3u && table->layer == 0u) qwen_ios_borrow_try_activate();
     if (n_tokens == 1u && table->layer == 0u) {
         /* qwen_ios diagnostic: DS4_QWEN4_DEBUG_SLEEP_US idles the host (and so
