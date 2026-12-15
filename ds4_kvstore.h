@@ -11,6 +11,10 @@
 #define DS4_KVSTORE_FIXED_HEADER 48u
 #define DS4_KVSTORE_DEFAULT_MB 4096
 #define DS4_KVSTORE_HIT_HALF_LIFE_SECONDS (6ull * 60ull * 60ull)
+/* One checkpoint may use at most this share of the disk budget.  A checkpoint
+ * is the whole live session at one token position, so it cannot be cut down to
+ * its newest part; a bigger one is skipped instead of flushing the store. */
+#define DS4_KVSTORE_MAX_ENTRY_PERCENT 25u
 
 #define DS4_KVSTORE_EXT_TOOL_MAP          (1u << 0)
 #define DS4_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
@@ -71,6 +75,9 @@ typedef struct {
     bool reject_different_quant;
     ds4_kvstore_options opt;
     int continued_last_store_tokens;
+    /* sha of the checkpoint this store wrote last: never an eviction victim
+     * (it is the conversation the user is in, or just left). */
+    char protect_sha[41];
     ds4_kvstore_entry *entry;
     int len;
     int cap;
@@ -143,6 +150,7 @@ void ds4_kvstore_restore_suppressed_continued(ds4_kvstore *kc,
                                               int old_tokens,
                                               int suppressed_tokens);
 
+uint64_t ds4_kvstore_max_entry_bytes(const ds4_kvstore *kc);
 bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
                                 uint64_t text_bytes,
                                 uint64_t payload_bytes,
