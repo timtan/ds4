@@ -2519,7 +2519,7 @@ static const gguf_type_info gguf_types[] = {
     [29] = {"iq1_m",  256,  56},
     [30] = {"bf16",     1,   2},
     [39] = {"mxfp4",   32,  17},
-    /* Private n-gram types. Sizes include one 36-byte rank record per 256 rows. */
+    /* Private n-gram types. Only mixed types include a 36-byte index per 256 rows. */
     [60] = {"ng_mix",    32768, 11196},
     [61] = {"ng_symmix", 32768, 11172},
     [62] = {"ng_sym",      128,    40},
@@ -2985,7 +2985,7 @@ static void model_unmap_engram(ds4_model *m) {
 }
 
 /* Mixed tables store all rank records first, then cold rows, then Q4_0 rows.
- * Per 256 logical rows the global budget allows 54 promotions from Q2_0 or
+ * As elsewhere in ds4, native words are little-endian. Per 256 logical rows the global budget allows 54 promotions from Q2_0 or
  * 28 from symmetric 2-bit. The local count may be anywhere from 0 to 256. */
 static unsigned ng_quota(uint32_t type) {
     return type == DS4_TENSOR_NG_MIX ? 54u : type == DS4_TENSOR_NG_SYMMIX ? 28u : 0u;
@@ -5984,7 +5984,7 @@ static void weights_validate_qwen4_layout(
     if (w->ple_embd) {
         const uint32_t t = w->ple_embd->type;
         if (!qwen4_ngram_type_ok(t, w->ple_embd->dim[0])) {
-            fprintf(stderr, "ds4: n-gram embeddings must use BF16 or Q2_0 or ngplus (row width a multiple of 64), "
+            fprintf(stderr, "ds4: n-gram embeddings must use BF16 or Q2_0 or ngplus (Q2_0 width divisible by 64, ngplus width 128), "
                     "got type %u width %" PRIu64 "\n", t, w->ple_embd->dim[0]);
             exit(1);
         }
@@ -60245,7 +60245,7 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
         const uint64_t groups = t->dim[1] / 256;
         const uint8_t *record = m->ngram_index + 36u * (row / 256);
         const uint64_t rank = ng_rank(record, row % 256);
-        hot = (record[4 + row % 256 / 8] >> (row % 8)) & 1;
+        hot = (record[4 + (row % 256) / 8] >> (row % 8)) & 1;
         row_offset = groups * 36;
         if (hot) {
             row_offset += (t->dim[1] - groups * quota) * bytes + rank * 72;
