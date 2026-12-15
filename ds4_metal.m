@@ -55525,6 +55525,7 @@ static int qwen4_hs2_encode(
     const uint64_t value = g_qwen4_hs_value + 1u;
     g_qwen4_hs_value += 3u;
     const uint64_t seq = g_qwen4_hs2_seq++;
+    if (seq == 0) fprintf(stderr, "ds4: qwen4 handshake2 on (first job: layer %u, %u rows)\n", table->layer, n_tokens);
     const NSUInteger ring_base = (NSUInteger)(seq % QWEN4_HS2_RING) * 2u * QWEN4_HS2_RECS_PER_PASS * QWEN4_HS2_REC_BYTES;
     const uint32_t full = (1u << n_out) - 1u;
     qwen4_hs_job *job = &g_qwen4_hs_q[(g_qwen4_hs_head + g_qwen4_hs_count) % QWEN4_HS_QUEUE];
