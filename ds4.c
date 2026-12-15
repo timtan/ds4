@@ -2519,6 +2519,10 @@ static const gguf_type_info gguf_types[] = {
     [29] = {"iq1_m",  256,  56},
     [30] = {"bf16",     1,   2},
     [39] = {"mxfp4",   32,  17},
+    /* Private n-gram types. Sizes include one 36-byte rank record per 256 rows. */
+    [60] = {"ng_mix",    32768, 11196},
+    [61] = {"ng_symmix", 32768, 11172},
+    [62] = {"ng_sym",      128,    40},
     [42] = {"q2_0",    64,  18},   /* qwen_ios: Qwen4 n-gram table only */
 };
 
@@ -2539,6 +2543,9 @@ enum {
     DS4_TENSOR_I32      = 26,
     DS4_TENSOR_BF16     = 30,
     DS4_TENSOR_MXFP4    = 39,
+    DS4_TENSOR_NG_MIX    = 60,
+    DS4_TENSOR_NG_SYMMIX = 61,
+    DS4_TENSOR_NG_SYM    = 62,
     DS4_TENSOR_Q2_0     = 42,   /* qwen_ios: llama.cpp Q2_0, n-gram table only */
 };
 
@@ -2579,6 +2586,7 @@ typedef struct ds4_model {
     int ngram_fd;
     const ds4_tensor *ngram_tensor;
     uint8_t *ngram_memory;
+    uint8_t *ngram_index;
     uint64_t ngram_file_offset;
 } ds4_model;
 
@@ -2805,6 +2813,7 @@ static void model_close(ds4_model *m) {
     if (!m) return;
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->ngram_memory);
+    free(m->ngram_index);
     free(m->kv);
     free(m->tensors);
     if (m->map) munmap((void *)m->map, (size_t)m->size);
@@ -2903,6 +2912,10 @@ static void parse_tensors(ds4_model *m, ds4_cursor *c) {
         if (!cursor_u32(c, &t->type)) ds4_die(c->error);
         if (!cursor_u64(c, &t->rel_offset)) ds4_die(c->error);
 
+        if (t->type >= DS4_TENSOR_NG_MIX && t->type <= DS4_TENSOR_NG_SYM &&
+            (!ds4_streq(t->name, "per_layer_token_embd.weight") || t->ndim != 2 ||
+             t->dim[0] != 128 || t->dim[1] != 160003584))
+            ds4_die("invalid private n-gram tensor");
         if (!tensor_nbytes(t->type, t->elements, &t->bytes)) {
             ds4_log(stderr,
                 DS4_LOG_WARNING,
@@ -2971,11 +2984,57 @@ static void model_unmap_engram(ds4_model *m) {
     m->size = start;
 }
 
-/* qwen_ios: the n-gram table is either the original BF16 rows or llama.cpp
- * Q2_0 (blocks of 64: fp16 d, then 16 bytes of 2-bit codes, value = (code-1)*d).
- * Every place that accepts the table goes through this one check, so a Q2_0
- * row width that is not a whole number of blocks is rejected everywhere. */
+/* Mixed tables store all rank records first, then cold rows, then Q4_0 rows.
+ * Per 256 logical rows the global budget allows 54 promotions from Q2_0 or
+ * 28 from symmetric 2-bit. The local count may be anywhere from 0 to 256. */
+static unsigned ng_quota(uint32_t type) {
+    return type == DS4_TENSOR_NG_MIX ? 54u : type == DS4_TENSOR_NG_SYMMIX ? 28u : 0u;
+}
+
+static uint32_t ng_rank(const uint8_t *record, unsigned bit) {
+    uint32_t rank = 0;
+    memcpy(&rank, record, 4);
+    const uint8_t *p = record + 4;
+    while (bit >= 64) {
+        uint64_t word;
+        memcpy(&word, p, 8);
+        rank += (unsigned)__builtin_popcountll(word);
+        p += 8;
+        bit -= 64;
+    }
+    if (bit) {
+        uint64_t word;
+        memcpy(&word, p, 8);
+        rank += (unsigned)__builtin_popcountll(word & ((UINT64_C(1) << bit) - 1));
+    }
+    return rank;
+}
+
+static void ng_load_index(ds4_model *m) {
+    const ds4_tensor *t = m->ngram_tensor;
+    if (!t || !ng_quota(t->type)) return;
+    const size_t groups = t->dim[1] / 256;
+    const size_t bytes = groups * 36;
+    m->ngram_index = malloc(bytes);
+    if (!m->ngram_index) ds4_die("cannot allocate n-gram index");
+    for (size_t pos = 0; pos < bytes;) {
+        ssize_t n = pread(m->ngram_fd, m->ngram_index + pos, bytes - pos,
+                          (off_t)(m->ngram_file_offset + pos));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ds4_die("cannot read n-gram index");
+        pos += (size_t)n;
+    }
+    uint32_t rank = 0;
+    for (size_t i = 0; i < groups; ++i) {
+        const uint8_t *record = m->ngram_index + 36*i;
+        if (ng_rank(record, 0) != rank) ds4_die("invalid n-gram rank");
+        rank = ng_rank(record, 256);
+    }
+    if (rank != groups * ng_quota(t->type)) ds4_die("invalid n-gram count");
+}
+
 static bool qwen4_ngram_type_ok(uint32_t type, uint64_t width) {
+    if (ng_quota(type) || type == DS4_TENSOR_NG_SYM) return width == 128;
     if (type == DS4_TENSOR_BF16) return true;
     return type == DS4_TENSOR_Q2_0 && width && width % 64u == 0;
 }
@@ -2994,7 +3053,7 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
         if (ds4_streq(t->name, "per_layer_token_embd.weight")) {
             if (table || t->ndim != 2 || !qwen4_ngram_type_ok(t->type, t->dim[0]) ||
                 !t->dim[0] || t->dim[0] > 160 || !t->dim[1] || t->dim[1] > UINT32_MAX)
-                ds4_die("Qwen requires BF16 or Q2_0 n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
+                ds4_die("Qwen requires BF16 or Q2_0 or ngplus n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
             table = t;
         } else {
             if (!t->bytes) ds4_die("unsupported Qwen resident tensor type");
@@ -3227,6 +3286,7 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
     if (model_find_kv(m, "split.count")) model_open_qwen_split(m, path, mmap_flags);
     model_unmap_engram(m);
     if (!m->ngram_tensor) model_unmap_qwen_ngrams(m, path);
+    ng_load_index(m);
 
     if (!metal_mapping && prefetch_cpu) model_prefetch_cpu_mapping(m);
 }
@@ -5924,7 +5984,7 @@ static void weights_validate_qwen4_layout(
     if (w->ple_embd) {
         const uint32_t t = w->ple_embd->type;
         if (!qwen4_ngram_type_ok(t, w->ple_embd->dim[0])) {
-            fprintf(stderr, "ds4: n-gram embeddings must use BF16 or Q2_0 (row width a multiple of 64), "
+            fprintf(stderr, "ds4: n-gram embeddings must use BF16 or Q2_0 or ngplus (row width a multiple of 64), "
                     "got type %u width %" PRIu64 "\n", t, w->ple_embd->dim[0]);
             exit(1);
         }
@@ -60174,9 +60234,27 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
         return false;
     }
     uint8_t disk[320];
-    const bool q2 = t->type == DS4_TENSOR_Q2_0;
-    const uint32_t bytes = q2 ? (uint32_t)(t->dim[0] / 64u) * 18u : (uint32_t)t->dim[0] * 2u;
-    const uint64_t row_offset = (uint64_t)row * bytes;
+    const unsigned quota = ng_quota(t->type);
+    const bool sym = t->type == DS4_TENSOR_NG_SYM || t->type == DS4_TENSOR_NG_SYMMIX;
+    const bool q2 = t->type == DS4_TENSOR_Q2_0 || t->type == DS4_TENSOR_NG_MIX;
+    uint32_t bytes = q2 ? (uint32_t)(t->dim[0] / 64u) * 18u : sym ? 40u : (uint32_t)t->dim[0] * 2u;
+    uint64_t row_offset = (uint64_t)row * bytes;
+    bool hot = false;
+    if (quota) {
+        if (!m->ngram_index) { errno = EINVAL; return false; }
+        const uint64_t groups = t->dim[1] / 256;
+        const uint8_t *record = m->ngram_index + 36u * (row / 256);
+        const uint64_t rank = ng_rank(record, row % 256);
+        hot = (record[4 + row % 256 / 8] >> (row % 8)) & 1;
+        row_offset = groups * 36;
+        if (hot) {
+            row_offset += (t->dim[1] - groups * quota) * bytes + rank * 72;
+            bytes = 72;
+        } else {
+            row_offset += (row - rank) * bytes;
+        }
+    }
+    if (row_offset + bytes > t->bytes) { errno = EINVAL; return false; }
     const uint8_t *raw = disk;
     if (m->ngram_memory) {
         raw = m->ngram_memory + row_offset;
@@ -60189,6 +60267,20 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
             if (n <= 0) { if (!n) errno = EIO; return false; }
             done += (uint32_t)n;
         }
+    }
+    if (hot || sym) {
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t *blk = raw + b * (hot ? 18 : 10);
+            const uint16_t h = (uint16_t)(blk[0] | (blk[1] << 8));
+            if ((h & 0x7c00u) == 0x7c00u) { errno = EDOM; return false; }
+            const float d = f16_to_f32(h);
+            for (int j = 0; j < 32; ++j) {
+                const int q = hot ? ((blk[2+j%16] >> (4*(j/16))) & 15) - 8
+                                  : 2*((blk[2+j/4] >> (2*(j%4))) & 3) - 3;
+                out[b*32+j] = (float)q * d;
+            }
+        }
+        return true;
     }
     if (q2) {
         /* Same arithmetic as llama.cpp dequantize_row_q2_0. The inf/NaN test
@@ -60669,7 +60761,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         return false;
     }
     if (!w->ple_embd || !qwen4_ngram_type_ok(w->ple_embd->type, w->ple_embd->dim[0])) {
-        fprintf(stderr, "ds4: Qwen3.8 requires BF16 or Q2_0 n-grams in the model GGUF\n");
+        fprintf(stderr, "ds4: Qwen3.8 requires BF16 or Q2_0 or ngplus n-grams in the model GGUF\n");
         return false;
     }
     if (DS4_N_NEXTN_PREDICT != 0) {
