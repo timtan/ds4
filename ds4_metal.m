@@ -51701,6 +51701,7 @@ typedef struct {
      * used only to copy active expert IDs into each encoder's setBytes args. */
     const int32_t *mm_pass_counts;
     qwen4_moe_half_pass *half_pass;
+    NSUInteger tab_off[3];      /* handshake 2: gate/up/down address tables inside one buffer */
 } qwen4_stream_weights;
 static qwen4_stream_weights *g_qwen4_stream_weights;
 static bool qwen4_moe_mm_legacy_ssd(uint32_t n_tokens, uint32_t type);
@@ -51713,11 +51714,10 @@ static bool qwen4_bind_experts(qwen4_bind *b, const void *map, uint64_t size,
     if (map != t->model_map || size != t->model_size) return false;
     const uint64_t gate_bytes = t->gate_expert_bytes * t->n_total_expert;
     const uint64_t down_bytes = t->down_expert_bytes * t->n_total_expert;
-    if (offset == t->gate_offset && bytes == gate_bytes) b->buf = s->gate;
-    else if (offset == t->up_offset && bytes == gate_bytes) b->buf = s->up;
-    else if (offset == t->down_offset && bytes == down_bytes) b->buf = s->down;
+    if (offset == t->gate_offset && bytes == gate_bytes) { b->buf = s->gate; b->off = s->tab_off[0]; }
+    else if (offset == t->up_offset && bytes == gate_bytes) { b->buf = s->up; b->off = s->tab_off[1]; }
+    else if (offset == t->down_offset && bytes == down_bytes) { b->buf = s->down; b->off = s->tab_off[2]; }
     else return false;
-    b->off = 0;
     return b->buf != nil;
 }
 
@@ -54650,6 +54650,7 @@ typedef struct {
     uint64_t seq;
     __strong id<MTLCommandBuffer> cb;   /* holds the router signal: a failed buffer ends the wait */
     __unsafe_unretained id<MTLBuffer> addr[3];   /* address tables the passes were encoded with */
+    NSUInteger btab_off;       /* pass B's tables in g_qwen4_hs2_btab */
 } qwen4_hs_job;
 static qwen4_hs_job g_qwen4_hs_q[QWEN4_HS_QUEUE];
 static uint32_t g_qwen4_hs_head, g_qwen4_hs_count;
@@ -54670,8 +54671,23 @@ static struct {
 /* mode 2: per-job argument records (pass A + pass B) in a ring.  A record is
  * reused only after the job that last used it is known complete: every job
  * encoded before the last full wait on pending command buffers. */
-enum { QWEN4_HS2_RING = 512 };
+static uint32_t qwen4_hs2_ring(void) {
+    static uint32_t n;
+    if (!n) {
+        const char *e = getenv("DS4_QWEN4_HS2_RING");   /* diagnostics */
+        n = e && atoi(e) >= 64 ? (uint32_t)atoi(e) : 128u;
+    }
+    return n;
+}
+#define QWEN4_HS2_RING qwen4_hs2_ring()
 static id<MTLBuffer> g_qwen4_hs2_args;
+/* Pass B reads its expert addresses from a per-job table, not the layer's:
+ * on the M5 (iPad) a cache line the GPU read earlier in the same command
+ * buffer (pass A reads the layer table) is not refreshed by an event wait, so
+ * addresses the host writes after pass A has started must live in memory the
+ * command buffer has not touched yet.  3 tables of n_total_expert entries. */
+static id<MTLBuffer> g_qwen4_hs2_btab;
+#define QWEN4_HS2_BTAB_BYTES ((NSUInteger)3u * DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT * sizeof(uint64_t))
 static uint64_t g_qwen4_hs2_seq, g_qwen4_hs2_done, g_qwen4_hs2_stats_grown_slabs;
 static void qwen4_hs2_note_all_complete(void) {
     if (!g_qwen4_hs_count) g_qwen4_hs2_done = g_qwen4_hs2_seq;
@@ -55284,7 +55300,9 @@ static int qwen4_hs2_service_one(int blocking) {
             static int drop_b = -1;
             if (drop_b < 0) drop_b = getenv("DS4_TEST_QWEN4_HS2_DROP_MISSING") != NULL;
             if (drop_b) memset(mask_b, 0, sizeof(mask_b));
-            if (ok) {
+            static int nosplit = -1;   /* diagnostics: load first, then run both passes as one */
+            if (nosplit < 0) nosplit = getenv("DS4_TEST_QWEN4_HS2_NOSPLIT") != NULL;
+            if (ok && !nosplit) {
                 split = 1;
                 qwen4_hs2_write_masks(job, mask_a, mask_b);
                 t_release = ds4_gpu_now_ms();
@@ -55323,7 +55341,17 @@ static int qwen4_hs2_service_one(int blocking) {
             }
             for (uint32_t e = 0; ok && e < table->n_total_expert; e++)
                 if (frequency[e]) ok = qwen4_hs2_bind_entry(job, e, 1);
+            /* pass B's own tables: the missing experts' final addresses */
+            uint64_t *bt = (uint64_t *)((char *)[g_qwen4_hs2_btab contents] + job->btab_off);
+            for (uint32_t e = 0; ok && e < table->n_total_expert; e++) {
+                if (!frequency[e] || hit[e]) continue;
+                for (uint32_t k = 0; k < 3u; k++)
+                    bt[(size_t)k * table->n_total_expert + e] = ((const uint64_t *)[job->addr[k] contents])[e];
+            }
             if (released_a) g_qwen4_hs_stats.load_ms += ds4_gpu_now_ms() - t_release;
+            if (nosplit) {
+                for (uint32_t t = 0; t < job->n_tokens; t++) { mask_a[t] = routed | shared_bit; mask_b[t] = 0; }
+            }
         }
         if (ok && job->pf_armed) {
             int32_t raw[QWEN4_PF_MAX];
@@ -55486,7 +55514,9 @@ static int qwen4_hs2_encode(
     if (!g_qwen4_hs2_args) {
         g_qwen4_hs2_args = [g_device newBufferWithLength:(NSUInteger)QWEN4_HS2_RING * 2u * QWEN4_HS2_RECS_PER_PASS * QWEN4_HS2_REC_BYTES
                                                  options:MTLResourceStorageModeShared];
-        if (!g_qwen4_hs2_args) return -1;
+        g_qwen4_hs2_btab = [g_device newBufferWithLength:(NSUInteger)QWEN4_HS2_RING * QWEN4_HS2_BTAB_BYTES
+                                                 options:MTLResourceStorageModeShared];
+        if (!g_qwen4_hs2_args || !g_qwen4_hs2_btab) { g_qwen4_hs2_args = nil; g_qwen4_hs2_btab = nil; return -1; }
     }
     if (!ds4_gpu_stream_expert_cache_ensure_addr_buffers(table->layer)) return 0;
     const double t_enc = ds4_gpu_now_ms();
@@ -55511,6 +55541,7 @@ static int qwen4_hs2_encode(
     job->addr[0] = g_stream_expert_cache_gate_addr_buffers[table->layer];
     job->addr[1] = g_stream_expert_cache_up_addr_buffers[table->layer];
     job->addr[2] = g_stream_expert_cache_down_addr_buffers[table->layer];
+    job->btab_off = (NSUInteger)(seq % QWEN4_HS2_RING) * QWEN4_HS2_BTAB_BYTES;
     int ok = 1;
     @autoreleasepool {
         ds4_gpu_close_batch_encoder();
@@ -55551,6 +55582,11 @@ static int qwen4_hs2_encode(
                     }];
                 }
                 [g_batch_cb encodeWaitForEvent:g_qwen4_hs_event value:value + 2u];
+                const NSUInteger tab = (NSUInteger)table->n_total_expert * sizeof(uint64_t);
+                stream.gate = stream.up = stream.down = g_qwen4_hs2_btab;
+                stream.tab_off[0] = job->btab_off;
+                stream.tab_off[1] = job->btab_off + tab;
+                stream.tab_off[2] = job->btab_off + 2u * tab;
             }
             g_qwen4_hs2_bind = (typeof(g_qwen4_hs2_bind)){ .active = 1, .buf = g_qwen4_hs2_args,
                 .base = ring_base + (NSUInteger)pass * QWEN4_HS2_RECS_PER_PASS * QWEN4_HS2_REC_BYTES };
