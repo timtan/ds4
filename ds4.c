@@ -2515,6 +2515,7 @@ static const gguf_type_info gguf_types[] = {
     [29] = {"iq1_m",  256,  56},
     [30] = {"bf16",     1,   2},
     [39] = {"mxfp4",   32,  17},
+    [42] = {"q2_0",    64,  18},   /* qwen_ios: Qwen4 n-gram table only */
 };
 
 enum {
@@ -2534,6 +2535,7 @@ enum {
     DS4_TENSOR_I32      = 26,
     DS4_TENSOR_BF16     = 30,
     DS4_TENSOR_MXFP4    = 39,
+    DS4_TENSOR_Q2_0     = 42,   /* qwen_ios: llama.cpp Q2_0, n-gram table only */
 };
 
 typedef struct {
@@ -2965,6 +2967,15 @@ static void model_unmap_engram(ds4_model *m) {
     m->size = start;
 }
 
+/* qwen_ios: the n-gram table is either the original BF16 rows or llama.cpp
+ * Q2_0 (blocks of 64: fp16 d, then 16 bytes of 2-bit codes, value = (code-1)*d).
+ * Every place that accepts the table goes through this one check, so a Q2_0
+ * row width that is not a whole number of blocks is rejected everywhere. */
+static bool qwen4_ngram_type_ok(uint32_t type, uint64_t width) {
+    if (type == DS4_TENSOR_BF16) return true;
+    return type == DS4_TENSOR_Q2_0 && width && width % 64u == 0;
+}
+
 /* Like V4.1 Engram, the n-gram table must trail the resident weights. This
  * prevents warming or a future whole-model GPU view from faulting it in. */
 static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
@@ -2977,9 +2988,9 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const ds4_tensor *t = &m->tensors[i];
         if (ds4_streq(t->name, "per_layer_token_embd.weight")) {
-            if (table || t->type != DS4_TENSOR_BF16 || t->ndim != 2 ||
+            if (table || t->ndim != 2 || !qwen4_ngram_type_ok(t->type, t->dim[0]) ||
                 !t->dim[0] || t->dim[0] > 160 || !t->dim[1] || t->dim[1] > UINT32_MAX)
-                ds4_die("Qwen requires original BF16 n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
+                ds4_die("Qwen requires BF16 or Q2_0 n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
             table = t;
         } else {
             if (!t->bytes) ds4_die("unsupported Qwen resident tensor type");
@@ -3020,7 +3031,7 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
 }
 
 /* Allocate independent host storage so GPU weight caching cannot pull the table
- * onto the device. Disk and resident gathers share the exact BF16 decoder. */
+ * onto the device. Disk and resident gathers share the same row decoder. */
 static bool model_preload_ngrams(ds4_model *m) {
     if (!m->ngram_tensor || m->ngram_fd < 0) return false;
     const size_t size = m->ngram_tensor->bytes;
@@ -3071,8 +3082,9 @@ static bool model_open_qwen_vision(ds4_model *vision, const ds4_model *m) {
 }
 
 /* The BF16 distribution puts the network in two shards and the n-gram table
- * in a third. Map both network files into one reserved address range, so all
- * existing GPU kernels can keep using offsets from a single base address. */
+ * in a third (BF16, or Q2_0 for qwen_ios). Map both network files into one
+ * reserved address range, so all existing GPU kernels can keep using offsets
+ * from a single base address. */
 static uint16_t gguf_split_field(const ds4_model *m, const char *key) {
     ds4_kv *kv = model_find_kv(m, key);
     uint16_t value;
@@ -3089,7 +3101,7 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     if (!model_get_string(m, "general.architecture", &arch) || !ds4_streq(arch, "qwen4exp") ||
         gguf_split_field(m, "split.count") != 3 || gguf_split_field(m, "split.no") != 0 ||
         plen < slen || strcmp(path + plen - slen, suffix))
-        ds4_die("open the first shard of the three-part Qwen BF16 GGUF");
+        ds4_die("open the first shard of the three-part Qwen GGUF");
 
     char *name = strdup(path);
     if (!name) ds4_die("out of memory for Qwen shard path");
@@ -3148,7 +3160,7 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
             ds4_tensor t = part.tensors[j];
             if (i == 2) {
                 if (part.n_tensors != 1 || !ds4_streq(t.name, "per_layer_token_embd.weight") ||
-                    t.type != DS4_TENSOR_BF16 || t.ndim != 2 || t.dim[0] != 128 ||
+                    t.ndim != 2 || t.dim[0] != 128 || !qwen4_ngram_type_ok(t.type, t.dim[0]) ||
                     t.dim[1] > UINT32_MAX || !t.dim[1]) ds4_die("invalid Qwen n-gram shard");
                 m->ngram_file_offset = t.abs_offset;
             }
@@ -5907,8 +5919,9 @@ static void weights_validate_qwen4_layout(
         ds4_die("Qwen GGUF lacks its n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
     if (w->ple_embd) {
         const uint32_t t = w->ple_embd->type;
-        if (t != DS4_TENSOR_BF16) {
-            fprintf(stderr, "ds4: n-gram embeddings must use original BF16, got type %u\n", t);
+        if (!qwen4_ngram_type_ok(t, w->ple_embd->dim[0])) {
+            fprintf(stderr, "ds4: n-gram embeddings must use BF16 or Q2_0 (row width a multiple of 64), "
+                    "got type %u width %" PRIu64 "\n", t, w->ple_embd->dim[0]);
             exit(1);
         }
         if (w->ple_embd->ndim != 2 || w->ple_embd->dim[0] != DS4_N_PLE_HEAD_DIM ||
@@ -60152,12 +60165,13 @@ static void qwen4_ple_step(int token, int *prev, uint32_t *rows);
 static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     const ds4_tensor *t = m->ngram_tensor;
     if (!t || m->ngram_fd < 0 || !out || row >= t->dim[1] ||
-        t->type != DS4_TENSOR_BF16 || !t->dim[0] || t->dim[0] > 160) {
+        !qwen4_ngram_type_ok(t->type, t->dim[0]) || !t->dim[0] || t->dim[0] > 160) {
         errno = EINVAL;
         return false;
     }
     uint8_t disk[320];
-    const uint32_t bytes = (uint32_t)t->dim[0] * 2u;
+    const bool q2 = t->type == DS4_TENSOR_Q2_0;
+    const uint32_t bytes = q2 ? (uint32_t)(t->dim[0] / 64u) * 18u : (uint32_t)t->dim[0] * 2u;
     const uint64_t row_offset = (uint64_t)row * bytes;
     const uint8_t *raw = disk;
     if (m->ngram_memory) {
@@ -60171,6 +60185,22 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
             if (n <= 0) { if (!n) errno = EIO; return false; }
             done += (uint32_t)n;
         }
+    }
+    if (q2) {
+        /* Same arithmetic as llama.cpp dequantize_row_q2_0. The inf/NaN test
+         * looks at the fp16 exponent bits: -ffast-math makes isfinite() a no-op. */
+        for (size_t b = 0; b < t->dim[0] / 64u; b++) {
+            const uint8_t *blk = raw + b * 18u;
+            const uint16_t h = (uint16_t)(blk[0] | (blk[1] << 8));
+            if ((h & 0x7c00u) == 0x7c00u) {
+                errno = EDOM;
+                return false;
+            }
+            const float d = f16_to_f32(h);
+            for (int j = 0; j < 64; j++)
+                out[b * 64 + j] = (float)((int)((blk[2 + j / 4] >> ((j % 4) * 2)) & 3) - 1) * d;
+        }
+        return true;
     }
     for (size_t i = 0; i < t->dim[0]; i++) {
         uint32_t bits = ((uint32_t)raw[2*i] | ((uint32_t)raw[2*i+1] << 8)) << 16;
@@ -60567,8 +60597,8 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/Q4_K/F16/BF16/F32 dense weights\n");
         return false;
     }
-    if (!w->ple_embd || w->ple_embd->type != DS4_TENSOR_BF16) {
-        fprintf(stderr, "ds4: Qwen3.8 requires original BF16 n-grams in the model GGUF\n");
+    if (!w->ple_embd || !qwen4_ngram_type_ok(w->ple_embd->type, w->ple_embd->dim[0])) {
+        fprintf(stderr, "ds4: Qwen3.8 requires BF16 or Q2_0 n-grams in the model GGUF\n");
         return false;
     }
     if (DS4_N_NEXTN_PREDICT != 0) {
@@ -75424,7 +75454,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
     if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
-                        "The split BF16 model reads n-grams from disk by default.\n");
+                        "The split model reads n-grams from disk by default.\n");
         ds4_engine_close(e);
         return 1;
     }
@@ -75622,7 +75652,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     if (e->model.ngram_tensor) {
-        fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, %s\n",
+        fprintf(stderr, "ds4: Qwen %s n-grams: %.2f GiB, %s\n",
+                tensor_type_name(e->model.ngram_tensor->type),
                 (double)e->model.ngram_tensor->bytes / (1024.0 * 1024.0 * 1024.0),
                 e->model.ngram_memory ? "resident in host RAM" : "disk reads only");
     }
