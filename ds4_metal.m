@@ -15,6 +15,8 @@
 #include <math.h>
 #include <float.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/param.h>
 #include <limits.h>
 #include <time.h>
 #include <pthread.h>
@@ -42,6 +44,18 @@ static ds4_rl_ev *g_rl_ev; static uint32_t g_rl_n, g_rl_cap, g_rl_dropped;
 static int g_rl_state = -1; /* -1 unread, 0 off, 1 on */
 static int g_rl_first, g_rl_count, g_rl_step = -1, g_rl_active;
 static pthread_mutex_t g_rl_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Disk-read accounting for the F_NOCACHE question: bytes the pread pool asked
+ * for vs bytes the kernel actually read from storage over the trace window. */
+#include <sys/resource.h>
+int proc_pid_rusage(int pid, int flavor, void **buffer);
+static uint64_t g_rl_pread_total; /* atomic, all explicit expert preads */
+static uint64_t g_rl_io0_disk, g_rl_io0_pread, g_rl_io1_disk, g_rl_io1_pread;
+static int g_rl_io_state; /* 0 none, 1 started, 2 done */
+static uint64_t ds4_rl_disk_read(void) {
+    struct rusage_info_v4 u = {0};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (void **)&u)) return 0;
+    return u.ri_diskio_bytesread;
+}
 double ds4_rl_now(void) {
     static double scale;
     if (scale == 0.0) { mach_timebase_info_data_t tb; mach_timebase_info(&tb); scale = (double)tb.numer / tb.denom / 1e9; }
@@ -78,9 +92,26 @@ void ds4_rl_mark(int kind, int layer) {
     if (kind == 1) {
         g_rl_step++;
         g_rl_active = g_rl_step >= g_rl_first && g_rl_step < g_rl_first + g_rl_count;
+        if (g_rl_active && g_rl_io_state == 0) {
+            g_rl_io_state = 1;
+            g_rl_io0_disk = ds4_rl_disk_read();
+            g_rl_io0_pread = __atomic_load_n(&g_rl_pread_total, __ATOMIC_RELAXED);
+        } else if (!g_rl_active && g_rl_io_state == 1) {
+            g_rl_io_state = 2;
+            g_rl_io1_disk = ds4_rl_disk_read();
+            g_rl_io1_pread = __atomic_load_n(&g_rl_pread_total, __ATOMIC_RELAXED);
+        }
     }
     if (!g_rl_active) return;
     ds4_rl_push(ds4_rl_now(), kind, kind == 1 ? g_rl_step : layer, 0);
+}
+/* Worker-thread / aux marks (kinds 40+): 40 pool worker woke (layer=worker),
+ * 41/42 one pread begin/end (layer=worker, aux=bytes / task index),
+ * 44 prepare_selected_batch enter, 45/46 before_read begin/end,
+ * 47 misses installed (aux=n_loads).  Racy read of g_rl_active is fine. */
+static void ds4_rl_mark_aux(int kind, int layer, int aux) {
+    if (g_rl_state <= 0 || !g_rl_active) return;
+    ds4_rl_push(ds4_rl_now(), kind, layer, aux);
 }
 static void ds4_rl_attach_cb(id<MTLCommandBuffer> cb, int layer, int waited) {
     if (!ds4_rl_enabled() || !g_rl_active || !cb) return;
@@ -95,6 +126,16 @@ static void ds4_rl_dump(void) {
     if (!ds4_rl_enabled()) return;
     pthread_mutex_lock(&g_rl_mu);
     fprintf(stderr, "ds4: RL trace %u events, %u dropped (steps %d..%d)\n", g_rl_n, g_rl_dropped, g_rl_first, g_rl_first + g_rl_count - 1);
+    if (g_rl_io_state == 1) {
+        g_rl_io1_disk = ds4_rl_disk_read();
+        g_rl_io1_pread = __atomic_load_n(&g_rl_pread_total, __ATOMIC_RELAXED);
+    }
+    if (g_rl_io_state)
+        fprintf(stderr, "ds4: RL io window disk_read=%llu pread=%llu bytes (whole process: disk_read=%llu pread=%llu)\n",
+                (unsigned long long)(g_rl_io1_disk - g_rl_io0_disk),
+                (unsigned long long)(g_rl_io1_pread - g_rl_io0_pread),
+                (unsigned long long)ds4_rl_disk_read(),
+                (unsigned long long)__atomic_load_n(&g_rl_pread_total, __ATOMIC_RELAXED));
     for (uint32_t i = 0; i < g_rl_n; i++)
         fprintf(stderr, "RL %.4f %d %d %d\n", g_rl_ev[i].t * 1e3, g_rl_ev[i].kind, g_rl_ev[i].layer, g_rl_ev[i].aux);
     g_rl_n = 0;
@@ -828,6 +869,7 @@ static id<MTLBuffer> g_moe_q4_up_slots_buffer;
 static id<MTLBuffer> g_moe_q4_down_slots_buffer;
 static id<MTLBuffer> g_attn_out_group_ids_buffer;
 static int g_model_fd = -1;
+static int g_model_fd_nocache = -1; /* DS4_QWEN4_EXPERT_NOCACHE */
 static const void *g_model_map_ptr;
 static uint64_t g_model_map_size;
 static uint64_t g_model_mapped_offset;
@@ -12486,6 +12528,7 @@ void ds4_gpu_cleanup(void) {
         g_moe_q4_up_slots_buffer = nil;
         g_moe_q4_down_slots_buffer = nil;
         g_attn_out_group_ids_buffer = nil;
+        if (g_model_fd_nocache >= 0) { close(g_model_fd_nocache); g_model_fd_nocache = -1; }
         g_model_fd = -1;
         g_model_map_ptr = NULL;
         g_model_map_size = 0;
@@ -13447,8 +13490,29 @@ int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size) {
     return ds4_gpu_set_model_map_range(model_map, model_size, 0, model_size, 0);
 }
 
+/* qwen_ios roofline: DS4_QWEN4_EXPERT_NOCACHE=1 does the explicit expert
+ * preads through a second descriptor of the same file with F_NOCACHE (no
+ * unified-buffer-cache copy; same bytes). The mmap and other readers of the
+ * original descriptor are unaffected. */
 int ds4_gpu_set_model_fd(int fd) {
+    if (g_model_fd_nocache >= 0) { close(g_model_fd_nocache); g_model_fd_nocache = -1; }
     g_model_fd = fd;
+    const char *e = getenv("DS4_QWEN4_EXPERT_NOCACHE");
+    if (fd >= 0 && e && e[0] == '1') {
+        char path[MAXPATHLEN];
+        struct stat a, b;
+        int nfd = -1;
+        if (fcntl(fd, F_GETPATH, path) == 0 && (nfd = open(path, O_RDONLY | O_CLOEXEC)) >= 0 &&
+            fstat(fd, &a) == 0 && fstat(nfd, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
+            fcntl(nfd, F_NOCACHE, 1) == 0) {
+            g_model_fd_nocache = nfd;
+            g_model_fd = nfd;
+            fprintf(stderr, "ds4: expert preads use an F_NOCACHE descriptor\n");
+        } else {
+            if (nfd >= 0) close(nfd);
+            fprintf(stderr, "ds4: DS4_QWEN4_EXPERT_NOCACHE: could not open a second descriptor; using the shared one\n");
+        }
+    }
     return 1;
 }
 
@@ -14098,6 +14162,7 @@ static int ds4_gpu_stream_expert_pread_into(
         pos += (uint64_t)nread;
     }
     const double dt = ds4_gpu_now_ms() - t0;
+    __atomic_fetch_add(&g_rl_pread_total, pos, __ATOMIC_RELAXED);
     if (read_bytes) *read_bytes = pos;
     if (ms_out) *ms_out = dt;
     if (!ok || pos != len) {
@@ -14139,6 +14204,33 @@ static ds4_gpu_stream_expert_pread_task *g_stream_expert_pread_pool_tasks;
 static int g_stream_expert_pread_pool_initialized;
 static int g_stream_expert_pread_pool_stopping;
 
+/* qwen_ios roofline: latency knobs for small (decode miss-layer) pread batches.
+ * All read exactly the same byte ranges into the same destinations.
+ *  DS4_QWEN4_PREAD_SPLIT=<n>  a batch of fewer than n tasks is cut into ~n
+ *                             range pieces (16 KiB-aligned file offsets, >= 64 KiB)
+ *  DS4_QWEN4_PREAD_HELP=1     the calling thread also takes pieces
+ *  DS4_QWEN4_PREAD_SPIN=<us>  workers poll for the next batch, and the caller
+ *                             for completion, up to <us> before sleeping
+ *  DS4_QWEN4_PREAD_QOS=1      pool workers run at QOS_CLASS_USER_INTERACTIVE */
+static int ds4_qwen4_pread_env_int(const char *name, int *cache) {
+    if (*cache < 0) {
+        const char *e = getenv(name);
+        *cache = e && e[0] ? atoi(e) : 0;
+        if (*cache < 0) *cache = 0;
+    }
+    return *cache;
+}
+static int g_qwen4_pread_split = -1, g_qwen4_pread_help = -1, g_qwen4_pread_spin = -1, g_qwen4_pread_qos = -1;
+static int ds4_qwen4_pread_split(void) { return ds4_qwen4_pread_env_int("DS4_QWEN4_PREAD_SPLIT", &g_qwen4_pread_split); }
+static int ds4_qwen4_pread_help(void) { return ds4_qwen4_pread_env_int("DS4_QWEN4_PREAD_HELP", &g_qwen4_pread_help) == 1; }
+static int ds4_qwen4_pread_spin_us(void) { return ds4_qwen4_pread_env_int("DS4_QWEN4_PREAD_SPIN", &g_qwen4_pread_spin); }
+static int ds4_qwen4_pread_qos(void) { return ds4_qwen4_pread_env_int("DS4_QWEN4_PREAD_QOS", &g_qwen4_pread_qos) == 1; }
+static inline void ds4_qwen4_cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
 static int ds4_gpu_stream_expert_pread_pool_enabled(void) {
     const char *env = getenv("DS4_METAL_STREAMING_EXPERT_PREAD_POOL");
     return !(env && strcmp(env, "0") == 0);
@@ -14147,8 +14239,19 @@ static int ds4_gpu_stream_expert_pread_pool_enabled(void) {
 static void *ds4_gpu_stream_expert_pread_pool_worker(void *arg) {
     const uint32_t worker_index = (uint32_t)(uintptr_t)arg;
     uint64_t seen_generation = 0;
+    if (ds4_qwen4_pread_qos()) (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    const int spin_us = ds4_qwen4_pread_spin_us();
 
     for (;;) {
+        if (spin_us > 0 && seen_generation != 0) {
+            /* Poll briefly for the next batch before sleeping on the condvar. */
+            const double until = ds4_rl_now() + spin_us * 1e-6;
+            while (__atomic_load_n(&g_stream_expert_pread_pool_generation, __ATOMIC_ACQUIRE) == seen_generation &&
+                   !__atomic_load_n(&g_stream_expert_pread_pool_stopping, __ATOMIC_ACQUIRE) &&
+                   ds4_rl_now() < until) {
+                for (int i = 0; i < 32; i++) ds4_qwen4_cpu_relax();
+            }
+        }
         pthread_mutex_lock(&g_stream_expert_pread_pool_mutex);
         while (!g_stream_expert_pread_pool_stopping &&
                g_stream_expert_pread_pool_generation == seen_generation) {
@@ -14165,6 +14268,7 @@ static void *ds4_gpu_stream_expert_pread_pool_worker(void *arg) {
             pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
             continue;
         }
+        ds4_rl_mark_aux(40, (int)worker_index, 0);
 
         for (;;) {
             const uint32_t task_index =
@@ -14175,11 +14279,13 @@ static void *ds4_gpu_stream_expert_pread_pool_worker(void *arg) {
                 &g_stream_expert_pread_pool_tasks[task_index];
             pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
 
+            ds4_rl_mark_aux(41, (int)worker_index, (int)task->len);
             task->ok = ds4_gpu_stream_expert_pread_into(task->offset,
                                                         task->len,
                                                         task->dst,
                                                         &task->read_bytes,
                                                         &task->ms);
+            ds4_rl_mark_aux(42, (int)worker_index, (int)task_index);
 
             pthread_mutex_lock(&g_stream_expert_pread_pool_mutex);
         }
@@ -14278,7 +14384,8 @@ static int ds4_gpu_stream_expert_pread_pool_begin(
     g_stream_expert_pread_pool_next_task = 0;
     g_stream_expert_pread_pool_active_workers = n_workers;
     g_stream_expert_pread_pool_remaining_workers = n_workers;
-    g_stream_expert_pread_pool_generation++;
+    __atomic_store_n(&g_stream_expert_pread_pool_generation,
+                     g_stream_expert_pread_pool_generation + 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&g_stream_expert_pread_pool_start_cond);
     pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
     return 1;
@@ -14287,6 +14394,14 @@ static int ds4_gpu_stream_expert_pread_pool_begin(
 static int ds4_gpu_stream_expert_pread_pool_wait(void) {
     if (!g_stream_expert_pread_pool_initialized) return 0;
 
+    const int spin_us = ds4_qwen4_pread_spin_us();
+    if (spin_us > 0) {
+        const double until = ds4_rl_now() + spin_us * 1e-6;
+        while (__atomic_load_n(&g_stream_expert_pread_pool_remaining_workers, __ATOMIC_ACQUIRE) != 0 &&
+               ds4_rl_now() < until) {
+            for (int i = 0; i < 32; i++) ds4_qwen4_cpu_relax();
+        }
+    }
     pthread_mutex_lock(&g_stream_expert_pread_pool_mutex);
     while (g_stream_expert_pread_pool_remaining_workers != 0) {
         pthread_cond_wait(&g_stream_expert_pread_pool_done_cond,
@@ -14302,6 +14417,26 @@ static int ds4_gpu_stream_expert_pread_pool_dispatch(
         uint32_t n_workers) {
     if (!ds4_gpu_stream_expert_pread_pool_begin(tasks, n_tasks, n_workers)) {
         return 0;
+    }
+    if (ds4_qwen4_pread_help()) {
+        /* The caller would only sleep until the workers finish: take pieces
+         * from the same queue (it is already awake, so its first read starts
+         * without a wakeup). */
+        pthread_mutex_lock(&g_stream_expert_pread_pool_mutex);
+        for (;;) {
+            if (g_stream_expert_pread_pool_tasks != tasks) break;
+            const uint32_t task_index = g_stream_expert_pread_pool_next_task;
+            if (task_index >= g_stream_expert_pread_pool_n_tasks) break;
+            g_stream_expert_pread_pool_next_task++;
+            ds4_gpu_stream_expert_pread_task *task = &tasks[task_index];
+            pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
+            ds4_rl_mark_aux(41, 99, (int)task->len);
+            task->ok = ds4_gpu_stream_expert_pread_into(task->offset, task->len, task->dst,
+                                                        &task->read_bytes, &task->ms);
+            ds4_rl_mark_aux(42, 99, (int)task_index);
+            pthread_mutex_lock(&g_stream_expert_pread_pool_mutex);
+        }
+        pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
     }
     return ds4_gpu_stream_expert_pread_pool_wait();
 }
@@ -14341,6 +14476,72 @@ static int ds4_gpu_stream_expert_pread_tasks(
     if (wall_ms) *wall_ms = 0.0;
     if (!tasks || n_tasks == 0) return 1;
     ds4_rl_mark(12, (int)n_tasks);
+
+    /* DS4_QWEN4_PREAD_SPLIT: cut a small batch into range pieces so the idle
+     * workers share each tensor; fold results back into the caller's tasks. */
+    enum { QWEN4_SPLIT_MAX = 64 };
+    const uint32_t split_target = (uint32_t)ds4_qwen4_pread_split();
+    if (split_target > 1 && n_tasks < split_target && n_tasks < QWEN4_SPLIT_MAX) {
+        ds4_gpu_stream_expert_pread_task pieces[QWEN4_SPLIT_MAX];
+        uint8_t parent[QWEN4_SPLIT_MAX];
+        const uint64_t align = 16384, min_piece = 65536;
+        const uint32_t per = (split_target + n_tasks - 1) / n_tasks;
+        uint32_t np = 0;
+        for (uint32_t i = 0; i < n_tasks; i++) {
+            const uint64_t off = tasks[i].offset, len = tasks[i].len, end = off + len;
+            uint32_t k = per;
+            if (k > len / min_piece) k = (uint32_t)(len / min_piece);
+            if (k < 1) k = 1;
+            if (k > QWEN4_SPLIT_MAX - np - (n_tasks - 1 - i)) k = QWEN4_SPLIT_MAX - np - (n_tasks - 1 - i);
+            uint64_t cur = off;
+            for (uint32_t j = 0; j < k; j++) {
+                uint64_t nxt = end;
+                if (j + 1 < k) {
+                    nxt = off + len * (j + 1) / k;
+                    nxt = (nxt + align - 1) / align * align;
+                    if (nxt >= end) nxt = end;
+                }
+                if (nxt <= cur) continue;
+                pieces[np] = (ds4_gpu_stream_expert_pread_task) {
+                    .offset = cur, .len = nxt - cur, .dst = tasks[i].dst + (cur - off) };
+                parent[np++] = (uint8_t)i;
+                cur = nxt;
+            }
+            if (cur != end) { /* cannot happen; keep the read exact anyway */
+                pieces[np] = (ds4_gpu_stream_expert_pread_task) {
+                    .offset = cur, .len = end - cur, .dst = tasks[i].dst + (cur - off) };
+                parent[np++] = (uint8_t)i;
+            }
+        }
+        if (np > n_tasks) {
+            const double t0s = ds4_gpu_now_ms();
+            const uint32_t nw = ds4_gpu_stream_expert_pread_thread_count(np);
+            int ok = 1;
+            if (nw <= 1 || !ds4_gpu_stream_expert_pread_pool_dispatch(pieces, np, nw)) {
+                ds4_gpu_stream_expert_pread_worker_args wa = {
+                    .tasks = pieces, .n_tasks = np, .worker_index = 0, .n_workers = 1 };
+                (void)ds4_gpu_stream_expert_pread_worker(&wa);
+            }
+            for (uint32_t i = 0; i < n_tasks; i++) {
+                tasks[i].ok = 1; tasks[i].read_bytes = 0; tasks[i].ms = 0.0;
+            }
+            for (uint32_t p = 0; p < np; p++) {
+                ds4_gpu_stream_expert_pread_task *t = &tasks[parent[p]];
+                if (!pieces[p].ok) t->ok = 0;
+                t->read_bytes += pieces[p].read_bytes;
+                if (pieces[p].ms > t->ms) t->ms = pieces[p].ms;
+            }
+            uint64_t bytes = 0;
+            for (uint32_t i = 0; i < n_tasks; i++) {
+                if (!tasks[i].ok || tasks[i].read_bytes != tasks[i].len) ok = 0;
+                bytes += tasks[i].read_bytes;
+            }
+            if (total_bytes) *total_bytes = bytes;
+            if (wall_ms) *wall_ms = ds4_gpu_now_ms() - t0s;
+            ds4_rl_mark(13, (int)n_tasks);
+            return ok;
+        }
+    }
 
     const uint32_t n_workers =
         ds4_gpu_stream_expert_pread_thread_count(n_tasks);
@@ -18410,6 +18611,7 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
     if (n_ids > SIZE_MAX / sizeof(int32_t)) return 0;
     int32_t *ids = malloc((size_t)n_ids * sizeof(ids[0]));
     if (!ids) return 0;
+    ds4_rl_mark_aux(44, (int)layer, (int)n_tokens);
 
     const bool profile =
         getenv("DS4_METAL_STREAMING_PREFILL_BATCH_SELECTED_ADDR_PROFILE") != NULL;
@@ -18662,7 +18864,9 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
     }
     if (ok && n_loads != 0 && before_read) {
         before_read_called = true;
+        ds4_rl_mark_aux(45, (int)layer, (int)n_loads);
         ok = before_read(before_read_context, unique_ids, unique_entries, unique_count);
+        ds4_rl_mark_aux(46, (int)layer, (int)n_loads);
     }
     if (ok && n_loads != 0) {
         if (load_timing_t0 != 0.0) {
@@ -18753,6 +18957,7 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
                 }
             }
         }
+        ds4_rl_mark_aux(47, (int)layer, (int)n_loads);
         if (load_timing_t0 != 0.0) {
             load_install_ms = ds4_gpu_now_ms() - load_timing_t0;
             ds4_gpu_stream_expert_timing_note_load_detail(load_prepare_ms,
