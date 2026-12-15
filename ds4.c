@@ -62797,6 +62797,18 @@ qwen_layer_done:
     if (ok && logits_out) {
         const uint64_t rows = all_rows ? T : 1u;
         ok = ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * DS4_N_VOCAB * sizeof(float)) != 0;
+        /* qwen_ios roofline: DS4_TEST_QWEN4_LOGIT_HASH=1 prints an FNV-1a hash of
+         * every logits row read back (bit-identity checks for lossless changes). */
+        if (ok && getenv("DS4_TEST_QWEN4_LOGIT_HASH")) {
+            static uint64_t lh_n;
+            for (uint32_t r = 0; r < rows; r++) {
+                const unsigned char *b = (const unsigned char *)(logits_out + (size_t)r * DS4_N_VOCAB);
+                uint64_t h = 1469598103934665603ull;
+                for (size_t i = 0; i < DS4_N_VOCAB * sizeof(float); i++) { h ^= b[i]; h *= 1099511628211ull; }
+                fprintf(stderr, "LH %llu %u %016llx\n", (unsigned long long)lh_n, r, (unsigned long long)h);
+            }
+            lh_n++;
+        }
     }
     if (timing) {
         static double acc[4];
