@@ -5888,14 +5888,33 @@ static void tensor_expect_qwen4_dense_layout(
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
 
+static bool qwen4_metal_iq_expert(uint32_t type) {
+    return type == DS4_TENSOR_IQ2_XS || type == DS4_TENSOR_IQ3_S || type == DS4_TENSOR_IQ2_S;
+}
+
 static bool qwen4_extended_iq_expert(uint32_t type) {
-    return type == DS4_TENSOR_IQ2_XS || type == DS4_TENSOR_IQ3_XXS ||
-           type == DS4_TENSOR_IQ3_S || type == DS4_TENSOR_IQ2_S;
+#ifdef DS4_HAS_QWEN4_METAL
+    if (qwen4_metal_iq_expert(type)) return true;
+#endif
+    return type == DS4_TENSOR_IQ3_XXS;
 }
 
 static void tensor_expect_qwen4_expert_layout(
         const ds4_tensor *t, uint64_t d0, uint64_t d1, uint64_t d2) {
     if (!t) ds4_die("internal error: missing tensor while validating layout");
+    if (qwen4_metal_iq_expert(t->type)) {
+        if (!t->dim[0] || t->dim[0] % 256u) {
+            fprintf(stderr, "ds4: Qwen4 expert %.*s (%s) row width %" PRIu64
+                    " must be a positive multiple of 256\n",
+                    (int)t->name.len, t->name.ptr, tensor_type_name(t->type), t->dim[0]);
+            exit(1);
+        }
+#ifndef DS4_HAS_QWEN4_METAL
+        fprintf(stderr, "ds4: Qwen4 expert %.*s uses %s, which requires a Metal build\n",
+                (int)t->name.len, t->name.ptr, tensor_type_name(t->type));
+        exit(1);
+#endif
+    }
     if (!tensor_is_routed_expert_type(t->type) && !qwen4_extended_iq_expert(t->type) &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
         t->type != DS4_TENSOR_Q4_0 && t->type != DS4_TENSOR_BF16) {
@@ -71688,11 +71707,11 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
             memcpy(&dh, p, 2);
             const float d = f16_to_f32(dh);
             for (unsigned k = 0; k < 32; k++) {
-                const unsigned high = (p[66 + k / 4] >> (2 * (k % 4))) & 3;
                 uint8_t signs;
                 float dl;
                 const uint8_t *lo, *hi;
                 if (t->type == DS4_TENSOR_IQ3_S) {
+                    const unsigned high = (p[66 + k / 4] >> (2 * (k % 4))) & 3;
                     const unsigned sc = (p[106 + k / 8] >> (4 * ((k / 4) % 2))) & 15;
                     dl = d * (1 + 2 * sc);
                     signs = p[74 + k];
@@ -71707,6 +71726,7 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
                         signs = ksigns_iq2xs[q >> 9];
                         lo = (const uint8_t *)&ds4_iq2xs_grid[q & 511];
                     } else {
+                        const unsigned high = (p[66 + k / 4] >> (2 * (k % 4))) & 3;
                         signs = p[34 + k];
                         lo = (const uint8_t *)&ds4_iq2s_grid[p[2 + k] | (high << 8)];
                     }
