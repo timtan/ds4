@@ -324,6 +324,11 @@ static void ds4_gpu_timeline_probe(id<MTLDevice> device) {
     probed = 1;
     const char *path = getenv("DS4_METAL_ENCODER_TIMELINE");
     if (!path || !path[0] || !device) return;
+    char home_path[1024];
+    if (path[0] == '~' && path[1] == '/' && getenv("HOME")) {   /* iOS: the app container */
+        snprintf(home_path, sizeof(home_path), "%s/%s", getenv("HOME"), path + 2);
+        path = home_path;
+    }
     g_timeline_file = fopen(path, "a");
     if (!g_timeline_file) {
         fprintf(stderr, "ds4: cannot open encoder timeline %s\n", path);
@@ -52056,7 +52061,8 @@ _Static_assert(offsetof(qwen4_moe_args, list_cap) == 64u, "Qwen MoE grouped-list
 /* Handshake mode 2 (DS4_QWEN4_EVENT_HANDSHAKE=2): while active, each MoE
  * decode dispatch copies its arguments into buf at base + n * REC_BYTES and
  * binds them from there, recording the offset. */
-enum { QWEN4_HS2_REC_BYTES = 256, QWEN4_HS2_RECS_PER_PASS = 4 };
+enum { QWEN4_HS2_REC_BYTES = 256, QWEN4_HS2_RECS_PER_PASS = 4, QWEN4_HS2_PASSES = 3,
+       QWEN4_HS2_GRID_OFF = 192 };   /* indirect threadgroup counts inside each record */
 static struct {
     int active;
     __unsafe_unretained id<MTLBuffer> buf;
@@ -52243,7 +52249,10 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
         [enc setComputePipelineState:pipeline];
         if (g_qwen4_hs2_bind.active) {
             const NSUInteger off = g_qwen4_hs2_bind.base + (NSUInteger)g_qwen4_hs2_bind.n * QWEN4_HS2_REC_BYTES;
-            memcpy((char *)[g_qwen4_hs2_bind.buf contents] + off, args, args_len);
+            char *rec = (char *)[g_qwen4_hs2_bind.buf contents] + off;
+            memcpy(rec, args, args_len);
+            uint32_t *g = (uint32_t *)(rec + QWEN4_HS2_GRID_OFF);
+            g[0] = (uint32_t)grid.width; g[1] = (uint32_t)grid.height; g[2] = (uint32_t)grid.depth;
             [enc setBuffer:g_qwen4_hs2_bind.buf offset:off atIndex:0];
             g_qwen4_hs2_bind.off[g_qwen4_hs2_bind.n++] = (uint32_t)off;
         } else {
@@ -52259,7 +52268,13 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
             for (uint32_t i = 0; i < n_resident; i++) res[i] = resident[i].buf;
             [enc useResources:res count:n_resident usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         }
-        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        if (g_qwen4_hs2_bind.active)
+            /* the host sets the slot count (grid y) with the masks; 0 runs nothing */
+            [enc dispatchThreadgroupsWithIndirectBuffer:g_qwen4_hs2_bind.buf
+                                   indirectBufferOffset:g_qwen4_hs2_bind.off[g_qwen4_hs2_bind.n - 1u] + QWEN4_HS2_GRID_OFF
+                                  threadsPerThreadgroup:tg];
+        else
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, qwen4_kernel_names[kernel]);
     }
@@ -54645,8 +54660,8 @@ typedef struct {
     /* mode 2 only */
     int mode;
     uint32_t shared;           /* slot n_slots is the shared expert */
-    uint32_t n_a, n_b;         /* argument records of pass A (resident) and pass B (missing) */
-    uint32_t args_a[QWEN4_HS2_RECS_PER_PASS], args_b[QWEN4_HS2_RECS_PER_PASS];
+    /* argument records of pass S (shared expert), A (resident), B (missing) */
+    uint32_t n_rec[QWEN4_HS2_PASSES], rec[QWEN4_HS2_PASSES][QWEN4_HS2_RECS_PER_PASS];
     uint64_t seq;
     __strong id<MTLCommandBuffer> cb;   /* holds the router signal: a failed buffer ends the wait */
     __unsafe_unretained id<MTLBuffer> addr[3];   /* address tables the passes were encoded with */
@@ -55103,6 +55118,22 @@ static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb) {
             if (ev.signaledValue >= v) return 1;
         } while (ds4_gpu_now_ms() < end);
     }
+    /* DS4_QWEN4_HS2_WAITCB=1 (experiment): block in waitUntilCompleted on a
+     * watcher command buffer (second queue) that waits for the router signal,
+     * so the system sees the thread blocked on GPU work. */
+    static int waitcb = -1;
+    static id<MTLCommandQueue> wq;
+    if (waitcb < 0) waitcb = getenv("DS4_QWEN4_HS2_WAITCB") && getenv("DS4_QWEN4_HS2_WAITCB")[0] == '1';
+    if (waitcb) {
+        if (!wq) wq = [g_device newCommandQueue];
+        id<MTLCommandBuffer> w = [wq commandBufferWithUnretainedReferences];
+        if (w) {
+            [w encodeWaitForEvent:ev value:v];
+            [w commit];
+            [w waitUntilCompleted];
+            if (ev.signaledValue >= v) return 1;
+        }
+    }
     /* Bounded slices: a command buffer that failed (e.g. GPU work refused in
      * the background on iOS) never signals; stop at once instead of 60 s. */
     const double end = ds4_gpu_now_ms() + 60000.0;
@@ -55124,18 +55155,27 @@ static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb) {
     return 1;
 }
 
-static void qwen4_hs2_write_masks(const qwen4_hs_job *job, const uint32_t *ma, const uint32_t *mb) {
+/* Per-token slot masks of one pass, and its grid's slot count (the widest
+ * row; the kernel maps grid slots to the mask's set bits, other rows exit). */
+static void qwen4_hs2_write_pass(const qwen4_hs_job *job, uint32_t pass, const uint32_t *m) {
     char *base = [g_qwen4_hs2_args contents];
-    for (uint32_t pass = 0; pass < 2u; pass++) {
-        const uint32_t n = pass ? job->n_b : job->n_a;
-        const uint32_t *off = pass ? job->args_b : job->args_a;
-        const uint32_t *m = pass ? mb : ma;
-        for (uint32_t i = 0; i < n; i++) {
-            qwen4_moe_args *a = (qwen4_moe_args *)(base + off[i]);
-            for (uint32_t t = 0; t < 3u; t++) a->slot_mask[t] = t < job->n_tokens ? m[t] : 0u;
-            a->masked_tokens = job->n_tokens;
-        }
+    uint32_t slots = 0;
+    for (uint32_t t = 0; t < job->n_tokens; t++) {
+        const uint32_t c = ds4_gpu_stream_expert_popcount(m[t]);
+        if (c > slots) slots = c;
     }
+    for (uint32_t i = 0; i < job->n_rec[pass]; i++) {
+        char *rec = base + job->rec[pass][i];
+        qwen4_moe_args *a = (qwen4_moe_args *)rec;
+        for (uint32_t t = 0; t < 3u; t++) a->slot_mask[t] = t < job->n_tokens ? m[t] : 0u;
+        a->masked_tokens = job->n_tokens;
+        ((uint32_t *)(rec + QWEN4_HS2_GRID_OFF))[1] = slots;
+    }
+}
+
+static void qwen4_hs2_write_masks(const qwen4_hs_job *job, const uint32_t *ma, const uint32_t *mb) {
+    qwen4_hs2_write_pass(job, 1u, ma);
+    qwen4_hs2_write_pass(job, 2u, mb);
 }
 
 /* Write a routed expert's GPU addresses (if they differ) and mark it in-flight
@@ -55187,7 +55227,6 @@ static int qwen4_hs2_service_one(int blocking) {
     int32_t pf_pred[QWEN4_PF_MAX];
     uint32_t pf_n_pred = 0;
     const uint32_t routed = (1u << job->n_slots) - 1u;
-    const uint32_t shared_bit = job->shared ? 1u << job->n_slots : 0u;
     uint32_t mask_a[3] = {0}, mask_b[3] = {0};
     int released_a = 0, split = 0;
     double t_release = 0.0;
@@ -55272,7 +55311,7 @@ static int qwen4_hs2_service_one(int blocking) {
             }
             for (uint32_t e = 0; ok && e < table->n_total_expert; e++)
                 if (frequency[e]) ok = qwen4_hs2_bind_entry(job, e, 1);
-            for (uint32_t t = 0; ok && t < job->n_tokens; t++) mask_a[t] = routed | shared_bit;
+            for (uint32_t t = 0; ok && t < job->n_tokens; t++) mask_a[t] = routed;
         } else if (ok) {
             /* Release pass A: bind the resident experts and write both masks.
              * The load below cannot take their slots: it never evicts this
@@ -55291,7 +55330,7 @@ static int qwen4_hs2_service_one(int blocking) {
                 }
             }
             for (uint32_t t = 0; ok && t < job->n_tokens; t++) {
-                mask_a[t] = shared_bit;
+                mask_a[t] = 0;
                 for (uint32_t s = 0; s < job->n_slots; s++)
                     if (hit[ids[t * job->n_slots + s]]) mask_a[t] |= 1u << s;
                 mask_b[t] = routed & ~mask_a[t];
@@ -55350,7 +55389,7 @@ static int qwen4_hs2_service_one(int blocking) {
             }
             if (released_a) g_qwen4_hs_stats.load_ms += ds4_gpu_now_ms() - t_release;
             if (nosplit) {
-                for (uint32_t t = 0; t < job->n_tokens; t++) { mask_a[t] = routed | shared_bit; mask_b[t] = 0; }
+                for (uint32_t t = 0; t < job->n_tokens; t++) { mask_a[t] = routed; mask_b[t] = 0; }
             }
         }
         if (ok && job->pf_armed) {
@@ -55512,7 +55551,7 @@ static int qwen4_hs2_encode(
         g_qwen4_hs_value = g_qwen4_hs_event.signaledValue;
     }
     if (!g_qwen4_hs2_args) {
-        g_qwen4_hs2_args = [g_device newBufferWithLength:(NSUInteger)QWEN4_HS2_RING * 2u * QWEN4_HS2_RECS_PER_PASS * QWEN4_HS2_REC_BYTES
+        g_qwen4_hs2_args = [g_device newBufferWithLength:(NSUInteger)QWEN4_HS2_RING * QWEN4_HS2_PASSES * QWEN4_HS2_RECS_PER_PASS * QWEN4_HS2_REC_BYTES
                                                  options:MTLResourceStorageModeShared];
         g_qwen4_hs2_btab = [g_device newBufferWithLength:(NSUInteger)QWEN4_HS2_RING * QWEN4_HS2_BTAB_BYTES
                                                  options:MTLResourceStorageModeShared];
@@ -55526,7 +55565,7 @@ static int qwen4_hs2_encode(
     g_qwen4_hs_value += 3u;
     const uint64_t seq = g_qwen4_hs2_seq++;
     if (seq == 0) fprintf(stderr, "ds4: qwen4 handshake2 on (first job: layer %u, %u rows)\n", table->layer, n_tokens);
-    const NSUInteger ring_base = (NSUInteger)(seq % QWEN4_HS2_RING) * 2u * QWEN4_HS2_RECS_PER_PASS * QWEN4_HS2_REC_BYTES;
+    const NSUInteger ring_base = (NSUInteger)(seq % QWEN4_HS2_RING) * QWEN4_HS2_PASSES * QWEN4_HS2_RECS_PER_PASS * QWEN4_HS2_REC_BYTES;
     const uint32_t full = (1u << n_out) - 1u;
     qwen4_hs_job *job = &g_qwen4_hs_q[(g_qwen4_hs_head + g_qwen4_hs_count) % QWEN4_HS_QUEUE];
     *job = (qwen4_hs_job){
@@ -55547,7 +55586,6 @@ static int qwen4_hs2_encode(
     @autoreleasepool {
         ds4_gpu_close_batch_encoder();
         [g_batch_cb encodeSignalEvent:g_qwen4_hs_event value:value];
-        [g_batch_cb encodeWaitForEvent:g_qwen4_hs_event value:value + 1u];
         g_batch_has_work = YES;
         if (ds4_rl_enabled() && g_rl_active) {
             /* trace only: when the GPU reaches the router signal (50) and
@@ -55562,6 +55600,8 @@ static int qwen4_hs2_encode(
                 (void)e; (void)v; ds4_rl_push(ds4_rl_now(), 50, layer, jid);
             }];
         }
+        /* Kernel choice and launch shape are those of a full, unmasked pass;
+         * each pass's masks and grid slot count are patched in its records. */
         qwen4_stream_weights stream = {
             .table = table, .addresses = true,
             .gate = job->addr[0], .up = job->addr[1], .down = job->addr[2],
@@ -55570,8 +55610,13 @@ static int qwen4_hs2_encode(
         };
         job->slab_count = g_qwen4_hs_slab_count;
         g_qwen4_stream_weights = &stream;
-        for (uint32_t pass = 0; pass < 2u; pass++) {
-            if (pass) {
+        /* pass S: the shared expert, independent of routing, runs while the
+         * host services the job; pass A after wait(v+1); pass B after wait(v+2) */
+        for (uint32_t pass = 0; pass < QWEN4_HS2_PASSES; pass++) {
+            if (pass == 1u) {
+                ds4_gpu_close_batch_encoder();
+                [g_batch_cb encodeWaitForEvent:g_qwen4_hs_event value:value + 1u];
+            } else if (pass == 2u) {
                 ds4_gpu_close_batch_encoder();
                 if (g_qwen4_hs2_trace_event && ds4_rl_enabled() && g_rl_active) {
                     const uint64_t tv = ++g_qwen4_hs2_trace_value;
@@ -55598,11 +55643,16 @@ static int qwen4_hs2_encode(
                      ds4_gpu_qwen4_moe_down_tensor(part, mid, selected, table->model_map, table->model_size,
                         table->down_offset, down_type, table->n_total_expert,
                         n_tokens, n_slots, ff_dim, in_dim, shared_down_offset, shared_down_type);
-            const uint32_t n = g_qwen4_hs2_bind.n;
-            if (pass) { job->n_b = n; memcpy(job->args_b, g_qwen4_hs2_bind.off, sizeof(job->args_b)); }
-            else { job->n_a = n; memcpy(job->args_a, g_qwen4_hs2_bind.off, sizeof(job->args_a)); }
+            job->n_rec[pass] = g_qwen4_hs2_bind.n;
+            memcpy(job->rec[pass], g_qwen4_hs2_bind.off, sizeof(job->rec[pass]));
             g_qwen4_hs2_bind.active = 0;
-            if (n == 0) ok = 0;
+            if (job->n_rec[pass] == 0) ok = 0;
+            if (pass == 0u) {
+                /* known now, written before the commit */
+                uint32_t ms[3] = {0};
+                for (uint32_t t = 0; t < n_tokens && job->shared; t++) ms[t] = 1u << n_slots;
+                qwen4_hs2_write_pass(job, 0u, ms);
+            }
         }
         g_qwen4_stream_weights = NULL;
         g_qwen4_hs2_bind = (typeof(g_qwen4_hs2_bind)){0};
@@ -55610,6 +55660,7 @@ static int qwen4_hs2_encode(
     /* A failed encode left records of unknown masks: skip everything. */
     if (!ok) {
         const uint32_t zero[3] = {0};
+        qwen4_hs2_write_pass(job, 0u, zero);
         qwen4_hs2_write_masks(job, zero, zero);
     }
     /* Queue the job before committing: even a failed encode must be released. */
