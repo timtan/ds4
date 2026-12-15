@@ -63234,6 +63234,19 @@ static bool qwen4_graph_mtp_steps_impl(ds4_qwen4_gpu_graph *g, const ds4_model *
         float *dst = logits_out ? logits_out : g->host_logits;
         ok = ds4_gpu_tensor_read(g->logits, 0, dst, (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
         if (ok && draft_out) *draft_out = sample_argmax(dst, DS4_N_VOCAB);
+        /* qwen_ios roofline: DS4_QWEN4_DRAFT_PROB=1 (with DS4_QWEN4_MTP_GPU_ARGMAX=0)
+         * prints the draft's softmax top-1 probability and top-1/top-2 logit
+         * margin, to study confidence-gated verify width. */
+        if (ok && draft_out && getenv("DS4_QWEN4_DRAFT_PROB")) {
+            float l1 = -INFINITY, l2 = -INFINITY;
+            for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+                const float v = dst[i];
+                if (v > l1) { l2 = l1; l1 = v; } else if (v > l2) l2 = v;
+            }
+            double z = 0.0;
+            for (uint32_t i = 0; i < DS4_N_VOCAB; i++) z += exp((double)dst[i] - l1);
+            fprintf(stderr, "ds4: draftprob T=%u token %d p %.4f margin %.3f\n", T, *draft_out, 1.0 / z, (double)(l1 - l2));
+        }
     }
     if (ok) {
         g->mtp_pos = idx + T;
