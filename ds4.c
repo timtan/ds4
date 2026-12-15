@@ -60389,6 +60389,55 @@ static const ds4_vision_span *qwen4_fake_spans(size_t *count) {
     *count = n;
     return spans;
 }
+/* Expert ids from a test file / env var: every id in [0, n_expert), no repeats
+ * (a repeated id would be weighted twice). Dies with a clear message. */
+static void qwen4_test_check_ids(const int32_t *ids, uint32_t k, const char *what) {
+    for (uint32_t i = 0; i < k; i++) {
+        if (ids[i] < 0 || (uint32_t)ids[i] >= DS4_N_EXPERT) {
+            fprintf(stderr, "ds4: %s: expert id %d out of range [0, %u)\n", what, ids[i], (unsigned)DS4_N_EXPERT);
+            exit(1);
+        }
+        for (uint32_t j = 0; j < i; j++) {
+            if (ids[j] == ids[i]) {
+                fprintf(stderr, "ds4: %s: expert id %d repeated\n", what, ids[i]);
+                exit(1);
+            }
+        }
+    }
+}
+
+/* Load a DS4_TEST_QWEN4_DUMP_ROUTE file: records {i32 pos, i32 layer,
+ * i32 ids[k]}. Dies on open/seek/read errors, a trailing partial record,
+ * an empty file, negative pos/layer, or bad ids. */
+static int32_t *qwen4_test_load_route(const char *path, const char *what, uint64_t *n_out) {
+    const uint64_t K = DS4_N_EXPERT_USED, rs = (2u + K) * sizeof(int32_t);
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "ds4: %s: cannot open %s\n", what, path); exit(1); }
+    long bytes = -1;
+    if (fseek(f, 0, SEEK_END) == 0) bytes = ftell(f);
+    if (bytes < 0 || fseek(f, 0, SEEK_SET) != 0) { fprintf(stderr, "ds4: %s: cannot size %s\n", what, path); exit(1); }
+    if (bytes == 0) { fprintf(stderr, "ds4: %s: %s is empty\n", what, path); exit(1); }
+    if ((uint64_t)bytes % rs != 0) {
+        fprintf(stderr, "ds4: %s: %s has %ld bytes, not a multiple of the %llu-byte record (truncated?)\n",
+                what, path, bytes, (unsigned long long)rs);
+        exit(1);
+    }
+    const uint64_t n = (uint64_t)bytes / rs;
+    int32_t *rec = xmalloc((size_t)(n * rs));
+    if (fread(rec, rs, n, f) != n) { fprintf(stderr, "ds4: %s: short read of %s\n", what, path); exit(1); }
+    fclose(f);
+    for (uint64_t i = 0; i < n; i++) {
+        const int32_t *r = rec + i * (2u + K);
+        if (r[0] < 0 || r[1] < 0) {
+            fprintf(stderr, "ds4: %s: record %llu has pos %d layer %d\n", what, (unsigned long long)i, r[0], r[1]);
+            exit(1);
+        }
+        qwen4_test_check_ids(r + 2, (uint32_t)K, what);
+    }
+    *n_out = n;
+    return rec;
+}
+
 #ifdef DS4_HAS_QWEN4_GPU
 /* ------------------------------------------------------------------------
  * Qwen3.8-Flash-Next GPU graph.  One command batch per forward; f32
@@ -61941,6 +61990,8 @@ static struct {
     qwen4_test_force_rule force[QWEN4_TEST_MAX_RULES];
     int32_t *route;         /* FORCE_ROUTE records {pos, layer, ids[k]} */
     uint64_t n_route;
+    uint64_t route_hit, route_miss;   /* MoE rows replayed / with no record */
+    int32_t miss_pos, miss_layer;     /* first row with no record */
     int shift;
     int gate_offset_layer;  /* known-bad: streamed gate rows read one expert late */
     int input_layer;
@@ -61949,6 +62000,13 @@ static struct {
     uint32_t dump_p0, dump_p1;
     uint32_t seq;
 } g_qwen4_test;
+
+/* FORCE_ROUTE summary at exit; a gate requires "0 rows without a record". */
+static void qwen4_test_route_report(void) {
+    fprintf(stderr, "ds4: FORCE_ROUTE replayed %llu rows, %llu rows without a record (first pos %d layer %d)\n",
+            (unsigned long long)g_qwen4_test.route_hit, (unsigned long long)g_qwen4_test.route_miss,
+            g_qwen4_test.miss_pos, g_qwen4_test.miss_layer);
+}
 
 static void qwen4_test_init(void) {
     if (g_qwen4_test.init) return;
@@ -61973,21 +62031,14 @@ static void qwen4_test_init(void) {
             if (*p == ',') p++;
         }
         if (*p == ';') p++;
+        if (r->n == (int)DS4_N_EXPERT_USED) qwen4_test_check_ids(r->ids, (uint32_t)r->n, "DS4_TEST_QWEN4_FORCE_EXPERTS");
         g_qwen4_test.n_force++;
     }
     const char *fr = getenv("DS4_TEST_QWEN4_FORCE_ROUTE");
     if (fr && fr[0]) {
-        FILE *f = fopen(fr, "rb");
-        if (!f) ds4_die("DS4_TEST_QWEN4_FORCE_ROUTE: cannot open file");
-        fseek(f, 0, SEEK_END);
-        const long bytes = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        const uint64_t rs = (2u + DS4_N_EXPERT_USED) * sizeof(int32_t);
-        g_qwen4_test.n_route = (uint64_t)bytes / rs;
-        g_qwen4_test.route = xmalloc((size_t)(g_qwen4_test.n_route * rs + 1));
-        if (fread(g_qwen4_test.route, rs, g_qwen4_test.n_route, f) != g_qwen4_test.n_route)
-            ds4_die("DS4_TEST_QWEN4_FORCE_ROUTE: short read");
-        fclose(f);
+        g_qwen4_test.route = qwen4_test_load_route(fr, "DS4_TEST_QWEN4_FORCE_ROUTE", &g_qwen4_test.n_route);
+        g_qwen4_test.miss_pos = g_qwen4_test.miss_layer = -1;
+        atexit(qwen4_test_route_report);
     }
     const char *sh = getenv("DS4_TEST_QWEN4_INJECT_EXPERT_SHIFT");
     g_qwen4_test.shift = sh && atoi(sh) != 0;
@@ -62015,9 +62066,9 @@ static void qwen4_test_init(void) {
     }
     g_qwen4_test.active = g_qwen4_test.n_force || g_qwen4_test.n_route || g_qwen4_test.shift || g_qwen4_test.gate_offset_layer >= 0 || g_qwen4_test.input || g_qwen4_test.dump_dir;
     if (g_qwen4_test.active)
-        fprintf(stderr, "ds4: qwen_ios test hooks on (force rules %d, shift %d, input layer %d, dump %s)\n",
-                g_qwen4_test.n_force, g_qwen4_test.shift, g_qwen4_test.input_layer,
-                g_qwen4_test.dump_dir ? g_qwen4_test.dump_dir : "-");
+        fprintf(stderr, "ds4: qwen_ios test hooks on (force rules %d, force route %llu records, shift %d, input layer %d, dump %s)\n",
+                g_qwen4_test.n_force, (unsigned long long)g_qwen4_test.n_route, g_qwen4_test.shift,
+                g_qwen4_test.input_layer, g_qwen4_test.dump_dir ? g_qwen4_test.dump_dir : "-");
 }
 
 static bool qwen4_test_sync(void) {
@@ -62067,10 +62118,22 @@ static bool qwen4_test_moe_route(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T
             if (hit->n != (int)K) ds4_die("DS4_TEST_QWEN4_FORCE_EXPERTS: each rule needs n_expert_used ids");
             for (uint32_t k = 0; k < K; k++) s[k] = hit->ids[k];
         }
-        for (uint64_t i = 0; i < g_qwen4_test.n_route; i++) {
-            const int32_t *r = g_qwen4_test.route + i * (2u + K);
-            if (r[0] == (int32_t)pos && r[1] == (int32_t)il) {
-                for (uint32_t k = 0; k < K; k++) s[k] = r[2 + k];
+        if (g_qwen4_test.n_route) {
+            const int32_t *rhit = NULL;
+            for (uint64_t i = 0; i < g_qwen4_test.n_route; i++) {
+                const int32_t *r = g_qwen4_test.route + i * (2u + K);
+                if (r[0] == (int32_t)pos && r[1] == (int32_t)il) rhit = r;   /* the last record wins */
+            }
+            if (rhit) {
+                for (uint32_t k = 0; k < K; k++) s[k] = rhit[2 + k];
+                g_qwen4_test.route_hit++;
+            } else {
+                /* keeps the device's own top-8; counted so a gate can refuse it */
+                if (!g_qwen4_test.route_miss) {
+                    g_qwen4_test.miss_pos = (int32_t)pos;
+                    g_qwen4_test.miss_layer = (int32_t)il;
+                }
+                g_qwen4_test.route_miss++;
             }
         }
         if (g_qwen4_test.shift) for (uint32_t k = 0; k < K; k++) s[k] = (s[k] + 1) % (int32_t)NE;
@@ -72027,17 +72090,8 @@ static const int32_t *qwen4_ref_route_for(uint32_t pos, int layer) {
         const char *t = getenv("DS4_TEST_QWEN4_REF_TIE");
         if (t && t[0]) g_qwen4_ref_route.tie = (float)atof(t);
         const char *p = getenv("DS4_TEST_QWEN4_REF_ROUTE");
-        FILE *f = p && p[0] ? fopen(p, "rb") : NULL;
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            const long bytes = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            const uint64_t rs = (2u + DS4_N_EXPERT_USED) * sizeof(int32_t);
-            g_qwen4_ref_route.n_rec = (uint64_t)bytes / rs;
-            g_qwen4_ref_route.rec = xmalloc((size_t)(g_qwen4_ref_route.n_rec * rs));
-            if (fread(g_qwen4_ref_route.rec, rs, g_qwen4_ref_route.n_rec, f) != g_qwen4_ref_route.n_rec)
-                g_qwen4_ref_route.n_rec = 0;
-            fclose(f);
+        if (p && p[0]) {
+            g_qwen4_ref_route.rec = qwen4_test_load_route(p, "DS4_TEST_QWEN4_REF_ROUTE", &g_qwen4_ref_route.n_rec);
             fprintf(stderr, "ds4: CPU reference follows engine routing on ties (%llu records, gap %g)\n",
                     (unsigned long long)g_qwen4_ref_route.n_rec, (double)g_qwen4_ref_route.tie);
         }
@@ -72090,7 +72144,7 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
             for (uint32_t j = 0; j < K; j++) in |= eng[i] == sel[j];
             if (!in) {
                 differs = true;
-                if (eng[i] < 0 || (uint32_t)eng[i] >= NE) { ok = false; continue; }
+                if (eng[i] < 0 || (uint32_t)eng[i] >= NE) { ok = false; worst_gap = FLT_MAX; continue; }
                 const float gap = kth - logits[eng[i]];
                 if (gap > worst_gap) worst_gap = gap;
                 if (gap > g_qwen4_ref_route.tie) ok = false;
@@ -72100,8 +72154,8 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
             wsum = 0.0;
             for (uint32_t i = 0; i < K; i++) { sel[i] = eng[i]; wsum += prob[sel[i]]; }
             g_qwen4_ref_route.overrides++;
-            fprintf(stderr, "ds4: CPU reference follows engine routing: pos %u layer %d\n",
-                    g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
+            fprintf(stderr, "ds4: CPU reference follows engine routing: pos %u layer %d gap %.5f\n",
+                    g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer, (double)worst_gap);
         } else if (differs) {
             g_qwen4_ref_route.refused++;
             fprintf(stderr, "ds4: CPU reference keeps its routing (gap > tie): pos %u layer %d gap %.5f\n",
