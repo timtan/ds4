@@ -657,7 +657,9 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
             break;
         }
         ds4_kvstore_entry e = kc->entry[victim];
-        if (unlink(e.path) == 0) {
+        const int unlinked = unlink(e.path) == 0;
+        const int gone = unlinked || errno == ENOENT;   /* already deleted elsewhere: same effect */
+        if (gone) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                     "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB age=%llus file=%s",
                     kv_log_name(kc),
@@ -670,7 +672,14 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
             if (total >= e.file_size) total -= e.file_size;
             else total = 0;
         } else {
-            total = 0;
+            /* Could not delete: drop it from this pass (it no longer counts
+             * against the target, the next refresh sees it again) and keep
+             * evicting others instead of abandoning the pass (DeepSeek review). */
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache evict failed (%s) file=%s",
+                    kv_log_name(kc), strerror(errno), e.path ? e.path : "?");
+            if (total >= e.file_size) total -= e.file_size;
+            else total = 0;
         }
         ds4_kvstore_entry_free(&e);
         memmove(kc->entry + victim, kc->entry + victim + 1,
