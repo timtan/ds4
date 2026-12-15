@@ -54672,7 +54672,7 @@ static struct {
  * encoded before the last full wait on pending command buffers. */
 enum { QWEN4_HS2_RING = 512 };
 static id<MTLBuffer> g_qwen4_hs2_args;
-static uint64_t g_qwen4_hs2_seq, g_qwen4_hs2_done;
+static uint64_t g_qwen4_hs2_seq, g_qwen4_hs2_done, g_qwen4_hs2_stats_grown_slabs;
 static void qwen4_hs2_note_all_complete(void) {
     if (!g_qwen4_hs_count) g_qwen4_hs2_done = g_qwen4_hs2_seq;
 }
@@ -54722,8 +54722,9 @@ static void ds4_gpu_qwen4_hs_report(void) {
             s->jobs ? s->encode_ms / (double)s->jobs : 0.0,
             (unsigned long long)s->hit_jobs, s->hit_jobs ? s->hit_service_ms / (double)s->hit_jobs : 0.0);
     if (qwen4_hs_enabled() == 2)
-        fprintf(stderr, "ds4:   qwen4 handshake2 split_jobs=%llu ring_fallbacks=%llu release_a_avg=%.3f ms load_avg=%.3f ms spin_us=%.0f\n",
+        fprintf(stderr, "ds4:   qwen4 handshake2 split_jobs=%llu ring_fallbacks=%llu grown_slabs=%llu release_a_avg=%.3f ms load_avg=%.3f ms spin_us=%.0f\n",
                 (unsigned long long)s->split_jobs, (unsigned long long)s->ring_fallbacks,
+                (unsigned long long)g_qwen4_hs2_stats_grown_slabs,
                 s->split_jobs ? s->release_a_ms / (double)s->split_jobs : 0.0,
                 s->split_jobs ? s->load_ms / (double)s->split_jobs : 0.0, qwen4_hs_spin_us());
 }
@@ -55380,6 +55381,59 @@ static int qwen4_hs2_service_one(int blocking) {
     return ok;
 }
 
+/* Mode 2 needs a slab set that cannot grow while a job is queued (the
+ * encoders declare it resident).  Create the remaining slab capacity of this
+ * expert size up to its budget now: the same slab the allocator would create
+ * once the current ones fill (pages untouched, nothing locked until a slot is
+ * used).  Without size classes the allocator takes new slots only from the
+ * last slab, so the rest of that slab goes to the free list first. */
+static int qwen4_hs2_complete_slabs(uint64_t gate_expert_bytes, uint64_t down_expert_bytes) {
+    if (!ds4_gpu_stream_expert_slab_enabled() || gate_expert_bytes == 0 || down_expert_bytes == 0 ||
+        gate_expert_bytes > (UINT64_MAX - down_expert_bytes) / 2ull) return 0;
+    uint64_t slot_bytes = gate_expert_bytes * 2ull + down_expert_bytes;
+    const uint64_t page = (uint64_t)getpagesize();
+    if (page) slot_bytes = round_up_u64(slot_bytes, page);
+    if (!slot_bytes || slot_bytes > (uint64_t)NSUIntegerMax) return 0;
+    const int cls = g_sec_n_classes ? ds4_sec_class_of(gate_expert_bytes, down_expert_bytes) : 0;
+    if (cls < 0) return 0;
+    for (uint32_t guard = 0; guard < 16u; guard++) {
+        const uint32_t budget = ds4_sec_budget_for(gate_expert_bytes, down_expert_bytes);
+        const uint32_t have = ds4_sec_slots_for(gate_expert_bytes, down_expert_bytes);
+        if (budget == 0 || have >= budget) return budget != 0;
+        if (g_stream_expert_cache_slab_count >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS) return 0;
+        if (!g_sec_n_classes) {
+            if (g_stream_expert_cache_slab_slot_bytes != 0 && g_stream_expert_cache_slab_slot_bytes != slot_bytes) return 0;
+            const uint32_t last = g_stream_expert_cache_slab_count - 1u;
+            while (g_stream_expert_cache_slab_count &&
+                   g_stream_expert_cache_slab_slots_used[last] < g_stream_expert_cache_slab_slot_count[last])
+                ds4_gpu_stream_expert_slab_push_free_slot(g_stream_expert_cache_slab_start_slot[last] +
+                                                          g_stream_expert_cache_slab_slots_used[last]++);
+        }
+        uint32_t slots = budget - have;
+        id<MTLBuffer> slab_buffer = nil;
+        while (slots != 0) {
+            if ((uint64_t)slots * slot_bytes <= (uint64_t)NSUIntegerMax) {
+                slab_buffer = ds4_gpu_stream_expert_alloc_slab_buffer((uint64_t)slots * slot_bytes,
+                                                                      @"ds4_stream_expert_slab");
+                if (slab_buffer) break;
+            }
+            slots /= 2u;
+        }
+        if (!slab_buffer || slots == 0) return 0;
+        const uint32_t slab = g_stream_expert_cache_slab_count++;
+        g_stream_expert_cache_slabs[slab] = slab_buffer;
+        g_stream_expert_cache_slab_start_slot[slab] = g_stream_expert_cache_slab_total_slots;
+        g_stream_expert_cache_slab_slot_count[slab] = slots;
+        g_stream_expert_cache_slab_slots_used[slab] = 0;
+        g_sec_slab_class[slab] = (uint8_t)cls;
+        g_sec_slab_slot_bytes[slab] = slot_bytes;
+        g_stream_expert_cache_slab_total_slots += slots;
+        if (cls == 0) g_stream_expert_cache_slab_slot_bytes = slot_bytes;
+        g_qwen4_hs2_stats_grown_slabs++;
+    }
+    return 0;
+}
+
 /* Encode a single-token MoE layer behind a mode-2 handshake.  Returns -1 when
  * the layer does not qualify (the caller takes the default path), else ok. */
 static int qwen4_hs2_encode(
@@ -55390,6 +55444,16 @@ static int qwen4_hs2_encode(
         uint32_t shared_type, uint32_t shared_down_type,
         int pf_armed, const ds4_gpu_stream_expert_table *pf_next,
         const ds4_gpu_tensor *pf_ids, uint32_t pf_n) {
+    if (g_batch_cb && !g_qwen4_hs_failed && n_tokens <= QWEN4_HS_MAX_T && g_stream_expert_cache_slab_count != 0 &&
+        ds4_gpu_stream_expert_cache_note_expert_size(table->gate_expert_bytes, table->down_expert_bytes) &&
+        ds4_sec_slots_for(table->gate_expert_bytes, table->down_expert_bytes) <
+            ds4_sec_budget_for(table->gate_expert_bytes, table->down_expert_bytes) &&
+        getenv("DS4_QWEN4_HS2_NO_GROW") == NULL) {
+        /* queued jobs were encoded with the current slab set: service them
+         * first (rare: once per size class when the budget grows) */
+        if (ds4_gpu_qwen4_hs_drain())
+            (void)qwen4_hs2_complete_slabs(table->gate_expert_bytes, table->down_expert_bytes);
+    }
     const uint32_t budget = ds4_sec_budget_for(table->gate_expert_bytes, table->down_expert_bytes);
     const uint32_t n_out = n_slots + (shared_type != UINT32_MAX ? 1u : 0u);
     if (!g_batch_cb || g_qwen4_hs_failed || budget == 0 || n_tokens == 0 || n_tokens > QWEN4_HS_MAX_T ||
