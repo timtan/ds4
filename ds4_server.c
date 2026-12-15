@@ -15088,9 +15088,81 @@ static bool enqueue(server *s, job *j) {
     return true;
 }
 
+/* qwen_ios (G4 adaptive cap): apply a pending expert-cache cap while the
+ * engine is idle.  Done by the single inference worker itself while it waits
+ * for the next job (non-batched mode), so no forward can be running; during
+ * generation the engine applies caps at the next layer 0.  inference_mu is
+ * taken too, as for any other engine use outside a job.  The engine wakes the
+ * worker when a cap / borrow pause is requested (plus a 1 s safety poll).
+ * Weak symbols: only the Metal backend has them. */
+int ds4_gpu_qwen_ios_cap_pending(void) __attribute__((weak));
+int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
+void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void)) __attribute__((weak));
+void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts) __attribute__((weak));
+void ds4_gpu_qwen_ios_disable_caps(const char *why) __attribute__((weak));
+
+static pthread_mutex_t g_qcap_mu = PTHREAD_MUTEX_INITIALIZER;
+static server *g_qcap_server;   /* guarded by g_qcap_mu; NULL = no wake-ups */
+
+static bool qwen_ios_idle_cap_enabled(void) {
+    return ds4_gpu_qwen_ios_cap_pending && ds4_gpu_qwen_ios_apply_pending_cap &&
+           ds4_gpu_qwen_ios_set_cap_notify && !getenv("DS4_QWEN_IOS_NO_IDLE_CAP");
+}
+
+static void qwen_ios_cap_notify(void) {
+    pthread_mutex_lock(&g_qcap_mu);
+    if (g_qcap_server) {
+        pthread_mutex_lock(&g_qcap_server->mu);
+        pthread_cond_broadcast(&g_qcap_server->cv);
+        pthread_mutex_unlock(&g_qcap_server->mu);
+    }
+    pthread_mutex_unlock(&g_qcap_mu);
+}
+
+static void qwen_ios_idle_cap_attach(server *s) {
+    /* Batched: slot workers and the decode coordinator run forwards without a
+     * common lock, so there is no point where a cap could be applied safely. */
+    if (s->batched_mode) {
+        if (ds4_gpu_qwen_ios_disable_caps) ds4_gpu_qwen_ios_disable_caps("batched ds4-server");
+        return;
+    }
+    if (!qwen_ios_idle_cap_enabled()) return;
+    pthread_mutex_lock(&g_qcap_mu);
+    g_qcap_server = s;
+    pthread_mutex_unlock(&g_qcap_mu);
+    ds4_gpu_qwen_ios_set_cap_notify(qwen_ios_cap_notify);
+}
+
+/* Before s->mu / the engine go away: no more wake-ups. */
+static void qwen_ios_idle_cap_detach(void) {
+    if (!ds4_gpu_qwen_ios_set_cap_notify) return;
+    ds4_gpu_qwen_ios_set_cap_notify(NULL);
+    pthread_mutex_lock(&g_qcap_mu);
+    g_qcap_server = NULL;
+    pthread_mutex_unlock(&g_qcap_mu);
+}
+
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
-    while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
+    while (!s->head && !s->stopping) {
+        if (g_qcap_server == s && ds4_gpu_qwen_ios_cap_pending()) {
+            pthread_mutex_unlock(&s->mu);
+            pthread_mutex_lock(&s->inference_mu);
+            if (!ds4_gpu_qwen_ios_apply_pending_cap())
+                server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios idle cap / borrow release failed (engine retries with backoff)");
+            pthread_mutex_unlock(&s->inference_mu);
+            pthread_mutex_lock(&s->mu);
+            continue;
+        }
+        if (g_qcap_server == s) {
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += 1;
+            pthread_cond_timedwait(&s->cv, &s->mu, &deadline);
+        } else {
+            pthread_cond_wait(&s->cv, &s->mu);
+        }
+    }
     if (!s->head) {
         pthread_mutex_unlock(&s->mu);
         return NULL;
@@ -15110,6 +15182,14 @@ static void *worker_main(void *arg) {
         if (!j) break;
         generate_job(s, &s->slots[0], j);
         job_complete(j);
+        /* test hook (qwen_ios idle cap): DS4_QWEN_IOS_TEST_IDLE_CAPS="c1,c2,..." requests
+         * the next cap (expert count, 0 = lift) after each job, applied while idle */
+        if (g_qcap_server == s && ds4_gpu_qwen_ios_request_cache_cap) {
+            static int idx;
+            const char *e = getenv("DS4_QWEN_IOS_TEST_IDLE_CAPS");
+            for (int k = 0; e && *e && k < idx; k++) { e = strchr(e, ','); if (e) e++; }
+            if (e && *e) { ds4_gpu_qwen_ios_request_cache_cap((uint32_t)strtoul(e, NULL, 10)); idx++; }
+        }
         /* Mirror slot_worker_main: the checkpoint may have changed in any way
          * during the job, and the memory-text probe tier plus the staleness
          * tiers read the slot's rendered-text cache and activity stamp. */
@@ -15666,6 +15746,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
     }
 }
 static void server_close_resources(server *s) {
+    qwen_ios_idle_cap_detach();   /* no engine wake-ups into s->mu / s->cv once they are destroyed */
     if (s->trace) {
         fclose(s->trace);
         s->trace = NULL;
@@ -16185,6 +16266,9 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: tracing session to %s", cfg.trace_path);
     }
 
+    /* before the worker starts: it reads g_qcap_server without a lock (set
+     * here, cleared in server_close_resources after the worker is joined) */
+    qwen_ios_idle_cap_attach(&s);
     pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;
     bool decode_thread_started = false;

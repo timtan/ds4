@@ -242,6 +242,23 @@ uint32_t ds4_gpu_qwen_ios_cache_slots(void);
  * decode may lend to the expert cache; released before any prefill MoE call.
  * 0 disables (default). */
 void ds4_gpu_qwen_ios_set_decode_borrow(uint64_t bytes);
+/* qwen_ios (adaptive cap, any thread): pause lending the prefill reserve (a lent
+ * reserve is released at the next layer 0) or allow it again. */
+void ds4_gpu_qwen_ios_pause_decode_borrow(int paused);
+/* Configured expert budget without cap / borrow (0 = no cache), and the bytes of
+ * one budget unit (class-0 slot; 0 before the first expert load). */
+uint32_t ds4_gpu_qwen_ios_cache_budget(void);
+uint64_t ds4_gpu_qwen_ios_cache_slot_bytes(void);
+/* Last cap the engine applied (UINT32_MAX = none); compare with the request. */
+uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void);
+/* Idle path: is a cap / borrow release pending, and apply it now.  Call only
+ * while holding the lock that serializes inference (no forward running). */
+int ds4_gpu_qwen_ios_cap_pending(void);
+int ds4_gpu_qwen_ios_apply_pending_cap(void);
+/* Wake-up called (any thread) when a cap / borrow pause is requested; NULL clears. */
+void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void));
+/* Batched server: refuse caps and paused-borrow releases (no quiescent apply point). */
+void ds4_gpu_qwen_ios_disable_caps(const char *why);
 
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);
