@@ -4,6 +4,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -451,10 +452,17 @@ static uint64_t arena_iq2_xxs(arena_t *a, uint64_t rows, uint64_t cols, double *
 
 #include "../ds4_iq_grids.inc"
 
+/* Mirror ggml-common.h field counts so the shadows derive their offsets
+ * and block strides independently of the decoder's byte constants. */
+typedef struct { uint16_t d, qs[256/8]; uint8_t scales[256/32]; } test_iq2_xs;
+typedef struct { uint16_t d; uint8_t qs[256/4], qh[256/32], scales[256/32]; } test_iq2_s;
+typedef struct { uint16_t d; uint8_t qs[256/4], qh[256/32], signs[256/8], scales[256/64]; } test_iq3_s;
+
 /* Independent double shadows following ggml dequantize_row_iq2_xs,
  * dequantize_row_iq2_s and dequantize_row_iq3_s, in 32-value subblocks. */
 static uint64_t arena_iq_s(arena_t *a, uint32_t type, uint64_t rows, uint64_t cols, double **shadow) {
-    const unsigned bytes = type == 17 ? 74 : type == 22 ? 82 : 110;
+    const unsigned bytes = type == 17 ? sizeof(test_iq2_xs) :
+                           type == 22 ? sizeof(test_iq2_s) : sizeof(test_iq3_s);
     const uint64_t blocks = rows * (cols / 256);
     const uint64_t off = arena_alloc(a, blocks * bytes);
     if (shadow) *shadow = malloc(rows * cols * sizeof(double));
@@ -464,14 +472,17 @@ static uint64_t arena_iq_s(arena_t *a, uint32_t type, uint64_t rows, uint64_t co
         const double d = f16_to_f32(dh);
         memcpy(blk, &dh, 2);
         for (unsigned i = 2; i < bytes; i++) blk[i] = (uint8_t)rand();
-        const uint8_t *qs = blk + 2, *qh = blk + 66;
+        const uint8_t *qs = blk + sizeof(dh);
+        const uint8_t *qh = blk + (type == 21 ? offsetof(test_iq3_s, qh) : offsetof(test_iq2_s, qh));
+        const uint8_t *scales = blk + (type == 21 ? offsetof(test_iq3_s, scales) :
+                                      type == 22 ? offsetof(test_iq2_s, scales) : offsetof(test_iq2_xs, scales));
         for (int ib = 0; shadow && ib < 8; ib++) {
             for (int l = 0; l < 4; l++) {
                 double *y = *shadow + 256*b + 32*ib + 8*l;
                 if (type == 21) {
-                    const int sc = blk[106 + ib/2];
+                    const int sc = scales[ib/2];
                     const double db = d * (1 + 2 * (ib % 2 ? sc >> 4 : sc & 15));
-                    const uint8_t signs = blk[74 + 4*ib + l];
+                    const uint8_t signs = blk[offsetof(test_iq3_s, signs) + 4*ib + l];
                     for (int h = 0; h < 2; h++) {
                         const int i = 2*l + h;
                         const int idx = qs[8*ib + i] | ((qh[ib] << (8-i)) & 256);
@@ -480,7 +491,7 @@ static uint64_t arena_iq_s(arena_t *a, uint32_t type, uint64_t rows, uint64_t co
                             y[4*h+j] = db * grid[j] * (signs & (1 << (4*h+j)) ? -1 : 1);
                     }
                 } else {
-                    const int sc = blk[(type == 17 ? 66 : 74) + ib];
+                    const int sc = scales[ib];
                     const double db = d * (0.5 + (l < 2 ? sc & 15 : sc >> 4)) * 0.25;
                     const uint8_t *grid;
                     uint8_t signs;
@@ -491,7 +502,7 @@ static uint64_t arena_iq_s(arena_t *a, uint32_t type, uint64_t rows, uint64_t co
                     } else {
                         const int idx = qs[4*ib + l] | ((qh[ib] << (8-2*l)) & 0x300);
                         grid = (const uint8_t *)&ds4_iq2s_grid[idx];
-                        signs = qs[32 + 4*ib + l];
+                        signs = qs[256/8 + 4*ib + l];
                     }
                     for (int j = 0; j < 8; j++)
                         y[j] = db * grid[j] * (signs & (1 << j) ? -1 : 1);
@@ -1875,6 +1886,20 @@ static void test_idx_prefilter(void) {
 
 /* Routed gate/up and down types can differ; shared experts stay Q8_0
  * for quantized cases and F32 for the F32 case. */
+/* DS4_TEST_QWEN4_IQ_S_CORRUPT=<field>:gate|up|down in the IQ_S_ONLY suite.
+ * Each invocation mutates exactly one byte after the double shadow is built. */
+static const struct {
+    const char *field;
+    uint32_t type;
+    unsigned offset, mask;
+} iq_faults[] = {
+    {"iq2_xs-sign", 17, 3, 0xfe}, {"iq2_xs-grid", 17, 2, 0xff},
+    {"iq2_s-sign", 22, 34, 0xff}, {"iq2_s-qh", 22, 66, 0xff},
+    {"iq3_s-scale", 21, 106, 0x0f}, {"iq3_s-qh", 21, 66, 0xff},
+};
+static int iq_fault = -1;
+static unsigned iq_role;
+
 static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F,
                            uint32_t T, uint32_t wtype, uint32_t dtype) {
     /* Nonzero random padding ensures kernels ignore the physical tail. */
@@ -1888,9 +1913,10 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
         gate_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &gate_w);
         up_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &up_w);
         down_off = arena_tier(a, dtype, (uint64_t)NE * E, DF, &down_w);
-        /* Negative control: expert zero is selected first. Change one IQ2_XS
-         * sign index after computing its independent shadow. */
-        if (dtype == 17 && getenv("DS4_TEST_QWEN4_IQ_S_CORRUPT")) a->base[down_off + 3] ^= 0xfe;
+        if (iq_fault >= 0) {
+            const uint64_t offsets[] = {gate_off, up_off, down_off};
+            a->base[offsets[iq_role] + iq_faults[iq_fault].offset] ^= iq_faults[iq_fault].mask;
+        }
         sg_off = arena_q8_0(a, F, E, &sg_w, 0.05f);
         su_off = arena_q8_0(a, F, E, &su_w, 0.05f);
         sd_off = arena_q8_0(a, E, F, &sd_w, 0.05f);
@@ -4771,6 +4797,26 @@ int main(void) {
 #endif
     if (getenv("DS4_TEST_QWEN4_DECODE_FUSIONS")) { test_decode_fusions(&arena); return 0; }
     if (getenv("DS4_TEST_QWEN4_IQ_S_ONLY")) {
+        const char *bad = getenv("DS4_TEST_QWEN4_IQ_S_CORRUPT");
+        if (bad) {
+            if (!strcmp(bad, "1")) bad = "iq2_xs-sign:down";
+            const char *roles[] = {"gate", "up", "down"};
+            for (unsigned f = 0; f < sizeof(iq_faults)/sizeof(iq_faults[0]); f++) {
+                for (unsigned r = 0; r < 3; r++) {
+                    char name[48];
+                    snprintf(name, sizeof(name), "%s:%s", iq_faults[f].field, roles[r]);
+                    if (strcmp(name, bad)) continue;
+                    iq_fault = (int)f;
+                    iq_role = r;
+                    const uint32_t type = iq_faults[f].type;
+                    test_moe_types(&arena, 8, 8, 2048, 512, 3, type, type);
+                    fprintf(stderr, "corruption %s escaped parity checks\n", bad);
+                    return 2;
+                }
+            }
+            fprintf(stderr, "unknown IQ corruption: %s\n", bad);
+            return 2;
+        }
         const uint32_t types[] = {17, 22, 21};
         const uint32_t Ts[] = {1, 2, 3, 37, 100};
         for (unsigned f = 0; f < 3; f++) {

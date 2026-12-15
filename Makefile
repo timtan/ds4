@@ -88,6 +88,7 @@ help:
 	@echo "  make check-mxfp4-half-lut  Verify the checked-in MXFP4 half LUT matches the generator"
 	@echo "  make test-mxfp4-metal  Check the MXFP4 half LUT, then run Metal MXFP4 exactness tests"
 	@echo "  make test-qwen4-kernels  Run the Qwen3.8 Metal kernel tests"
+	@echo "  make test-qwen4-iq-ggml GGUF=model.gguf  Compare IQ experts with ggml"
 	@echo "  make test-metal-q8-reduction  Compare Q8 reduction kernels on Metal"
 	@echo "  make check-metal-q8-reduction  Compile Q8 reduction tests without GPU dispatch"
 	@echo "  make test-metal-qwen4-hc  Compare HC-down prefill tiles on Metal"
@@ -858,7 +859,7 @@ tests/test_deepseek41_cuda: tests/test_deepseek41_cuda.o ds4_cuda.o ds4_image.o 
 test-deepseek41-cuda: tests/test_deepseek41_cuda
 	./tests/test_deepseek41_cuda
 
-tests/test_qwen4_cuda.o: tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
+tests/test_qwen4_cuda.o: tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_iq_grids.inc
 	$(CC) $(QUALITY_CFLAGS) -D_GNU_SOURCE -I. -c -o $@ $<
 
 tests/test_qwen4_cuda: tests/test_qwen4_cuda.o ds4_cuda.o ds4_image.o $(MMQ_OBJS)
@@ -868,7 +869,7 @@ tests/test_qwen4_cuda: tests/test_qwen4_cuda.o ds4_cuda.o ds4_image.o $(MMQ_OBJS
 test-qwen4-cuda: tests/test_qwen4_cuda
 	./tests/test_qwen4_cuda
 
-tests/test_qwen4_cuda_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
+tests/test_qwen4_cuda_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_iq_grids.inc
 	$(CC) $(QUALITY_CFLAGS) -D_GNU_SOURCE -Wno-unused-function -I. -c -o $@ $<
 
 tests/test_qwen4_cuda_production: tests/test_qwen4_cuda_production.o ds4_cuda.o ds4_image.o $(MMQ_OBJS)
@@ -1038,6 +1039,29 @@ endif
 .PHONY: test-qwen4-kernels test-qwen4-q2 test-qwen4-vision
 test-qwen4-kernels: $(QWEN4_KERNEL_TEST)
 	./$(QWEN4_KERNEL_TEST)
+
+# Optional CPU reference comparison. GGML_DIR points at a built llama.cpp tree.
+GGML_DIR ?= $(HOME)/src/llama.cpp
+GGML_LIBDIR ?= $(GGML_DIR)/build/bin
+ifeq ($(UNAME_S),Darwin)
+IQ_GGML_LDFLAGS := -Wl,-dead_strip
+else
+IQ_GGML_LDFLAGS := -Wl,--gc-sections
+endif
+
+.PHONY: test-qwen4-iq-ggml
+test-qwen4-iq-ggml:
+	@if [ ! -f "$(GGML_DIR)/ggml/include/ggml.h" ] || \
+	    { [ ! -f "$(GGML_LIBDIR)/libggml-base.dylib" ] && [ ! -f "$(GGML_LIBDIR)/libggml-base.so" ]; }; then \
+		echo "SKIP: ggml unavailable. Set GGML_DIR and GGML_LIBDIR to a built llama.cpp tree."; \
+	elif [ -z "$(GGUF)" ]; then \
+		echo "SKIP: set GGUF=path/to/model.gguf containing IQ2_XS, IQ2_S and IQ3_S experts."; \
+	else \
+		$(CC) $(CFLAGS) -DDS4_NO_GPU -Wno-unused-function -ffunction-sections -fdata-sections \
+		    -I"$(GGML_DIR)/ggml/include" tests/test_qwen4_iq_ggml.c $(IQ_GGML_LDFLAGS) \
+		    -L"$(GGML_LIBDIR)" -Wl,-rpath,"$(GGML_LIBDIR)" -lggml-base $(LDLIBS) \
+		    -o tests/test_qwen4_iq_ggml && ./tests/test_qwen4_iq_ggml "$(GGUF)"; \
+	fi
 
 .PHONY: test-qwen4-hc-math
 test-qwen4-hc-math: $(QWEN4_KERNEL_TEST)
@@ -1620,7 +1644,7 @@ clean:
 	rm -f tests/test_metal_tp_cancel
 	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
 	rm -f tests/test_image_decode
-	rm -f ds4-kernel-qwen-production tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_cuda_production tests/test_qwen4_rocm tests/test_qwen4_vision tests/test_qwen4_prefill
+	rm -f ds4-kernel-qwen-production tests/test_qwen4_iq_ggml tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_cuda_production tests/test_qwen4_rocm tests/test_qwen4_vision tests/test_qwen4_prefill
 	rm -f speed-bench/session_concurrency_bench
 	rm -f tests/test_metal_q8_reduction
 	rm -f tests/test_metal_q8_gemv_reference
@@ -1643,7 +1667,7 @@ gguf-tools/quality-testing/score_official_verify: gguf-tools/quality-testing/sco
 	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
 
 # Qwen independent CPU-reference kernels linked to the actual HIP backend.
-tests/test_qwen4_rocm.o: tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_qwen4_vision.h
+tests/test_qwen4_rocm.o: tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_qwen4_vision.h ds4_iq_grids.inc
 	$(CC) $(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -D_GNU_SOURCE -DDS4_ROCM_BUILD -I. -c -o $@ $<
 
 tests/qwen4_image_rocm.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
@@ -1657,7 +1681,7 @@ test-qwen4-rocm: tests/test_qwen4_rocm
 	./tests/test_qwen4_rocm
 
 # Full-output oracle with production dimensions, expert count and GGUF strides.
-tests/test_qwen4_rocm_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
+tests/test_qwen4_rocm_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_iq_grids.inc
 	$(CC) $(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -D_GNU_SOURCE -DDS4_ROCM_BUILD -Wno-unused-function -I. -c -o $@ $<
 
 ds4-kernel-qwen-production: tests/test_qwen4_rocm_production.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o tests/qwen4_image_rocm.o $(ROCM_MMQ_OBJS)

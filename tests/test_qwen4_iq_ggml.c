@@ -1,10 +1,4 @@
-/* Optional independent check against llama.cpp's libggml-base. From ds4:
- * ggml=$HOME/src/llama.cpp
- * cc -O3 -ffast-math -mcpu=native -DDS4_NO_GPU -Wl,-dead_strip -I"$ggml/ggml/include" \
- *    tests/test_qwen4_iq_ggml.c -L"$ggml/build/bin" -Wl,-rpath,"$ggml/build/bin" \
- *    -lggml-base -o /tmp/test_qwen4_iq_ggml
- * /tmp/test_qwen4_iq_ggml model.gguf
- */
+/* make test-qwen4-iq-ggml GGUF=model.gguf [GGML_DIR=/path/to/llama.cpp] */
 #include "../ds4.c"
 #include <ggml.h>
 
@@ -36,7 +30,10 @@ int main(int argc, char **argv) {
             free(ref);
         }
         printf("%s: %llu bit-exact f32 values\n", traits->type_name, (unsigned long long)values);
-        if (!values) return 1;
+        if (!values) {
+            fprintf(stderr, "missing required %s expert tensors in %s\n", traits->type_name, argv[1]);
+            return 1;
+        }
     }
     model_close(&model);
     return 0;
