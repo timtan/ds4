@@ -53238,6 +53238,9 @@ int ds4_gpu_qwen4_moe_mid_tensor(
      * Keep explicit generic-specialization settings on their existing path. */
     const bool iq2_nr1 = iq2 && !specialize && nsg == 4u &&
         n_tokens == 1u && in_dim == 2560u && ff_dim == 640u && dispatch_slots >= 8u;
+    /* DeepSeek review 2026-12-15: under streaming without the resident/missing
+     * split this kernel indexes the address table without an n_total_expert
+     * check; it gave no speedup (5.89 -> 5.90 ms) — leave it off. */
     /* qwen_ios roofline: DS4_QWEN4_IQ2XXS_MID_STREAM=1 also uses the staged-grid
      * IQ2_XXS mid kernel under SSD streaming (expert address table + masked slots). */
     static int iq2xxs_stream = -1;
