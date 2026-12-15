@@ -13739,7 +13739,9 @@ static uint64_t g_qwen_ios_borrow_stats[4];   /* activations, releases, evicted 
 
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
     uint32_t budget = ds4_gpu_stream_expert_cache_requested_budget();
-    if (budget != 0 && g_qwen_ios_borrow_active && g_qwen_ios_cache_cap == 0) {
+    /* A pending memory-warning cap (set from another thread, applied at the
+     * next layer 0) also stops lending (DeepSeek review 2026-12-15). */
+    if (budget != 0 && g_qwen_ios_borrow_active && g_qwen_ios_cache_cap == 0 && !g_qwen_ios_cache_cap_request) {
         const uint64_t b = (uint64_t)budget + g_qwen_ios_borrow_units;
         budget = b > DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES ?
             DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES : (uint32_t)b;

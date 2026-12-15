@@ -75271,7 +75271,7 @@ static DS4_MAYBE_UNUSED bool qwen4_streaming_staging_bytes(
 static DS4_MAYBE_UNUSED uint64_t qwen4_decode_borrow_bytes(
         const ds4_weights *weights, uint64_t staging) {
     const char *env = getenv("DS4_QWEN4_DECODE_BORROW");
-    if (!env || env[0] != '1' || !weights || !staging) return 0;
+    if (!env || env[0] != '1' || env[1] != 0 || !weights || !staging) return 0;
     uint64_t max_expert = 0;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         uint64_t b = 0;
