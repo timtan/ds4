@@ -3288,7 +3288,10 @@ static void model_fp_fold(uint64_t h[2], const ds4_model *m, double *dir_mib) {
     const uint64_t dir_end = m->tensor_data_pos < m->size ? m->tensor_data_pos : m->size;
     model_fp_update(h, m->map, dir_end);
     if (dir_mib) *dir_mib += (double)dir_end / 1048576.0;
-    if (m->size > dir_end + DS4_MODEL_FP_SAMPLE_BYTES) {
+    /* Data samples only from a single-file mapping: a split model's reserved
+     * range may hold unmapped gaps between shards (a read there is SIGBUS);
+     * its identity is then the size + directory alone. */
+    if (m->fd >= 0 && m->size > dir_end + DS4_MODEL_FP_SAMPLE_BYTES) {
         const uint64_t span = m->size - dir_end - DS4_MODEL_FP_SAMPLE_BYTES;
         for (uint64_t i = 0; i < DS4_MODEL_FP_SAMPLES; i++) {
             const uint64_t off = dir_end + span / (DS4_MODEL_FP_SAMPLES - 1) * i;
@@ -75648,7 +75651,7 @@ static void engine_model_fp_fold(ds4_engine *e, const ds4_model *m, const char *
     ds4_log(stderr, DS4_LOG_DEFAULT,
             "ds4: model identity %s after %s (size %llu, GGUF directory %.2f MiB + %u x %u B samples, %.1f ms)\n",
             hex, what, (unsigned long long)m->file_size, dir_mib,
-            DS4_MODEL_FP_SAMPLES, DS4_MODEL_FP_SAMPLE_BYTES,
+            m->fd >= 0 ? DS4_MODEL_FP_SAMPLES : 0u, DS4_MODEL_FP_SAMPLE_BYTES,
             (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6);
 }
 

@@ -12262,6 +12262,8 @@ int ds4_gpu_synchronize(void) {
 static void qwen4_nax_release_scratch(void);
 static void qwen4_batch_release_scratch(void);
 
+static void qwen_ios_reset_engine_state(void);
+
 void ds4_gpu_cleanup(void) {
     if (!g_initialized) return;
     ds4_gpu_queue_keepalive_stop_thread();
@@ -12622,6 +12624,9 @@ void ds4_gpu_cleanup(void) {
         g_device = nil;
         g_initialized = 0;
     }
+    /* qwen_ios: the app reopens the engine in-process to switch models; a cap
+     * counted in the old model's expert units must not reach the new one. */
+    qwen_ios_reset_engine_state();
 }
 
 static int ds4_gpu_encode_get_rows_f16(
@@ -55865,6 +55870,37 @@ void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void)) {
 
 void ds4_gpu_qwen_ios_set_decode_borrow(uint64_t bytes) {
     g_qwen_ios_borrow_bytes = bytes;
+}
+
+/* qwen_ios (in-process model switch): back to a fresh process's values at
+ * ds4_gpu_cleanup.  Caps / borrow units are in the closed model's expert-slot
+ * units, the handshake failure flags belong to the closed engine; the next
+ * engine open sets the decode borrow again. */
+static void qwen_ios_reset_engine_state(void) {
+    g_qwen_ios_cache_cap = 0;
+    g_qwen_ios_cache_cap_request = 0;
+    g_qwen_ios_cache_cap_applied = UINT32_MAX;
+    g_qwen_ios_cache_cap_debug_next = 0;
+    g_qwen_ios_borrow_bytes = 0;
+    g_qwen_ios_borrow_units = 0;
+    g_qwen_ios_borrow_active = 0;
+    g_qwen_ios_borrow_first_slab = 0;
+    g_qwen_ios_borrow_first_slot = 0;
+    memset(g_qwen_ios_borrow_stats, 0, sizeof(g_qwen_ios_borrow_stats));
+    g_qwen_ios_borrow_paused = 0;
+    memset(g_qwen_ios_slab_full, 0, sizeof(g_qwen_ios_slab_full));
+    g_qwen_ios_slots_pub = 0;
+    g_qwen_ios_engine_ready = 0;
+    g_qwen_ios_cap_bo.failures = 0; g_qwen_ios_cap_bo.retry_us = 0;
+    g_qwen_ios_borrow_bo.failures = 0; g_qwen_ios_borrow_bo.retry_us = 0;
+    g_qwen_ios_borrow_rel_dropped = 0;
+    g_qwen_ios_caps_disabled = 0;
+    g_qwen_ios_apply_idle = 0;
+    g_qwen_ios_suspended = 0;
+    g_qwen4_hs_reset_failed = 0;
+    g_qwen4_hs_failed = 0;
+    g_qwen4_hs_failed_bg = 0;
+    g_qwen4_hs_failed_fg = 0;
 }
 
 /* qwen_ios (adaptive cap).  Any thread: stop lending the prefill reserve
