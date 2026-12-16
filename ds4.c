@@ -2574,6 +2574,7 @@ typedef struct ds4_model {
     uint64_t size;       /* Addressable weights, excluding disk-only n-grams. */
     uint64_t file_size;
     bool non_routed_weights_locked;
+    bool va_reserved;    /* qwen_ios: mapped inside g_model_va (model_release_range) */
 
     uint32_t version;
     uint64_t n_kv;
@@ -2810,13 +2811,85 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
     return true;
 }
 
+/* qwen_ios (in-process model switch): the main model is mapped into one
+ * process-wide address-space reservation that outlives the engine.  iOS gives
+ * a process a limited virtual address space; after a ~54 GB model is unmapped,
+ * other mappings made while it was loaded can leave no hole large enough for a
+ * slightly larger model ("cannot mmap model: Cannot allocate memory").  The
+ * reservation (DS4_MODEL_VA_RESERVE_MB, set by the app to its largest model)
+ * keeps that hole: model_close turns the range back into PROT_NONE anonymous
+ * memory instead of unmapping it, and the next model is mapped MAP_FIXED at
+ * the same address.  Without the variable nothing changes. */
+static uint8_t *g_model_va;
+static uint64_t g_model_va_size;
+static bool g_model_va_in_use;
+static bool g_model_open_main;   /* set around the engine's main model_open */
+
+static uint64_t model_va_reserve_bytes(void) {
+    const char *v = getenv("DS4_MODEL_VA_RESERVE_MB");
+    if (!v || !v[0]) return 0;
+    const unsigned long long mb = strtoull(v, NULL, 10);
+    return mb > 0 && mb < (1ull << 40) ? (uint64_t)mb << 20 : 0;
+}
+
+/* Give back [p, p + len) of a model mapping: munmap, or (inside the
+ * reservation) replace it with PROT_NONE so no other mapping lands there. */
+static int model_release_range(const ds4_model *m, const uint8_t *p, uint64_t len) {
+    if (!len) return 0;
+    if (m->va_reserved) {
+        void *r = mmap((void *)p, (size_t)len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        return r == MAP_FAILED ? -1 : 0;
+    }
+    return munmap((void *)p, (size_t)len);
+}
+
+/* Map the main model file into the reservation (making or growing it if
+ * needed); NULL = no reservation configured or it could not be made (the
+ * caller then maps normally). */
+static void *model_map_reserved(int fd, uint64_t file_size, int flags, const char *path) {
+    const uint64_t want = model_va_reserve_bytes();
+    if (!want && !g_model_va) return NULL;
+    const long page = sysconf(_SC_PAGESIZE);
+    const uint64_t need = align_up(file_size, page > 0 ? (uint64_t)page : 16384u);
+    if (g_model_va_in_use) return NULL;   /* a second main model at once: not ours */
+    if (g_model_va && need > g_model_va_size) {   /* grow: give the old hole back first */
+        munmap(g_model_va, (size_t)g_model_va_size);
+        g_model_va = NULL;
+        g_model_va_size = 0;
+    }
+    if (!g_model_va) {
+        const uint64_t size = need > want ? need : align_up(want, page > 0 ? (uint64_t)page : 16384u);
+        void *r = mmap(NULL, (size_t)size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (r == MAP_FAILED) {
+            fprintf(stderr, "ds4: model address-space reservation of %.2f GiB failed (%s); mapping %s normally\n",
+                    (double)size / 1073741824.0, strerror(errno), path);
+            return NULL;
+        }
+        g_model_va = r;
+        g_model_va_size = size;
+        fprintf(stderr, "ds4: model address-space reservation %.2f GiB at %p\n", (double)size / 1073741824.0, r);
+    }
+    void *map = mmap(g_model_va, (size_t)file_size, PROT_READ, flags | MAP_FIXED, fd, 0);
+    if (map == MAP_FAILED) return MAP_FAILED;
+    g_model_va_in_use = true;
+    return map;
+}
+
 static void model_close(ds4_model *m) {
     if (!m) return;
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->ngram_memory);
     free(m->kv);
     free(m->tensors);
-    if (m->map) munmap((void *)m->map, (size_t)m->size);
+    if (m->map) {
+        if (m->va_reserved) {
+            /* the whole reservation back to PROT_NONE (tails were already) */
+            (void)model_release_range(m, g_model_va, g_model_va_size);
+            g_model_va_in_use = false;
+        } else {
+            munmap((void *)m->map, (size_t)m->size);
+        }
+    }
     if (m->fd >= 0) close(m->fd);
     memset(m, 0, sizeof(*m));
     m->fd = -1;
@@ -2975,7 +3048,7 @@ static void model_unmap_engram(ds4_model *m) {
     if (page <= 0 || start % (uint64_t)page || resident_end > start ||
         tables[1]->abs_offset < start + tables[0]->bytes)
         ds4_die("V4.1 Engram tables must follow the page-aligned main weights");
-    if (munmap((void *)(m->map + start), (size_t)(m->size - start)) != 0)
+    if (model_release_range(m, m->map + start, m->size - start) != 0)
         ds4_die_errno("cannot unmap disk-only region", "Engram");
     m->size = start;
 }
@@ -3035,7 +3108,7 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     (void)posix_fadvise(fd, (off_t)table->abs_offset, (off_t)table->bytes, POSIX_FADV_NOREUSE);
 #endif
 #endif
-    if (munmap((void *)(m->map + table->abs_offset), (size_t)(m->size - table->abs_offset)))
+    if (model_release_range(m, m->map + table->abs_offset, m->size - table->abs_offset))
         ds4_die_errno("cannot unmap disk-only n-grams", path);
     m->size = table->abs_offset;
     m->ngram_fd = fd;
@@ -3142,7 +3215,13 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     if (map == MAP_FAILED) ds4_die_errno("cannot reserve model address space", path);
     free(m->kv);
     free(m->tensors);
-    munmap((void *)m->map, m->size);
+    if (m->va_reserved) {   /* split models do not use the reservation */
+        (void)model_release_range(m, g_model_va, g_model_va_size);
+        g_model_va_in_use = false;
+        m->va_reserved = false;
+    } else {
+        munmap((void *)m->map, m->size);
+    }
     int expected = 0;
     for (int i = 0; i < 3; i++) {
         uint64_t length = i == 2 ? last_header : sizes[i];
@@ -3198,14 +3277,23 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
  * MTLBuffers; CPU uses a private read-only mapping to avoid Darwin VM stress.
  * Tokenizer-only callers pass prefetch_cpu=false so inspecting tokens never
  * walks the huge tensor payload. */
-static void model_open(ds4_model *m, const char *path, bool metal_mapping,
+/* Returns false (main model only: g_model_open_main) when the file cannot be
+ * opened or mapped, so an in-process server returns an error instead of
+ * exiting (the app then reverts a model switch).  Every other failure, and
+ * every failure of the other model_open callers, still dies. */
+static bool model_open(ds4_model *m, const char *path, bool metal_mapping,
                        bool prefetch_cpu) {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
     m->ngram_fd = -1;
+    const bool main_model = g_model_open_main;
 
     int fd = open(path, O_RDONLY);
-    if (fd == -1) ds4_die_errno("cannot open model", path);
+    if (fd == -1) {
+        if (!main_model) ds4_die_errno("cannot open model", path);
+        fprintf(stderr, "ds4: cannot open model '%s': %s\n", path, strerror(errno));
+        return false;
+    }
 
     struct stat st;
     if (fstat(fd, &st) == -1) ds4_die_errno("cannot stat model", path);
@@ -3224,11 +3312,22 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
      * avoids that VM accounting path while preserving normal file-backed reads.
      */
     const int mmap_flags = metal_mapping ? MAP_SHARED : MAP_PRIVATE;
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, mmap_flags, fd, 0);
-    if (map == MAP_FAILED) ds4_die_errno("cannot mmap model", path);
+    void *map = main_model ? model_map_reserved(fd, (uint64_t)st.st_size, mmap_flags, path) : NULL;
+    const bool reserved = map && map != MAP_FAILED;
+    if (!map) map = mmap(NULL, (size_t)st.st_size, PROT_READ, mmap_flags, fd, 0);
+    if (map == MAP_FAILED) {
+        if (!main_model) ds4_die_errno("cannot mmap model", path);
+        fprintf(stderr, "ds4: cannot mmap model '%s': %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    if (main_model)
+        fprintf(stderr, "ds4: model mapped at %p (%.2f GiB%s)\n", map, (double)st.st_size / 1073741824.0,
+                reserved ? ", in the address-space reservation" : "");
 
     m->fd = fd;
     m->map = map;
+    m->va_reserved = reserved;
     m->size = (uint64_t)st.st_size;
     m->file_size = m->size;
 
@@ -3238,6 +3337,7 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
     if (!m->ngram_tensor) model_unmap_qwen_ngrams(m, path);
 
     if (!metal_mapping && prefetch_cpu) model_prefetch_cpu_mapping(m);
+    return true;
 }
 
 /* qwen_ios: model identity for KV checkpoints (ds4_engine_model_fingerprint).
@@ -75809,7 +75909,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
 
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
-    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    g_model_open_main = true;
+    const bool model_ok = model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    g_model_open_main = false;
+    if (!model_ok) {   /* qwen_ios: an in-process server returns, the app reverts */
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
     engine_model_fp_fold(e, &e->model, "model");
     if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
@@ -78136,9 +78243,6 @@ void ds4_engine_close(ds4_engine *e) {
     weights_free(&e->weights);
     vocab_free(&e->vocab);
     ds4_threads_shutdown();
-    if (e->mtp_model.map) model_close(&e->mtp_model);
-    if (e->vision_model.map) model_close(&e->vision_model);
-    model_close(&e->model);
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_QWEN4_GPU
     qwen4_state_pool_free(e);
@@ -78154,6 +78258,11 @@ void ds4_engine_close(ds4_engine *e) {
     }
     ds4_gpu_cleanup();
 #endif
+    /* qwen_ios: after the GPU side is gone (no no-copy MTLBuffer still wraps
+     * the mapping), so the address space really comes back. */
+    if (e->mtp_model.map) model_close(&e->mtp_model);
+    if (e->vision_model.map) model_close(&e->vision_model);
+    model_close(&e->model);
     ds4_ssd_memory_lock_release(&e->simulated_memory);
     ds4_release_instance_lock();
     free(e->directional_steering_dirs);

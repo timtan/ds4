@@ -7341,6 +7341,120 @@ static void test_dspark_verify_depth(void) {
 }
 #endif
 
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+
+/* qwen_ios: address-space use of this process: virtual size, and the start /
+ * total size of regions backed by `path` (0 when nothing maps it). */
+static uint64_t reopen_vsize(void) {
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) == KERN_SUCCESS ? vm.virtual_size : 0;
+}
+
+static uint64_t reopen_file_mapped(const char *path, uint64_t *first_addr) {
+    char want[PATH_MAX];
+    if (!realpath(path, want)) snprintf(want, sizeof(want), "%s", path);
+    mach_vm_address_t addr = 0;
+    uint64_t total = 0;
+    if (first_addr) *first_addr = 0;
+    for (;;) {
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        char name[PATH_MAX] = {0};
+        if (proc_regionfilename(getpid(), addr, name, sizeof(name)) > 0 && !strcmp(name, want)) {
+            if (first_addr && !*first_addr) *first_addr = addr;
+            total += size;
+        }
+        addr += size;
+    }
+    return total;
+}
+
+/* --qwen-ios-reopen: the app reopens the engine in-process to switch models.
+ * Open / generate / close DS4_TEST_REOPEN_MODELS (colon separated; default
+ * h2 : h2l24 : h2 on KINGSTON) with the app's engine flags in one process and
+ * check that each close gives the file mapping back (no region maps the file,
+ * virtual size back to the first close's level) and, with
+ * DS4_MODEL_VA_RESERVE_MB, that every model is mapped at the same address
+ * (the hole is kept).  Greedy tokens of the same model must match. */
+static void test_qwen_ios_reopen(void) {
+    const char *spec = getenv("DS4_TEST_REOPEN_MODELS");
+    char *list = strdup(spec && spec[0] ? spec :
+        "/Volumes/KINGSTON/models/h/qwen4-35b-a3b-h2-imx-mtp40c.gguf:"
+        "/Volumes/KINGSTON/models/h/qwen4-35b-a3b-h2l24-imx-mtp40c.gguf:"
+        "/Volumes/KINGSTON/models/h/qwen4-35b-a3b-h2-imx-mtp40c.gguf");
+    const bool reserve = getenv("DS4_MODEL_VA_RESERVE_MB") != NULL;
+    uint64_t base0 = 0, vsize_closed0 = 0;
+    char first_path[PATH_MAX] = {0};
+    int first_tokens[8] = {0}, round = 0;
+    const uint64_t vsize_start = reopen_vsize();
+    {   /* a main model that cannot be opened is an error, not exit() (the app reverts a switch) */
+        char *argv[] = {"ds4-server", "-m", "/nonexistent/qwen-ios-reopen.gguf", "-c", "4096", NULL};
+        server_config cfg = parse_options(5, argv);
+        cfg.engine.context_size = cfg.ctx_size;
+        ds4_engine *engine = NULL;
+        TEST_ASSERT(ds4_engine_open(&engine, &cfg.engine) != 0 && engine == NULL);
+        fprintf(stderr, "qwen-ios-reopen: missing model returned an error (process still running)\n");
+    }
+    for (char *path = strtok(list, ":"); path; path = strtok(NULL, ":"), round++) {
+        char *argv[] = {"ds4-server", "-m", path, "--ssd-streaming", "--ssd-streaming-cache-experts", "3900",
+                        "--prefill-chunk", "512", "-c", "4096", "--mtp", "--mtp-draft", "1", NULL};
+        server_config cfg = parse_options(13, argv);
+        cfg.engine.context_size = cfg.ctx_size;
+        cfg.engine.placement_ctx_hint = cfg.ctx_size;
+        cfg.engine.placement_session_count_hint = 1;
+        ds4_engine *engine = NULL;
+        TEST_ASSERT(ds4_engine_open(&engine, &cfg.engine) == 0);
+        if (!engine) break;
+        uint64_t addr = 0;
+        const uint64_t mapped_open = reopen_file_mapped(path, &addr);
+        ds4_session *s = NULL;
+        ds4_tokens prompt = {0};
+        char err[192] = {0};
+        int toks[8] = {0};
+        ds4_encode_chat_prompt(engine, NULL, "Name three colors.", DS4_THINK_NONE, &prompt);
+        TEST_ASSERT(ds4_session_create(&s, engine, 4096) == 0);
+        if (s && ds4_session_sync(s, &prompt, err, sizeof(err)) == 0) {
+            for (int i = 0; i < 8; i++) {
+                toks[i] = ds4_session_argmax(s);
+                if (ds4_session_eval(s, toks[i], err, sizeof(err)) != 0) { TEST_ASSERT(!"eval"); break; }
+            }
+        } else TEST_ASSERT(!"sync");
+        ds4_session_free(s);
+        ds4_tokens_free(&prompt);
+        ds4_engine_close(engine);
+        const uint64_t mapped_closed = reopen_file_mapped(path, NULL);
+        const uint64_t vsize = reopen_vsize();
+        fprintf(stderr, "qwen-ios-reopen: round %d %s mapped at 0x%llx (%.2f GiB of file regions while open), after close: %.2f GiB of file regions, vsize %.2f GiB (start %.2f GiB)\n",
+                round, strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (unsigned long long)addr,
+                (double)mapped_open / 1073741824.0, (double)mapped_closed / 1073741824.0,
+                (double)vsize / 1073741824.0, (double)vsize_start / 1073741824.0);
+        TEST_ASSERT(mapped_open > (1ull << 30));
+        TEST_ASSERT(mapped_closed == 0);   /* the file mapping is really gone */
+        if (round == 0) {
+            base0 = addr;
+            vsize_closed0 = vsize;
+            snprintf(first_path, sizeof(first_path), "%s", path);
+            memcpy(first_tokens, toks, sizeof(toks));
+        } else {
+            /* nothing accumulates: at most 512 MiB above the first close */
+            TEST_ASSERT(vsize <= vsize_closed0 + (512ull << 20));
+            if (reserve) TEST_ASSERT(addr == base0);   /* same hole every time */
+            if (!strcmp(path, first_path)) TEST_ASSERT(!memcmp(toks, first_tokens, sizeof(toks)));
+        }
+    }
+    free(list);
+}
+#endif
+
 static void test_server_unit_group(void) {
     ds4_server_unit_tests_run();
 }
@@ -7375,6 +7489,9 @@ static const ds4_test_entry test_entries[] = {
     {"--streaming-decode-prefill-correctness", "streaming-decode-prefill-correctness", "streaming decode-style cold prefill drift and repeatability", test_streaming_decode_prefill_correctness},
     {"--mtp-verify-depth", "mtp-verify-depth", "MTP speculative verify commits autoregressive-identical tokens at draft depth > 2", test_mtp_verify_depth},
     {"--dspark-verify-depth", "dspark-verify-depth", "DSpark speculative verify commits autoregressive-identical tokens at draft depth > 2", test_dspark_verify_depth},
+#endif
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    {"--qwen-ios-reopen", "qwen-ios-reopen", "qwen_ios: open/close models in one process gives the address space back", test_qwen_ios_reopen},
 #endif
     {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 };
