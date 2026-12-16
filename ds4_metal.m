@@ -55057,13 +55057,14 @@ static void qwen4_hs_poll(void) {
 static void qwen4_hs_set_failed(void) {
     g_qwen4_hs_failed = 1;
     if (g_qwen_ios_suspended) g_qwen4_hs_failed_bg = 1;
-    else g_qwen4_hs_failed_fg = 1;
+    else g_qwen4_hs_failed_fg = 1;   /* permanent until the engine is reopened in-process (qwen_ios_reset_engine_state) */
 }
 
 /* Only a failure recorded while suspended is cleared, and only when the
  * failed request has been answered (ds4-server drops the session of every
  * failed decode step, so no state computed by the failed passes survives).
- * Any other failure keeps the handshakes off for good. */
+ * Any other failure keeps the handshakes off for good, i.e. until the engine
+ * is reopened in-process (qwen_ios_reset_engine_state, model switch). */
 static void qwen4_hs_maybe_reset_failed(void) {
     if (g_qwen4_hs_reset_failed && !g_qwen4_hs_count && !g_qwen_ios_suspended && !g_qwen4_hs_in_service) {
         g_qwen4_hs_reset_failed = 0;
@@ -55901,6 +55902,10 @@ static void qwen_ios_reset_engine_state(void) {
     g_qwen4_hs_failed = 0;
     g_qwen4_hs_failed_bg = 0;
     g_qwen4_hs_failed_fg = 0;
+    /* recreated on the next engine's device instead of relying on
+     * MTLCreateSystemDefaultDevice returning the same singleton */
+    g_qwen4_hs_event = nil;
+    g_qwen4_hs_value = 0;
 }
 
 /* qwen_ios (adaptive cap).  Any thread: stop lending the prefill reserve
