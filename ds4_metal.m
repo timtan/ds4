@@ -1022,6 +1022,10 @@ static void qwen4_hs2_note_all_complete(void);
  * keepalive stops; set from any thread (ds4_gpu_qwen_ios_set_suspended). */
 static _Atomic int g_qwen_ios_suspended;
 static _Atomic int g_qwen4_hs_reset_failed;
+/* handshake failures recorded while suspended (GPU work iOS refused in the
+ * background) / while active (anything else: never cleared) */
+static int g_qwen4_hs_failed_bg, g_qwen4_hs_failed_fg;
+static void qwen4_hs_set_failed(void);
 static void qwen4_hs_before_cache_clear(void);
 static void qwen4_hs2_release_buffers(void);
 static int ds4_gpu_stream_expert_timing_summary_enabled(void);
@@ -1628,14 +1632,11 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
         return 0;
     }
     [cb waitUntilCompleted];
-    /* test hook: DS4_TEST_QWEN_IOS_BG_FAIL=1 reports every command buffer as
+    /* test hook: DS4_TEST_QWEN_IOS_BG_FAIL=1 treats every command buffer as
      * failed while the app is suspended (iOS refusing background GPU work) */
     static int bg_fail = -1;
     if (bg_fail < 0) bg_fail = getenv("DS4_TEST_QWEN_IOS_BG_FAIL") != NULL;
-    if (bg_fail && g_qwen_ios_suspended) {
-        fprintf(stderr, "ds4: test: command buffer '%s' reported failed (app suspended)\n", label ? label : "?");
-        return 0;
-    }
+    const bool test_fail = bg_fail && g_qwen_ios_suspended;
     if (getenv("DS4_METAL_CB_TIMES")) {
         static double prev_gpu_end;
         static uint64_t n_printed, n_seen;
@@ -1662,9 +1663,9 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
                     (unsigned long long)g_gpu_busy_cbs);
         }
     }
-    if (cb.status == MTLCommandBufferStatusError) {
+    if (cb.status == MTLCommandBufferStatusError || test_fail) {
         fprintf(stderr, "ds4: Metal %s failed: %s\n",
-                label, [[cb.error localizedDescription] UTF8String]);
+                label, test_fail ? "test: app suspended" : [[cb.error localizedDescription] UTF8String]);
         ds4_gpu_invalidate_completion_counters();
         return 0;
     }
@@ -54998,7 +54999,7 @@ static int qwen4_hs_service_one(int blocking) {
         if (!ok) {
             /* Never let the GPU read a stale slot: zero every routed address
              * (a fault fails the command buffer), then release the GPU. */
-            g_qwen4_hs_failed = 1;
+            qwen4_hs_set_failed();
             for (uint32_t i = 0; i < n_ids; i++)
                 if (ids[i] >= 0 && (uint32_t)ids[i] < table->n_total_expert)
                     ds4_gpu_stream_expert_cache_zero_addr_slot(table->layer, (uint32_t)ids[i]);
@@ -55048,11 +55049,24 @@ static void qwen4_hs_poll(void) {
  * GPU work iOS refused in the background was already reported to that
  * request; with the queue empty the handshakes (and every wait that drains
  * them) may be used again. */
+static void qwen4_hs_set_failed(void) {
+    g_qwen4_hs_failed = 1;
+    if (g_qwen_ios_suspended) g_qwen4_hs_failed_bg = 1;
+    else g_qwen4_hs_failed_fg = 1;
+}
+
+/* Only a failure recorded while suspended is cleared, and only when the
+ * failed request has been answered (ds4-server drops the session of every
+ * failed decode step, so no state computed by the failed passes survives).
+ * Any other failure keeps the handshakes off for good. */
 static void qwen4_hs_maybe_reset_failed(void) {
     if (g_qwen4_hs_reset_failed && !g_qwen4_hs_count && !g_qwen_ios_suspended && !g_qwen4_hs_in_service) {
         g_qwen4_hs_reset_failed = 0;
-        if (g_qwen4_hs_failed) fprintf(stderr, "ds4: Qwen4 handshake: cleared the failure from the background stop\n");
-        g_qwen4_hs_failed = 0;
+        if (g_qwen4_hs_failed && g_qwen4_hs_failed_bg && !g_qwen4_hs_failed_fg) {
+            fprintf(stderr, "ds4: Qwen4 handshake: cleared the failure from the background stop\n");
+            g_qwen4_hs_failed = 0;
+            g_qwen4_hs_failed_bg = 0;
+        }
     }
 }
 
@@ -55514,7 +55528,7 @@ static int qwen4_hs2_service_one(int blocking) {
         if (!ok) {
             /* Never let the GPU read an expert slot not known to be valid:
              * skip every slot not yet released.  The call reports failure. */
-            g_qwen4_hs_failed = 1;
+            qwen4_hs_set_failed();
             const uint32_t zero[3] = {0};
             if (!released_a) qwen4_hs2_write_pass(job, 1u, zero);   /* else pass A may be running */
             qwen4_hs2_write_pass(job, 2u, zero);

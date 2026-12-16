@@ -10357,8 +10357,28 @@ static bool job_cancelled(void *ud) {
  * running generation at the next token as a normal stop, do not start jobs).
  * Only the single-worker (non-batched) server honours 2. */
 static _Atomic int g_app_state;
-static _Atomic int g_worker_busy;
+static pthread_mutex_t g_app_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_app_cv = PTHREAD_COND_INITIALIZER;
+static int g_worker_busy;   /* guarded by g_app_mu: a dequeued job or idle engine work is running */
 static bool app_backgrounded(void) { return g_app_state >= 2; }
+
+/* The worker claims the engine: refused (0) while the app is in the
+ * background.  The state is read and busy set under one lock, so
+ * ds4_server_app_state(2) either sees busy or is seen here. */
+static bool worker_claim(void) {
+    pthread_mutex_lock(&g_app_mu);
+    const bool ok = g_app_state < 2;
+    if (ok) g_worker_busy = 1;
+    pthread_mutex_unlock(&g_app_mu);
+    return ok;
+}
+
+static void worker_release(void) {
+    pthread_mutex_lock(&g_app_mu);
+    g_worker_busy = 0;
+    pthread_cond_broadcast(&g_app_cv);
+    pthread_mutex_unlock(&g_app_mu);
+}
 
 /* Prefill polls this: a background stop interrupts it like a client cancel. */
 static bool job_cancelled_or_backgrounded(void *ud) {
@@ -12915,6 +12935,20 @@ static void send_prefill_failure_response(server *s, const job *j,
     http_error(j->fd, s->enable_cors, 500, err);
 }
 
+/* qwen_ios: a prefill interrupted because the app went to the background.
+ * The client gets a recognisable error ("app in background", HTTP 503 before
+ * the stream started) that the app reports as a stop, not a failure. */
+static void send_background_prefill_stop(server *s, const job *j,
+                                         const server_prefill_progress *progress,
+                                         const char *ctx) {
+    server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s prefill stopped: app in background", ctx);
+    if (j->req.stream && progress && progress->headers_sent) {
+        if (!progress->stream_failed) (void)sse_error_event(j->fd, &j->req, "app in background");
+        return;
+    }
+    http_error(j->fd, s->enable_cors, 503, "app in background");
+}
+
 /* The bytes render_qwen_chat_prompt_text() appends after this turn's
  * generation prompt, so the live checkpoint and the next prompt agree byte for
  * byte. */
@@ -13886,6 +13920,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 trace_event(s, trace_id, "cancelled during prefill");
                 return;
             }
+            if (app_backgrounded()) {
+                request_live_state_clear(s, slot);
+                trace_event(s, trace_id, "prefill stopped: app in background");
+                send_background_prefill_stop(s, j, &progress, ctx_span);
+                return;
+            }
             trace_event(s, trace_id, "prefill failed: %s", err);
             send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
             return;
@@ -13915,15 +13955,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                          cold_store_len);
         kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
-        if (job_cancelled(j) || app_backgrounded()) {
-            /* the client sees the stream end without output (the app reports
-             * a background stop); the interrupted session is rebuilt next time */
-            if (app_backgrounded()) {
-                ds4_session_invalidate(slot->session);
-                server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s prefill stopped: app in background", ctx_span);
-            }
+        if (job_cancelled(j)) {
             request_live_state_clear(s, slot);
             trace_event(s, trace_id, "cancelled during prefill");
+            return;
+        }
+        if (app_backgrounded()) {
+            /* the interrupted session is rebuilt by the next request */
+            request_live_state_clear(s, slot);
+            trace_event(s, trace_id, "prefill stopped: app in background");
+            send_background_prefill_stop(s, j, &progress, ctx_span);
             return;
         }
         trace_event(s, trace_id, "prefill failed: %s", err);
@@ -14458,19 +14499,27 @@ decode_again:
         finish = "error";
         snprintf(err, sizeof(err), "shutdown requested");
     }
+    /* A failed decode step may have left a partial step in the live KV
+     * (qwen_ios: e.g. a pass that ran before the step failed): drop the
+     * session so the next request rebuilds it from the conversation. */
+    const bool decode_failed = !strcmp(finish, "error");
+    if (decode_failed) {
+        pthread_mutex_lock(&s->inference_mu);
+        ds4_session_invalidate(slot->session);
+        pthread_mutex_unlock(&s->inference_mu);
+        request_live_state_clear(s, slot);
+    }
     /* qwen_ios: the app went to the background.  The text so far is the
-     * answer (finish "stop").  A decode step that failed because iOS refused
-     * the GPU work leaves the session unusable: drop it (the next request
-     * rebuilds it from the conversation). */
-    if (app_backgrounded() && !g_stop_requested) {
-        if (!strcmp(finish, "error")) {
-            ds4_session_invalidate(slot->session);
-            request_live_state_clear(s, slot);
-            server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s decode failed in background (%s): ending as stop, session dropped",
+     * answer; finish "background" tells the client why it stopped.  Only an
+     * answer that ran out of steps or failed in the background is relabelled;
+     * one that reached its stop token keeps "stop". */
+    if (app_backgrounded() && !g_stop_requested && (decode_failed || !strcmp(finish, "length"))) {
+        if (decode_failed) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s decode failed in background (%s): ending as a background stop, session dropped",
                        ctx_span, err);
             err[0] = '\0';
         }
-        if (strcmp(finish, "tool_calls") != 0) finish = "stop";
+        finish = "background";
         stop_detail = "app in background";
         server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s stopped after %d tokens: app in background", ctx_span, completion);
     }
@@ -15179,13 +15228,17 @@ static void qwen_ios_idle_cap_detach(void) {
 
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
-    while ((!s->head || app_backgrounded()) && !s->stopping) {
-        if (g_qcap_server == s && !g_app_state && ds4_gpu_qwen_ios_cap_pending()) {
+    for (;;) {
+        if (s->stopping) break;
+        if (s->head) {
+            if (worker_claim()) break;   /* released by worker_main after the job */
+        } else if (g_qcap_server == s && !app_backgrounded() && ds4_gpu_qwen_ios_cap_pending() && worker_claim()) {
             pthread_mutex_unlock(&s->mu);
             pthread_mutex_lock(&s->inference_mu);
             if (!ds4_gpu_qwen_ios_apply_pending_cap())
                 server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios idle cap / borrow release failed (engine retries with backoff)");
             pthread_mutex_unlock(&s->inference_mu);
+            worker_release();
             pthread_mutex_lock(&s->mu);
             continue;
         }
@@ -15198,7 +15251,8 @@ static job *dequeue(server *s) {
             pthread_cond_wait(&s->cv, &s->mu);
         }
     }
-    if (!s->head) {
+    if (!s->head || s->stopping) {
+        if (s->head) worker_release();   /* claimed, but shutting down */
         pthread_mutex_unlock(&s->mu);
         return NULL;
     }
@@ -15215,13 +15269,6 @@ static void *worker_main(void *arg) {
     for (;;) {
         job *j = dequeue(s);
         if (!j) break;
-        g_worker_busy = 1;
-        /* pairs with ds4_server_app_state(2): store busy, then read the state */
-        while (app_backgrounded() && !s->stopping) {
-            g_worker_busy = 0;
-            usleep(20000);
-            g_worker_busy = 1;
-        }
         generate_job(s, &s->slots[0], j);
         job_complete(j);
         /* test hook (qwen_ios idle cap): DS4_QWEN_IOS_TEST_IDLE_CAPS="c1,c2,..." requests
@@ -15237,7 +15284,7 @@ static void *worker_main(void *arg) {
          * tiers read the slot's rendered-text cache and activity stamp. */
         slot_refresh_live_text(s, &s->slots[0]);
         s->slots[0].last_used = time(NULL);
-        g_worker_busy = 0;
+        worker_release();
     }
     return NULL;
 }
@@ -15252,7 +15299,13 @@ static void *app_bg_test_thread(void *arg) {
     (void)arg;
     int first = 0, bg = 0, period = 0;
     if (sscanf(getenv("DS4_TEST_APP_BG"), "%d,%d,%d", &first, &bg, &period) < 2) return NULL;
-    while (!g_worker_busy) usleep(5000);   /* counted from the first job */
+    for (;;) {   /* counted from the first job */
+        pthread_mutex_lock(&g_app_mu);
+        const int busy = g_worker_busy;
+        pthread_mutex_unlock(&g_app_mu);
+        if (busy) break;
+        usleep(5000);
+    }
     usleep((useconds_t)first * 1000u);
     for (;;) {
         ds4_server_app_state(1, 0);
@@ -15272,24 +15325,34 @@ static void *app_bg_test_thread(void *arg) {
  *   1  will resign active: the engine stops leaving GPU work parked on host
  *      events (generation continues);
  *   2  entered the background: the running generation ends at the next token
- *      (finish "stop", text so far kept; a prefill is interrupted) and no new
- *      job starts; waits up to timeout_ms for the worker to be idle;
+ *      (finish "background", text so far kept; a prefill is interrupted and
+ *      answered "app in background") and no new job starts; waits up to
+ *      timeout_ms (0 = just report) for the worker to be idle.  A step that
+ *      still runs after a timeout fails on the refused GPU work and its
+ *      session is dropped (see generate_job_inner);
  *   0  active again: everything resumes.
  * Returns 1 when the worker is idle (or state != 2), 0 on timeout. */
 int ds4_server_app_state(int state, int timeout_ms) {
     if (state < 0 || state > 2) return 0;
-    g_app_state = state;
+    /* engine first: leaving the foreground it stops parking work at once;
+     * coming back it is fully resumed before a job can start */
     if (ds4_gpu_qwen_ios_set_suspended) ds4_gpu_qwen_ios_set_suspended(state != 0);
-    if (state == 0) {
-        qwen_ios_cap_notify();   /* wake the worker for queued jobs */
-        return 1;
+    pthread_mutex_lock(&g_app_mu);
+    g_app_state = state;
+    int idle = 1;
+    if (state == 2) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+        while (g_worker_busy && timeout_ms > 0)
+            if (pthread_cond_timedwait(&g_app_cv, &g_app_mu, &deadline) != 0) break;
+        idle = !g_worker_busy;
     }
-    if (state < 2) return 1;
-    for (int waited = 0; g_worker_busy; waited += 2) {
-        if (waited >= timeout_ms) return 0;
-        usleep(2000);
-    }
-    return 1;
+    pthread_mutex_unlock(&g_app_mu);
+    if (state == 0) qwen_ios_cap_notify();   /* wake the worker for queued jobs */
+    return idle;
 }
 
 static void *slot_worker_main(void *arg) {
