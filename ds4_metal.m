@@ -1017,6 +1017,11 @@ static int ds4_gpu_qwen4_hs_drain(void);
 static int qwen4_hs_enabled(void);
 static int g_qwen4_hs_in_service;
 static void qwen4_hs2_note_all_complete(void);
+/* qwen_ios (app lifecycle): while set, no GPU work is left parked on host
+ * events (the handshakes fall back to the default path) and the queue
+ * keepalive stops; set from any thread (ds4_gpu_qwen_ios_set_suspended). */
+static _Atomic int g_qwen_ios_suspended;
+static _Atomic int g_qwen4_hs_reset_failed;
 static void qwen4_hs_before_cache_clear(void);
 static void qwen4_hs2_release_buffers(void);
 static int ds4_gpu_stream_expert_timing_summary_enabled(void);
@@ -1623,6 +1628,14 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
         return 0;
     }
     [cb waitUntilCompleted];
+    /* test hook: DS4_TEST_QWEN_IOS_BG_FAIL=1 reports every command buffer as
+     * failed while the app is suspended (iOS refusing background GPU work) */
+    static int bg_fail = -1;
+    if (bg_fail < 0) bg_fail = getenv("DS4_TEST_QWEN_IOS_BG_FAIL") != NULL;
+    if (bg_fail && g_qwen_ios_suspended) {
+        fprintf(stderr, "ds4: test: command buffer '%s' reported failed (app suspended)\n", label ? label : "?");
+        return 0;
+    }
     if (getenv("DS4_METAL_CB_TIMES")) {
         static double prev_gpu_end;
         static uint64_t n_printed, n_seen;
@@ -12051,7 +12064,7 @@ static void *ds4_gpu_queue_keepalive_thread(void *arg) {
     const uint32_t iters = 1u;
     uint64_t period_ms = ds4_gpu_env_u64("DS4_METAL_QUEUE_KEEPALIVE_MS", 1000u, 50u, 10000u);
     while (!g_queue_keepalive_stop) {
-        @autoreleasepool {
+        if (!g_qwen_ios_suspended) @autoreleasepool {
             id<MTLCommandBuffer> cb = [g_queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pipeline];
@@ -55031,7 +55044,20 @@ static void qwen4_hs_poll(void) {
 
 /* Service every outstanding job in order.  Called before any host wait on a
  * command buffer: those buffers may contain a wait only the host can release. */
+/* App active again after a background stop: a handshake failure caused by
+ * GPU work iOS refused in the background was already reported to that
+ * request; with the queue empty the handshakes (and every wait that drains
+ * them) may be used again. */
+static void qwen4_hs_maybe_reset_failed(void) {
+    if (g_qwen4_hs_reset_failed && !g_qwen4_hs_count && !g_qwen_ios_suspended && !g_qwen4_hs_in_service) {
+        g_qwen4_hs_reset_failed = 0;
+        if (g_qwen4_hs_failed) fprintf(stderr, "ds4: Qwen4 handshake: cleared the failure from the background stop\n");
+        g_qwen4_hs_failed = 0;
+    }
+}
+
 static int ds4_gpu_qwen4_hs_drain(void) {
+    qwen4_hs_maybe_reset_failed();
     if (!g_qwen4_hs_count || g_qwen4_hs_in_service ||
         !pthread_equal(pthread_self(), g_qwen4_hs_thread)) return !g_qwen4_hs_failed;
     while (g_qwen4_hs_count) (void)qwen4_hs_service_one(1);
@@ -55761,6 +55787,21 @@ static int qwen4_hs2_encode(
     return ok && !g_qwen4_hs_failed;
 }
 
+/* qwen_ios (app lifecycle).  Any thread.  on=1 when the app is about to
+ * leave the foreground: from the next MoE layer on nothing is left parked on
+ * a host event (handshakes off) and the queue keepalive stops, so the work
+ * still running completes like ordinary command buffers.  Queued handshake
+ * jobs are serviced by the inference thread at its next wait (every forward
+ * ends with one).  on=0 when the app is active again. */
+void ds4_gpu_qwen_ios_set_suspended(int on) {
+    if (!on && g_qwen_ios_suspended) g_qwen4_hs_reset_failed = 1;
+    g_qwen_ios_suspended = on != 0;
+}
+
+int ds4_gpu_qwen_ios_suspended(void) {
+    return g_qwen_ios_suspended;
+}
+
 /* qwen_ios patch (G4).  Any thread: request a cap (in experts) on the
  * streaming expert cache; UINT32_MAX lifts it.  Applied by the inference
  * thread at the next layer-0 MoE: wait for the GPU, drop every cached expert,
@@ -56392,7 +56433,13 @@ int ds4_gpu_qwen4_moe_stream_tensor(
             usleep((useconds_t)sleep_us);
         }
     }
-    if (qwen4_hs_enabled() == 2 && !mm && n_tokens <= QWEN4_HS_MAX_T) {
+    /* App resumed after a background stop: a handshake failure caused by GPU
+     * work iOS refused in the background was reported to that request; the
+     * queue is empty, so the handshakes may be used again. */
+    qwen4_hs_maybe_reset_failed();
+    if (g_qwen_ios_suspended) {
+        /* default path: commit + wait per layer, nothing parked on an event */
+    } else if (qwen4_hs_enabled() == 2 && !mm && n_tokens <= QWEN4_HS_MAX_T) {
         const int hs = qwen4_hs2_encode(mid, part, x, selected, table, gate_type, down_type, n_tokens, n_slots,
                 in_dim, ff_dim, shared_gate_offset, shared_up_offset, shared_down_offset,
                 shared_type, shared_down_type, pf_armed, &pf_next, pf_ids_tensor, pf_n);

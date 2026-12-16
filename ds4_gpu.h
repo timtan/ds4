@@ -245,6 +245,10 @@ void ds4_gpu_qwen_ios_set_decode_borrow(uint64_t bytes);
 /* qwen_ios (adaptive cap, any thread): pause lending the prefill reserve (a lent
  * reserve is released at the next layer 0) or allow it again. */
 void ds4_gpu_qwen_ios_pause_decode_borrow(int paused);
+/* qwen_ios (app lifecycle, any thread): 1 = leaving the foreground, leave no
+ * GPU work parked on host events; 0 = active again. */
+void ds4_gpu_qwen_ios_set_suspended(int on);
+int ds4_gpu_qwen_ios_suspended(void);
 /* Configured expert budget without cap / borrow (0 = no cache), and the bytes of
  * one budget unit (class-0 slot; 0 before the first expert load). */
 uint32_t ds4_gpu_qwen_ios_cache_budget(void);

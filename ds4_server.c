@@ -10352,6 +10352,19 @@ static bool job_cancelled(void *ud) {
     return cancelled;
 }
 
+/* qwen_ios (app lifecycle, ds4_server_app_state): 0 active, 1 inactive (the
+ * engine leaves no GPU work parked on host events), 2 background (finish the
+ * running generation at the next token as a normal stop, do not start jobs).
+ * Only the single-worker (non-batched) server honours 2. */
+static _Atomic int g_app_state;
+static _Atomic int g_worker_busy;
+static bool app_backgrounded(void) { return g_app_state >= 2; }
+
+/* Prefill polls this: a background stop interrupts it like a client cancel. */
+static bool job_cancelled_or_backgrounded(void *ud) {
+    return app_backgrounded() || job_cancelled(ud);
+}
+
 static void job_mark_cancelled(job *j) {
     if (!j) return;
     pthread_mutex_lock(&j->mu);
@@ -13902,7 +13915,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                          cold_store_len);
         kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
-        if (job_cancelled(j)) {
+        if (job_cancelled(j) || app_backgrounded()) {
+            /* the client sees the stream end without output (the app reports
+             * a background stop); the interrupted session is rebuilt next time */
+            if (app_backgrounded()) {
+                ds4_session_invalidate(slot->session);
+                server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s prefill stopped: app in background", ctx_span);
+            }
             request_live_state_clear(s, slot);
             trace_event(s, trace_id, "cancelled during prefill");
             return;
@@ -14070,7 +14089,7 @@ decode_again:
     int tbudget_forced_pos = 0;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
-    while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
+    while (!g_stop_requested && !job_cancelled(j) && !app_backgrounded() && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
@@ -14438,6 +14457,22 @@ decode_again:
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
         snprintf(err, sizeof(err), "shutdown requested");
+    }
+    /* qwen_ios: the app went to the background.  The text so far is the
+     * answer (finish "stop").  A decode step that failed because iOS refused
+     * the GPU work leaves the session unusable: drop it (the next request
+     * rebuilds it from the conversation). */
+    if (app_backgrounded() && !g_stop_requested) {
+        if (!strcmp(finish, "error")) {
+            ds4_session_invalidate(slot->session);
+            request_live_state_clear(s, slot);
+            server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s decode failed in background (%s): ending as stop, session dropped",
+                       ctx_span, err);
+            err[0] = '\0';
+        }
+        if (strcmp(finish, "tool_calls") != 0) finish = "stop";
+        stop_detail = "app in background";
+        server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s stopped after %d tokens: app in background", ctx_span, completion);
     }
 
     if (j->req.kind == REQ_CHAT && j->req.has_tools &&
@@ -14912,7 +14947,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     slot->running = j;
     pthread_mutex_unlock(&s->model_mu);
 
-    ds4_session_set_cancel(slot->session, job_cancelled, j);
+    ds4_session_set_cancel(slot->session, job_cancelled_or_backgrounded, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_session_set_cancel(slot->session, NULL, NULL);
 
@@ -15144,8 +15179,8 @@ static void qwen_ios_idle_cap_detach(void) {
 
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
-    while (!s->head && !s->stopping) {
-        if (g_qcap_server == s && ds4_gpu_qwen_ios_cap_pending()) {
+    while ((!s->head || app_backgrounded()) && !s->stopping) {
+        if (g_qcap_server == s && !g_app_state && ds4_gpu_qwen_ios_cap_pending()) {
             pthread_mutex_unlock(&s->mu);
             pthread_mutex_lock(&s->inference_mu);
             if (!ds4_gpu_qwen_ios_apply_pending_cap())
@@ -15154,7 +15189,7 @@ static job *dequeue(server *s) {
             pthread_mutex_lock(&s->mu);
             continue;
         }
-        if (g_qcap_server == s) {
+        if (g_qcap_server == s || app_backgrounded()) {
             struct timespec deadline;
             clock_gettime(CLOCK_REALTIME, &deadline);
             deadline.tv_sec += 1;
@@ -15180,6 +15215,13 @@ static void *worker_main(void *arg) {
     for (;;) {
         job *j = dequeue(s);
         if (!j) break;
+        g_worker_busy = 1;
+        /* pairs with ds4_server_app_state(2): store busy, then read the state */
+        while (app_backgrounded() && !s->stopping) {
+            g_worker_busy = 0;
+            usleep(20000);
+            g_worker_busy = 1;
+        }
         generate_job(s, &s->slots[0], j);
         job_complete(j);
         /* test hook (qwen_ios idle cap): DS4_QWEN_IOS_TEST_IDLE_CAPS="c1,c2,..." requests
@@ -15195,8 +15237,59 @@ static void *worker_main(void *arg) {
          * tiers read the slot's rendered-text cache and activity stamp. */
         slot_refresh_live_text(s, &s->slots[0]);
         s->slots[0].last_used = time(NULL);
+        g_worker_busy = 0;
     }
     return NULL;
+}
+
+void ds4_gpu_qwen_ios_set_suspended(int on) __attribute__((weak));
+
+/* test hook: DS4_TEST_APP_BG="<first_ms>,<bg_ms>[,<period_ms>]" simulates the
+ * app lifecycle from a thread: inactive + background <first_ms> after the first job starts
+ * (and every <period_ms> after that), active again <bg_ms> later. */
+int ds4_server_app_state(int state, int timeout_ms);
+static void *app_bg_test_thread(void *arg) {
+    (void)arg;
+    int first = 0, bg = 0, period = 0;
+    if (sscanf(getenv("DS4_TEST_APP_BG"), "%d,%d,%d", &first, &bg, &period) < 2) return NULL;
+    while (!g_worker_busy) usleep(5000);   /* counted from the first job */
+    usleep((useconds_t)first * 1000u);
+    for (;;) {
+        ds4_server_app_state(1, 0);
+        const double t0 = now_sec();
+        const int idle = ds4_server_app_state(2, 3000);
+        fprintf(stderr, "ds4-server: test app background: idle=%d after %.0f ms\n", idle, (now_sec() - t0) * 1e3);
+        usleep((useconds_t)bg * 1000u);
+        ds4_server_app_state(0, 0);
+        fprintf(stderr, "ds4-server: test app active again\n");
+        if (period <= 0) break;
+        usleep((useconds_t)period * 1000u);
+    }
+    return NULL;
+}
+
+/* qwen_ios (app lifecycle).  Called by the app from the main thread:
+ *   1  will resign active: the engine stops leaving GPU work parked on host
+ *      events (generation continues);
+ *   2  entered the background: the running generation ends at the next token
+ *      (finish "stop", text so far kept; a prefill is interrupted) and no new
+ *      job starts; waits up to timeout_ms for the worker to be idle;
+ *   0  active again: everything resumes.
+ * Returns 1 when the worker is idle (or state != 2), 0 on timeout. */
+int ds4_server_app_state(int state, int timeout_ms) {
+    if (state < 0 || state > 2) return 0;
+    g_app_state = state;
+    if (ds4_gpu_qwen_ios_set_suspended) ds4_gpu_qwen_ios_set_suspended(state != 0);
+    if (state == 0) {
+        qwen_ios_cap_notify();   /* wake the worker for queued jobs */
+        return 1;
+    }
+    if (state < 2) return 1;
+    for (int waited = 0; g_worker_busy; waited += 2) {
+        if (waited >= timeout_ms) return 0;
+        usleep(2000);
+    }
+    return 1;
 }
 
 static void *slot_worker_main(void *arg) {
@@ -16269,6 +16362,10 @@ int main(int argc, char **argv) {
     /* before the worker starts: it reads g_qcap_server without a lock (set
      * here, cleared in server_close_resources after the worker is joined) */
     qwen_ios_idle_cap_attach(&s);
+    if (getenv("DS4_TEST_APP_BG")) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, app_bg_test_thread, NULL) == 0) pthread_detach(t);
+    }
     pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;
     bool decode_thread_started = false;
