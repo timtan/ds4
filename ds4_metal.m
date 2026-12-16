@@ -55816,6 +55816,18 @@ int ds4_gpu_qwen_ios_suspended(void) {
     return g_qwen_ios_suspended;
 }
 
+/* qwen_ios (background KV save): wait for every command buffer already
+ * committed, without committing one (iOS refuses GPU work from the
+ * background; ds4_gpu_synchronize would commit an empty one).  Afterwards
+ * the shared buffers hold the finished results.  0 when an open batch still
+ * has encoded work (it would need a commit) or a buffer failed.  Called with
+ * the inference thread idle. */
+int ds4_gpu_qwen_ios_quiesce_host(void) {
+    if (!g_initialized) return 1;
+    if (g_batch_cb && g_batch_has_work) return 0;
+    return ds4_gpu_wait_pending_command_buffers("background quiesce");
+}
+
 /* qwen_ios patch (G4).  Any thread: request a cap (in experts) on the
  * streaming expert cache; UINT32_MAX lifts it.  Applied by the inference
  * thread at the next layer-0 MoE: wait for the GPU, drop every cached expert,

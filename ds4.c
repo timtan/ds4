@@ -57,6 +57,12 @@ int proc_pid_rusage(int pid, int flavor, void **buffer);
  * ds4_metal.m; these weak no-ops keep CPU / CUDA builds linking. */
 __attribute__((weak)) void ds4_rl_mark(int kind, int layer) { (void)kind; (void)layer; }
 __attribute__((weak)) void ds4_rl_set_layer(int layer) { (void)layer; }
+
+/* qwen_ios (background KV save): set on the thread that writes the snapshot
+ * while the app is in the background (see ds4_qwen_ios_host_only_save). */
+static _Thread_local int g_qwen_ios_host_only_save;
+void ds4_qwen_ios_host_only_save(int on) { g_qwen_ios_host_only_save = on != 0; }
+
 #include "ds4.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
@@ -67180,7 +67186,19 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
         payload_set_err(err, errlen, "Qwen3.8 snapshot requires sync or eval after rewind");
         return 1;
     }
-    if (ds4_gpu_synchronize() == 0) {
+    /* qwen_ios: a background save (ds4_qwen_ios_host_only_save on this
+     * thread) must not submit GPU work; it only waits for what is already
+     * committed.
+     * DS4_TEST_QWEN_IOS_BG_SAVE_SUBMIT=1 (known-bad control) synchronizes
+     * the ordinary way, which iOS (or DS4_TEST_QWEN_IOS_BG_FAIL) refuses. */
+    int synced;
+#ifdef DS4_HAS_QWEN4_METAL
+    if (g_qwen_ios_host_only_save && !getenv("DS4_TEST_QWEN_IOS_BG_SAVE_SUBMIT"))
+        synced = ds4_gpu_qwen_ios_quiesce_host();
+    else
+#endif
+        synced = ds4_gpu_synchronize();
+    if (synced == 0) {
         payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 snapshot");
         return 1;
     }

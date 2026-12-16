@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -691,6 +692,37 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     free(superseded);
 }
 
+/* qwen_ios: a store write goes to "<sha>.kv.tmp.<pid>" and is renamed when
+ * complete, so a process killed mid-write (iOS terminating a suspended app
+ * during a background save) never leaves a partial .kv, only this temp file.
+ * It is not a .kv, so the budget never sees it: remove the ones whose writer
+ * is gone. */
+static void kv_cache_remove_stale_tmp(ds4_kvstore *kc) {
+    DIR *d = opendir(kc->dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *t = strstr(de->d_name, ".kv.tmp.");
+        char sha[41];
+        char name[44];
+        if (!t || t - de->d_name != 40) continue;
+        memcpy(name, de->d_name, 43);
+        name[43] = '\0';
+        if (!ds4_kvstore_sha_hex_name(name, sha)) continue;
+        char *end = NULL;
+        const long pid = strtol(t + 8, &end, 10);
+        if (!end || *end || pid <= 0) continue;
+        /* another process (Mac: several servers may share a dir) still writing */
+        if (pid != (long)getpid() && (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) continue;
+        char *path = ds4_kvstore_path_join(kc->dir, de->d_name);
+        if (unlink(path) == 0)
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache removed unfinished write %s", kv_log_name(kc), de->d_name);
+        free(path);
+    }
+    closedir(d);
+}
+
 bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
                       bool reject_different_quant, ds4_kvstore_options opt,
                       const char *log_name,
@@ -713,6 +745,7 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     kc->budget_bytes = budget_mb * 1024ull * 1024ull;
     kc->reject_different_quant = reject_different_quant;
     kc->opt = opt;
+    kv_cache_remove_stale_tmp(kc);
     ds4_kvstore_evict(kc, NULL, 0, NULL);
     kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
             "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
@@ -1091,6 +1124,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                      quant_bits, ds4_session_ctx(session))) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
         memcpy(kc->protect_sha, sha, sizeof(kc->protect_sha));
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache already stored tokens=%d reason=%s (payload not rewritten)",
+                kv_log_name(kc), store_tokens.len, reason);
         free(text);
         free(path);
         ds4_tokens_free(&store_tokens);

@@ -670,6 +670,10 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
                                      FILE *fp, char *err, size_t errlen);
 void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+/* qwen_ios (app in the background, inference idle): while on, Qwen snapshots
+ * written by this thread wait for committed GPU work without submitting any
+ * (iOS refuses background GPU work).  Metal only; elsewhere a no-op. */
+void ds4_qwen_ios_host_only_save(int on);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);

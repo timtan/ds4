@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -10360,14 +10361,20 @@ static _Atomic int g_app_state;
 static pthread_mutex_t g_app_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_app_cv = PTHREAD_COND_INITIALIZER;
 static int g_worker_busy;   /* guarded by g_app_mu: a dequeued job or idle engine work is running */
+/* ds4_server_app_persist_kv holds the engine (written under g_app_mu): no job
+ * starts, even when the app is active again before the save ends */
+static _Atomic int g_app_saving;
+static server *g_app_server;   /* guarded by g_app_mu: the single-worker server */
 static bool app_backgrounded(void) { return g_app_state >= 2; }
+/* the worker may not claim the engine (dequeue polls instead of sleeping) */
+static bool app_engine_held(void) { return app_backgrounded() || g_app_saving; }
 
 /* The worker claims the engine: refused (0) while the app is in the
  * background.  The state is read and busy set under one lock, so
  * ds4_server_app_state(2) either sees busy or is seen here. */
 static bool worker_claim(void) {
     pthread_mutex_lock(&g_app_mu);
-    const bool ok = g_app_state < 2;
+    const bool ok = g_app_state < 2 && !g_app_saving;
     if (ok) g_worker_busy = 1;
     pthread_mutex_unlock(&g_app_mu);
     return ok;
@@ -11450,11 +11457,11 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                            NULL, 0, NULL);
 }
 
-static void kv_cache_store_current(server *s, server_slot *slot,
+static bool kv_cache_store_current(server *s, server_slot *slot,
                                    const char *reason) {
-    if (!s || !slot) return;
+    if (!s || !slot) return false;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
-    if (!tokens) return;
+    if (!tokens) return false;
 
     char *visible_text = NULL;
     uint8_t visible_ext = 0;
@@ -11485,13 +11492,15 @@ static void kv_cache_store_current(server *s, server_slot *slot,
      * key that payload by the visible protocol transcript, not by rendering the
      * hidden sampled tokens.  On load, DS4 restores the hidden KV payload and
      * tokenizes only the visible suffix that follows this key. */
+    bool ok;
     if (visible_text) {
-        kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
-                                        visible_text, visible_ext, visible_key);
+        ok = kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
+                                             visible_text, visible_ext, visible_key);
         free(visible_text);
     } else {
-        kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
+        ok = kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
     }
+    return ok;
 }
 
 #ifdef DS4_SERVER_TEST
@@ -15242,7 +15251,7 @@ static job *dequeue(server *s) {
             pthread_mutex_lock(&s->mu);
             continue;
         }
-        if (g_qcap_server == s || app_backgrounded()) {
+        if (g_qcap_server == s || app_engine_held()) {
             struct timespec deadline;
             clock_gettime(CLOCK_REALTIME, &deadline);
             deadline.tv_sec += 1;
@@ -15293,12 +15302,44 @@ void ds4_gpu_qwen_ios_set_suspended(int on) __attribute__((weak));
 
 /* test hook: DS4_TEST_APP_BG="<first_ms>,<bg_ms>[,<period_ms>]" simulates the
  * app lifecycle from a thread: inactive + background <first_ms> after the first job starts
- * (and every <period_ms> after that), active again <bg_ms> later. */
+ * (and every <period_ms> after that), active again <bg_ms> later.
+ * DS4_TEST_APP_BG="sig,<bg_ms>": the same cycle each time the process gets
+ * SIGUSR1 (a test drives it, e.g. background -> kill -9 while still in the
+ * background, as iOS terminating a suspended app).  Like the app
+ * (QwenEngine.m), an idle engine then persists the live KV
+ * (ds4_server_app_persist_kv). */
 int ds4_server_app_state(int state, int timeout_ms);
+int ds4_server_app_persist_kv(void);
+static volatile sig_atomic_t g_app_bg_test_signal;
+static void app_bg_test_on_signal(int sig) { (void)sig; g_app_bg_test_signal = 1; }
+static void app_bg_test_cycle(int bg_ms) {
+    ds4_server_app_state(1, 0);
+    const double t0 = now_sec();
+    const int idle = ds4_server_app_state(2, 10000);
+    fprintf(stderr, "ds4-server: test app background: idle=%d after %.0f ms\n", idle, (now_sec() - t0) * 1e3);
+    if (idle) {
+        const int saved = ds4_server_app_persist_kv();
+        fprintf(stderr, "ds4-server: test app background: persist=%d after %.0f ms\n", saved, (now_sec() - t0) * 1e3);
+    }
+    usleep((useconds_t)bg_ms * 1000u);
+    ds4_server_app_state(0, 0);
+    fprintf(stderr, "ds4-server: test app active again\n");
+}
 static void *app_bg_test_thread(void *arg) {
     (void)arg;
     int first = 0, bg = 0, period = 0;
-    if (sscanf(getenv("DS4_TEST_APP_BG"), "%d,%d,%d", &first, &bg, &period) < 2) return NULL;
+    const char *spec = getenv("DS4_TEST_APP_BG");
+    if (!strncmp(spec, "sig,", 4)) {
+        bg = atoi(spec + 4);
+        for (;;) {
+            if (g_app_bg_test_signal) {
+                g_app_bg_test_signal = 0;
+                app_bg_test_cycle(bg);
+            }
+            usleep(10000);
+        }
+    }
+    if (sscanf(spec, "%d,%d,%d", &first, &bg, &period) < 2) return NULL;
     for (;;) {   /* counted from the first job */
         pthread_mutex_lock(&g_app_mu);
         const int busy = g_worker_busy;
@@ -15308,13 +15349,7 @@ static void *app_bg_test_thread(void *arg) {
     }
     usleep((useconds_t)first * 1000u);
     for (;;) {
-        ds4_server_app_state(1, 0);
-        const double t0 = now_sec();
-        const int idle = ds4_server_app_state(2, 3000);
-        fprintf(stderr, "ds4-server: test app background: idle=%d after %.0f ms\n", idle, (now_sec() - t0) * 1e3);
-        usleep((useconds_t)bg * 1000u);
-        ds4_server_app_state(0, 0);
-        fprintf(stderr, "ds4-server: test app active again\n");
+        app_bg_test_cycle(bg);
         if (period <= 0) break;
         usleep((useconds_t)period * 1000u);
     }
@@ -15353,6 +15388,70 @@ int ds4_server_app_state(int state, int timeout_ms) {
     pthread_mutex_unlock(&g_app_mu);
     if (state == 0) qwen_ios_cap_notify();   /* wake the worker for queued jobs */
     return idle;
+}
+
+/* qwen_ios (app lifecycle).  Called by the app, off the main thread, after
+ * ds4_server_app_state(2, ...) reported the worker idle: write the live
+ * conversation's KV to the --kv-disk-dir store, the same checkpoint (file,
+ * key, reason "evict") a conversation switch writes, so that a process iOS
+ * terminates while suspended continues from disk instead of re-prefilling.
+ * An unchanged checkpoint already in the store is not rewritten.  No GPU
+ * work is submitted (the snapshot waits for committed command buffers and
+ * reads the shared buffers).  The engine stays held until the save ends,
+ * also if the app becomes active meanwhile.  A paged (E4) session is
+ * written in full (the payload carries every KV row, read back from the
+ * layer files); a checkpoint over the store's per-entry cap is skipped
+ * (logged) and that conversation re-prefills.  The file is written to a
+ * temp name and renamed, so a kill mid-save leaves no partial entry.
+ * DS4_QWEN_IOS_BG_KV_SAVE=0 disables it (known-bad control).
+ * Returns 1 stored (or already stored), 0 nothing stored (no store, too few
+ * tokens, a session with images, staging failed: logged), -1 not allowed
+ * now (app not in the background, worker busy, batched server). */
+int ds4_server_app_persist_kv(void) {
+    pthread_mutex_lock(&g_app_mu);
+    server *s = g_app_server;
+    if (!s || g_app_state != 2 || g_worker_busy || g_app_saving) {
+        pthread_mutex_unlock(&g_app_mu);
+        return -1;
+    }
+    g_app_saving = 1;
+    pthread_mutex_unlock(&g_app_mu);
+
+    const double t0 = now_sec();
+    server_slot *slot = &s->slots[0];
+    const ds4_tokens *tokens = ds4_session_tokens(slot->session);
+    const int n = tokens ? tokens->len : 0;
+    const char *off = getenv("DS4_QWEN_IOS_BG_KV_SAVE");
+    int rc = 0;
+    const char *what = "stored";
+    if (off && !strcmp(off, "0")) what = "disabled";
+    else if (!s->kv.enabled) what = "no-store";
+    else if (n < s->kv.opt.min_tokens) what = "too-short";
+    else {
+        ds4_qwen_ios_host_only_save(1);
+        rc = kv_cache_store_current(s, slot, "evict") ? 1 : 0;
+        ds4_qwen_ios_host_only_save(0);
+        if (!rc) what = "not-stored";
+    }
+    server_log(DS4_LOG_KVCACHE, "ds4-server: app background kv save: %s tokens=%d in %.0f ms",
+               what, n, (now_sec() - t0) * 1e3);
+
+    pthread_mutex_lock(&g_app_mu);
+    g_app_saving = 0;
+    pthread_cond_broadcast(&g_app_cv);
+    pthread_mutex_unlock(&g_app_mu);
+    pthread_mutex_lock(&s->mu);   /* a job queued meanwhile */
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+    return rc;
+}
+
+/* Before the server goes away: no more background saves (waits for one). */
+static void app_persist_detach(void) {
+    pthread_mutex_lock(&g_app_mu);
+    g_app_server = NULL;
+    while (g_app_saving) pthread_cond_wait(&g_app_cv, &g_app_mu);
+    pthread_mutex_unlock(&g_app_mu);
 }
 
 static void *slot_worker_main(void *arg) {
@@ -15901,7 +16000,9 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
                    (caches * (double)session_count + (double)m.scratch_bytes) / gib);
     }
 }
+static void app_persist_detach(void);
 static void server_close_resources(server *s) {
+    app_persist_detach();          /* a background KV save uses s->kv and the session */
     qwen_ios_idle_cap_detach();   /* no engine wake-ups into s->mu / s->cv once they are destroyed */
     if (s->trace) {
         fclose(s->trace);
@@ -16425,7 +16526,13 @@ int main(int argc, char **argv) {
     /* before the worker starts: it reads g_qcap_server without a lock (set
      * here, cleared in server_close_resources after the worker is joined) */
     qwen_ios_idle_cap_attach(&s);
+    if (!s.batched_mode) {
+        pthread_mutex_lock(&g_app_mu);
+        g_app_server = &s;
+        pthread_mutex_unlock(&g_app_mu);
+    }
     if (getenv("DS4_TEST_APP_BG")) {
+        if (!strncmp(getenv("DS4_TEST_APP_BG"), "sig,", 4)) signal(SIGUSR1, app_bg_test_on_signal);
         pthread_t t;
         if (pthread_create(&t, NULL, app_bg_test_thread, NULL) == 0) pthread_detach(t);
     }
@@ -16532,6 +16639,7 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&s.mu);
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
+    app_persist_detach();
 
     for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
         server_slot *slot = &s.slots[i];
@@ -22596,6 +22704,45 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
     rmdir(dir);
 }
 
+/* qwen_ios: opening the store removes the temp file of a write whose process
+ * died (iOS killed the app mid background save), keeps one whose writer is
+ * alive, and never touches other files. */
+static void test_kv_cache_open_removes_dead_writer_tmp(void) {
+    char tmpl[] = "/tmp/ds4-kv-stale-tmp-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    TEST_ASSERT(child > 0);
+    waitpid(child, NULL, 0);   /* reaped: its pid names a dead writer */
+    const char *sha = "3333333333333333333333333333333333333333";
+    char dead[96], live[96], other[96];
+    snprintf(dead, sizeof(dead), "%s.kv.tmp.%ld", sha, (long)child);
+    snprintf(live, sizeof(live), "%s.kv.tmp.%ld", sha, (long)getppid());
+    snprintf(other, sizeof(other), "%s.kv.tmpx.%ld", sha, (long)child);
+    char *dead_path = path_join(dir, dead);
+    char *live_path = path_join(dir, live);
+    char *other_path = path_join(dir, other);
+    const char *paths[] = {dead_path, live_path, other_path};
+    for (int i = 0; i < 3; i++) {
+        FILE *fp = fopen(paths[i], "wb");
+        TEST_ASSERT(fp != NULL);
+        if (fp) { fputs("partial", fp); fclose(fp); }
+    }
+    kv_disk_cache kc = {0};
+    TEST_ASSERT(kv_cache_open(&kc, dir, 64, false, kv_cache_default_options()));
+    TEST_ASSERT(access(dead_path, F_OK) != 0);
+    TEST_ASSERT(access(live_path, F_OK) == 0);
+    TEST_ASSERT(access(other_path, F_OK) == 0);
+    kv_cache_close(&kc);
+    for (int i = 0; i < 3; i++) unlink(paths[i]);
+    free(dead_path);
+    free(live_path);
+    free(other_path);
+    rmdir(dir);
+}
+
 static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
     char tmpl[] = "/tmp/ds4-kv-prefix-ctx-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23664,6 +23811,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
+    test_kv_cache_open_removes_dead_writer_tmp();
     test_kv_cache_eviction_lru_beats_old_hits();
     test_kv_cache_eviction_never_evicts_last_stored();
     test_kv_cache_max_entry_is_quarter_budget();

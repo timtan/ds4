@@ -249,6 +249,9 @@ void ds4_gpu_qwen_ios_pause_decode_borrow(int paused);
  * GPU work parked on host events; 0 = active again. */
 void ds4_gpu_qwen_ios_set_suspended(int on);
 int ds4_gpu_qwen_ios_suspended(void);
+/* qwen_ios (background KV save, inference thread idle): wait for committed
+ * command buffers without committing any; 1 = the GPU is idle. */
+int ds4_gpu_qwen_ios_quiesce_host(void);
 /* Configured expert budget without cap / borrow (0 = no cache), and the bytes of
  * one budget unit (class-0 slot; 0 before the first expert load). */
 uint32_t ds4_gpu_qwen_ios_cache_budget(void);
