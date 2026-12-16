@@ -45,6 +45,10 @@
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_listen_fd = -1;
+/* qwen_ios (in-process model switch, ds4_server_request_stop): skip the
+ * shutdown KV persist; where the accept loop listens, to wake it. */
+static volatile sig_atomic_t g_skip_shutdown_persist = 0;
+static volatile int g_listen_port = 0;
 
 #define DS4_SERVER_IO_TIMEOUT_SEC 10
 #define DS4_SERVER_SEND_STALL_TIMEOUT_MS 2000
@@ -16347,8 +16351,35 @@ static void server_request_decode_stop(server *s) {
     pthread_mutex_unlock(&s->model_mu);
 }
 
+/* qwen_ios: stop a server running in this process (the app runs main() on a
+ * thread and restarts it to switch models).  Same path as SIGTERM: the accept
+ * loop ends, requests drain, resources (engine included) are released and
+ * main() returns.  persist_kv=0 skips the shutdown KV store (a model switch:
+ * the next model cannot use it).  Returns -1 if no server is listening. */
+int ds4_server_request_stop(int persist_kv) {
+    const int port = g_listen_port;
+    g_skip_shutdown_persist = persist_kv ? 0 : 1;
+    g_stop_requested = 1;
+    if (g_listen_fd < 0 || port <= 0) return -1;
+    /* wake accept(): a connection it closes at once */
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        (void)connect(fd, (struct sockaddr *)&a, sizeof(a));
+        close(fd);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    g_stop_requested = 0;          /* qwen_ios: main() can run again in-process */
+    g_skip_shutdown_persist = 0;
+    g_listen_port = 0;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = stop_signal_handler;
@@ -16594,6 +16625,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_listen_fd = lfd;
+    g_listen_port = cfg.port;
     server_log(DS4_LOG_DEFAULT, "ds4-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {
@@ -16649,7 +16681,9 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&s.mu);
     app_persist_detach();
 
-    for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
+    if (g_skip_shutdown_persist && s.kv.enabled)
+        server_log(DS4_LOG_KVCACHE, "ds4-server: shutdown KV persist skipped (in-process stop without persist)");
+    for (int i = 0; s.kv.enabled && !g_skip_shutdown_persist && i < s.slot_count; i++) {
         server_slot *slot = &s.slots[i];
         const ds4_tokens *tokens = ds4_session_tokens(slot->session);
         if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
