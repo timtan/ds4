@@ -2823,7 +2823,7 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 static uint8_t *g_model_va;
 static uint64_t g_model_va_size;
 static bool g_model_va_in_use;
-static bool g_model_open_main;   /* set around the engine's main model_open */
+static _Thread_local bool g_model_open_main;   /* set around the engine's main model_open (this thread only) */
 
 static uint64_t model_va_reserve_bytes(void) {
     const char *v = getenv("DS4_MODEL_VA_RESERVE_MB");
@@ -2870,7 +2870,13 @@ static void *model_map_reserved(int fd, uint64_t file_size, int flags, const cha
         fprintf(stderr, "ds4: model address-space reservation %.2f GiB at %p\n", (double)size / 1073741824.0, r);
     }
     void *map = mmap(g_model_va, (size_t)file_size, PROT_READ, flags | MAP_FIXED, fd, 0);
-    if (map == MAP_FAILED) return MAP_FAILED;
+    if (map == MAP_FAILED) {
+        /* keep the hole (best effort) and let the caller map normally */
+        fprintf(stderr, "ds4: mapping %s into the address-space reservation failed (%s); mapping it normally\n",
+                path, strerror(errno));
+        (void)mmap(g_model_va, (size_t)g_model_va_size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        return NULL;
+    }
     g_model_va_in_use = true;
     return map;
 }
@@ -3313,7 +3319,7 @@ static bool model_open(ds4_model *m, const char *path, bool metal_mapping,
      */
     const int mmap_flags = metal_mapping ? MAP_SHARED : MAP_PRIVATE;
     void *map = main_model ? model_map_reserved(fd, (uint64_t)st.st_size, mmap_flags, path) : NULL;
-    const bool reserved = map && map != MAP_FAILED;
+    const bool reserved = map != NULL;
     if (!map) map = mmap(NULL, (size_t)st.st_size, PROT_READ, mmap_flags, fd, 0);
     if (map == MAP_FAILED) {
         if (!main_model) ds4_die_errno("cannot mmap model", path);
