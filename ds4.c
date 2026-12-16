@@ -3240,6 +3240,63 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
     if (!metal_mapping && prefetch_cpu) model_prefetch_cpu_mapping(m);
 }
 
+/* qwen_ios: model identity for KV checkpoints (ds4_engine_model_fingerprint).
+ * Two 64-bit multiply-rotate lanes over 8-byte words: not cryptographic, only
+ * a guard against loading a checkpoint written by a different model file. */
+#define DS4_MODEL_FP_SAMPLES 64u
+#define DS4_MODEL_FP_SAMPLE_BYTES 4096u
+
+static inline uint64_t model_fp_rotl(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static void model_fp_word(uint64_t h[2], uint64_t w) {
+    h[0] = model_fp_rotl(h[0] ^ (w * 0x9E3779B97F4A7C15ull), 31) * 0xBF58476D1CE4E5B9ull;
+    h[1] = model_fp_rotl(h[1] ^ (w * 0xC2B2AE3D27D4EB4Full), 29) * 0x94D049BB133111EBull;
+}
+
+static void model_fp_update(uint64_t h[2], const void *ptr, uint64_t len) {
+    const uint8_t *p = ptr;
+    model_fp_word(h, len);
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        model_fp_word(h, w);
+        p += 8;
+        len -= 8;
+    }
+    if (len) {
+        uint64_t w = 0;
+        memcpy(&w, p, (size_t)len);
+        model_fp_word(h, w ^ (0xA5ull << 56));
+    }
+}
+
+static uint64_t model_fp_finish64(uint64_t x) {
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x;
+}
+
+/* Fold one opened GGUF into the identity: file size, the directory bytes
+ * [0, tensor_data_pos) and DS4_MODEL_FP_SAMPLES evenly spaced 4 KiB samples
+ * of the addressable tensor data (all read through the existing mapping). */
+static void model_fp_fold(uint64_t h[2], const ds4_model *m, double *dir_mib) {
+    if (!m->map) return;
+    model_fp_word(h, m->file_size);
+    const uint64_t dir_end = m->tensor_data_pos < m->size ? m->tensor_data_pos : m->size;
+    model_fp_update(h, m->map, dir_end);
+    if (dir_mib) *dir_mib += (double)dir_end / 1048576.0;
+    if (m->size > dir_end + DS4_MODEL_FP_SAMPLE_BYTES) {
+        const uint64_t span = m->size - dir_end - DS4_MODEL_FP_SAMPLE_BYTES;
+        for (uint64_t i = 0; i < DS4_MODEL_FP_SAMPLES; i++) {
+            const uint64_t off = dir_end + span / (DS4_MODEL_FP_SAMPLES - 1) * i;
+            model_fp_update(h, m->map + off, DS4_MODEL_FP_SAMPLE_BYTES);
+        }
+    }
+}
+
 static void print_size(uint64_t bytes) {
     const double gib = 1024.0 * 1024.0 * 1024.0;
     printf("%.2f GiB", (double)bytes / gib);
@@ -44985,6 +45042,7 @@ typedef enum {
 
 struct ds4_engine {
     char *model_path;
+    uint64_t model_fp_lane[2];   /* qwen_ios: ds4_engine_model_fingerprint */
     uint64_t ds41_session_bytes;
     uint64_t qwen4_session_bytes;
     ds4_model model;
@@ -75573,6 +75631,36 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
+static void engine_model_fp_fold(ds4_engine *e, const ds4_model *m, const char *what) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (e->model_fp_lane[0] == 0 && e->model_fp_lane[1] == 0) {
+        e->model_fp_lane[0] = 0x6473342d6b766964ull;   /* "ds4-kvid" */
+        e->model_fp_lane[1] = 0x6d6f64656c2d6670ull;   /* "model-fp" */
+    }
+    double dir_mib = 0.0;
+    model_fp_fold(e->model_fp_lane, m, &dir_mib);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    uint8_t fp[DS4_MODEL_FP_BYTES];
+    ds4_engine_model_fingerprint(e, fp);
+    char hex[2 * DS4_MODEL_FP_BYTES + 1];
+    for (int i = 0; i < DS4_MODEL_FP_BYTES; i++) snprintf(hex + 2 * i, 3, "%02x", fp[i]);
+    ds4_log(stderr, DS4_LOG_DEFAULT,
+            "ds4: model identity %s after %s (size %llu, GGUF directory %.2f MiB + %u x %u B samples, %.1f ms)\n",
+            hex, what, (unsigned long long)m->file_size, dir_mib,
+            DS4_MODEL_FP_SAMPLES, DS4_MODEL_FP_SAMPLE_BYTES,
+            (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6);
+}
+
+void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]) {
+    const uint64_t a = e ? model_fp_finish64(e->model_fp_lane[0] ^ model_fp_rotl(e->model_fp_lane[1], 17)) : 0;
+    const uint64_t b = e ? model_fp_finish64(e->model_fp_lane[1] + a) : 0;
+    for (int i = 0; i < 8; i++) {
+        out[i] = (uint8_t)(a >> (8 * i));
+        out[8 + i] = (uint8_t)(b >> (8 * i));
+    }
+}
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return ds4_engine_open_internal(out, opt, NULL);
 }
@@ -75719,6 +75807,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    engine_model_fp_fold(e, &e->model, "model");
     if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
                         "The split model reads n-grams from disk by default.\n");
@@ -76317,6 +76406,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         model_open(&e->mtp_model, opt->mtp_path, graph_backend, true);
+        engine_model_fp_fold(e, &e->mtp_model, "mtp model");
         ds4_dspark_summary dspark = {0};
         e->support_kind =
             support_model_detect(&e->mtp_model, &e->support_stages, &dspark);

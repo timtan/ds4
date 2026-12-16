@@ -319,6 +319,14 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
  * KV files with the previously-zero reserved byte remain Flash-compatible;
  * Pro and later shapes must use nonzero ids. */
 int ds4_engine_model_id(ds4_engine *e);
+/* qwen_ios: identity of the loaded model file(s), for KV checkpoint
+ * compatibility.  ds4_engine_model_id() names only the architecture, so two
+ * quantizations of one architecture (same routed bits) share it; this one is
+ * a 128-bit hash of the file size, the whole GGUF directory (metadata + tensor
+ * names / shapes / types / offsets) and fixed samples of tensor data, plus the
+ * same for a separate --mtp-model file.  Computed once at load. */
+#define DS4_MODEL_FP_BYTES 16
+void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);

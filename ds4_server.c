@@ -11242,7 +11242,7 @@ static void kv_fill_header(uint8_t h[KV_CACHE_FIXED_HEADER], uint8_t quant_bits,
                            uint32_t tokens, uint32_t hits, uint32_t ctx_size,
                            uint64_t created_at, uint64_t last_used,
                            uint64_t payload_bytes) {
-    ds4_kvstore_fill_header(h, 0, quant_bits, reason, ext_flags, tokens, hits,
+    ds4_kvstore_fill_header(h, 0, quant_bits, NULL, reason, ext_flags, tokens, hits,
                             ctx_size, created_at, last_used, payload_bytes);
 }
 #endif
@@ -11283,7 +11283,8 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
         uint32_t text_bytes = 0;
         bool ok = kv_read_header(fp, &hdr, &text_bytes);
         uint64_t skip = (uint64_t)text_bytes + hdr.payload_bytes;
-        if (ok && hdr.model_id == model_id && (hdr.ext_flags & KV_EXT_TOOL_MAP) &&
+        if (ok && hdr.model_id == model_id && ds4_kvstore_entry_model_ok(&s->kv, &hdr) &&
+            (hdr.ext_flags & KV_EXT_TOOL_MAP) &&
             skip <= (uint64_t)INT64_MAX &&
             fseeko(fp, (off_t)skip, SEEK_CUR) == 0)
         {
@@ -16498,6 +16499,9 @@ int main(int argc, char **argv) {
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
+        /* qwen_ios: checkpoints are keyed to this model file, not only to
+         * the architecture id + routed quant bits. */
+        ds4_kvstore_bind_model(&s.kv, engine);
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
@@ -22202,8 +22206,9 @@ static void test_kv_cache_file_size_must_fit_budget(void) {
     kv_disk_cache kc = {0};
     kc.budget_bytes = 1100;
 
-    TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 930, 0, NULL, NULL));
-    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 938, 0, NULL, NULL));
+    /* 64-byte KVC v2 header (+16 for the model identity) + 4 + text + payload */
+    TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 914, 0, NULL, NULL));
+    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 922, 0, NULL, NULL));
     TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 900, 40, NULL, NULL));
     TEST_ASSERT(!kv_cache_file_size_fits(&kc, UINT64_MAX, 1, 0, NULL, NULL));
 
@@ -22260,7 +22265,7 @@ static void test_kv_text_stub_file_model(const char *dir, const char *text,
     }
 
     uint8_t h[KV_CACHE_FIXED_HEADER];
-    ds4_kvstore_fill_header(h, model_id, 2, reason, 0, tokens, 0,
+    ds4_kvstore_fill_header(h, model_id, 2, NULL, reason, 0, tokens, 0,
                             32768, 100, 100, payload_bytes);
     uint8_t text_len[4];
     le_put32(text_len, (uint32_t)strlen(text));
@@ -22349,6 +22354,83 @@ static void test_kv_cache_lookup_rejects_wrong_model(void) {
     char *path = path_join(dir, name);
     unlink(path);
     free(path);
+    rmdir(dir);
+}
+
+/* qwen_ios: same architecture id + quant bits, another model file -> miss;
+ * KVC v1 (no identity) -> never loaded, still budgeted and evicted first. */
+static void test_kv_write_fp_file(const char *dir, const char *text, const uint8_t *fp,
+                                  int version, uint64_t last_used) {
+    char sha[41];
+    sha1_bytes_hex(text, strlen(text), sha);
+    char name[44];
+    snprintf(name, sizeof(name), "%.40s.kv", sha);
+    char *path = path_join(dir, name);
+    FILE *f = fopen(path, "wb");
+    TEST_ASSERT(f != NULL);
+    if (!f) { free(path); return; }
+    uint8_t h[KV_CACHE_FIXED_HEADER];
+    ds4_kvstore_fill_header(h, 0, 2, fp, KV_REASON_COLD, 0, 512, 0, 32768,
+                            last_used, last_used, 0);
+    size_t hb = sizeof(h);
+    if (version == 1) { h[3] = 1; hb = DS4_KVSTORE_V1_FIXED_HEADER; }
+    uint8_t tl[4];
+    le_put32(tl, (uint32_t)strlen(text));
+    TEST_ASSERT(fwrite(h, 1, hb, f) == hb);
+    TEST_ASSERT(fwrite(tl, 1, 4, f) == 4);
+    TEST_ASSERT(fwrite(text, 1, strlen(text), f) == strlen(text));
+    TEST_ASSERT(fclose(f) == 0);
+    free(path);
+}
+
+static void test_kv_cache_model_identity(void) {
+    char tmpl[] = "/tmp/ds4-kv-model-fp-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    uint8_t fa[DS4_MODEL_FP_BYTES], fb[DS4_MODEL_FP_BYTES];
+    memset(fa, 0xA1, sizeof(fa));
+    memset(fb, 0xA1, sizeof(fb));
+    fb[15] = 0xB2;   /* one byte apart */
+    test_kv_write_fp_file(dir, "model A rendered prefix", fa, 2, 200);
+    test_kv_write_fp_file(dir, "legacy rendered prefix", fa, 1, 300);
+
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    memcpy(kc.model_fp, fa, sizeof(fa));
+    int idx = ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768);
+    TEST_ASSERT(idx >= 0);
+    TEST_ASSERT(kc.len == 2);   /* the v1 file is listed (budget) ... */
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);  /* ... never loaded */
+
+    memcpy(kc.model_fp, fb, sizeof(fb));
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768) < 0);
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);
+    setenv("DS4_TEST_KV_IGNORE_MODEL_ID", "1", 1);   /* known-bad control */
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768) >= 0);
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);
+    unsetenv("DS4_TEST_KV_IGNORE_MODEL_ID");
+
+    /* the v1 file is the first victim even though it is the newest */
+    uint64_t total = 0;
+    for (int i = 0; i < kc.len; i++) total += kc.entry[i].file_size;
+    kc.budget_bytes = total - 1;
+    ds4_kvstore_evict(&kc, NULL, 0, NULL);
+    TEST_ASSERT(kc.len == 1 && !kc.entry[0].legacy);
+
+    kv_cache_close(&kc);
+    const char *texts[] = {"model A rendered prefix", "legacy rendered prefix"};
+    for (int i = 0; i < 2; i++) {
+        char sha[41];
+        sha1_bytes_hex(texts[i], strlen(texts[i]), sha);
+        char name[44];
+        snprintf(name, sizeof(name), "%.40s.kv", sha);
+        char *path = path_join(dir, name);
+        unlink(path);
+        free(path);
+    }
     rmdir(dir);
 }
 
@@ -23810,6 +23892,7 @@ static void ds4_server_unit_tests_run(void) {
     test_sha1_bytes_hex_matches_known_vector();
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
+    test_kv_cache_model_identity();
     test_kv_cache_lookup_rejects_stale_payload_abi();
     test_kv_cache_eviction_values_fresh_snapshots();
     test_kv_cache_eviction_prefers_anchor_reason();
