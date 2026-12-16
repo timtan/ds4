@@ -15431,7 +15431,9 @@ int ds4_server_app_persist_kv(void) {
     else if (n < s->kv.opt.min_tokens) what = "too-short";
     else {
         ds4_qwen_ios_host_only_save(1);
+        ds4_kvstore_set_durable_writes(1);   /* the app may be killed right after */
         rc = kv_cache_store_current(s, slot, "evict") ? 1 : 0;
+        ds4_kvstore_set_durable_writes(0);
         ds4_qwen_ios_host_only_save(0);
         if (!rc) what = "not-stored";
     }

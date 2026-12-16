@@ -699,6 +699,12 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
  * files.  They are not .kv files, so the budget never sees them: remove the
  * ones whose writer is gone, and any older than a few hours (a reused pid). */
 #define KV_CACHE_STALE_TMP_SECONDS (6 * 3600)
+
+/* qwen_ios: set by the background save on its own thread (the app may be
+ * killed right after): its entry is fsynced before the rename publishes it.
+ * Foreground writes (cold anchor, evict, continued) keep fflush + rename. */
+static _Thread_local int g_kvstore_durable;
+void ds4_kvstore_set_durable_writes(int on) { g_kvstore_durable = on != 0; }
 static long kv_cache_tmp_writer_pid(const char *name) {
     const char *t = strstr(name, ".kv.tmp.");
     if (!t) return -1;
@@ -1148,14 +1154,19 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     }
 
     /* qwen_ios: check the size before staging (a 128K checkpoint is ~3.6 GiB
-     * of staging I/O that the cap below would then throw away).  The staged
-     * size is checked again after staging. */
+     * of staging I/O that the cap below would then throw away).  Only a
+     * checkpoint clearly over the limit (the estimate alone, without the
+     * store's 1% slack, beyond the limit plus 1%) is skipped here; inside that
+     * margin the checks after staging decide, as before. */
     const uint64_t payload_est = ds4_session_payload_bytes(session);
     if (payload_est > 0) {
         uint64_t pre_file = 0, pre_required = 0;
-        const bool pre_fits = ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_est,
-                                                         trailer_est_bytes, &pre_file, &pre_required);
-        if (!pre_fits || pre_required > ds4_kvstore_max_entry_bytes(kc)) {
+        (void)ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_est,
+                                         trailer_est_bytes, &pre_file, &pre_required);
+        const uint64_t cap = ds4_kvstore_max_entry_bytes(kc);
+        const uint64_t lim = kc->budget_bytes && kc->budget_bytes < cap ? kc->budget_bytes : cap;
+        const bool over = pre_file > 0 && lim != UINT64_MAX && pre_file > lim + lim / 100u;
+        if (over) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                     "%s: kv cache skipped tokens=%d reason=%s before staging: checkpoint %.2f MiB (%.2f MiB with safety) exceeds %s %.2f MiB (budget %.2f MiB, per-entry cap %u%%); this conversation will re-prefill",
                     kv_log_name(kc),
@@ -1163,8 +1174,8 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                     reason,
                     (double)pre_file / (1024.0 * 1024.0),
                     (double)pre_required / (1024.0 * 1024.0),
-                    pre_fits ? "the per-entry cap" : "the budget",
-                    (double)(pre_fits ? ds4_kvstore_max_entry_bytes(kc) : kc->budget_bytes) / (1024.0 * 1024.0),
+                    lim == cap ? "the per-entry cap" : "the budget",
+                    (double)lim / (1024.0 * 1024.0),
                     (double)kc->budget_bytes / (1024.0 * 1024.0),
                     DS4_KVSTORE_MAX_ENTRY_PERCENT);
             free(text);
@@ -1284,7 +1295,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                                save_err, sizeof(save_err)) == 0 &&
               kv_trailer_write(hooks, fp, text, &trailer_bytes) &&
               fflush(fp) == 0 &&
-              fsync(fileno(fp)) == 0;   /* data on disk before the rename publishes it */
+              (!g_kvstore_durable || fsync(fileno(fp)) == 0);   /* background save: on disk before the rename */
     int saved_errno = errno;
     if (fclose(fp) != 0) {
         if (!saved_errno) saved_errno = errno;

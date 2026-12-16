@@ -151,6 +151,8 @@ void ds4_kvstore_restore_suppressed_continued(ds4_kvstore *kc,
                                               int suppressed_tokens);
 
 uint64_t ds4_kvstore_max_entry_bytes(const ds4_kvstore *kc);
+/* qwen_ios: on this thread, fsync each stored entry before its rename (background save). */
+void ds4_kvstore_set_durable_writes(int on);
 bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
                                 uint64_t text_bytes,
                                 uint64_t payload_bytes,
