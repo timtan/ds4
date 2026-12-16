@@ -15312,10 +15312,10 @@ int ds4_server_app_state(int state, int timeout_ms);
 int ds4_server_app_persist_kv(void);
 static volatile sig_atomic_t g_app_bg_test_signal;
 static void app_bg_test_on_signal(int sig) { (void)sig; g_app_bg_test_signal = 1; }
-static void app_bg_test_cycle(int bg_ms) {
+static void app_bg_test_cycle(int bg_ms, int wait_ms) {
     ds4_server_app_state(1, 0);
     const double t0 = now_sec();
-    const int idle = ds4_server_app_state(2, 10000);
+    const int idle = ds4_server_app_state(2, wait_ms);
     fprintf(stderr, "ds4-server: test app background: idle=%d after %.0f ms\n", idle, (now_sec() - t0) * 1e3);
     if (idle) {
         const int saved = ds4_server_app_persist_kv();
@@ -15334,7 +15334,7 @@ static void *app_bg_test_thread(void *arg) {
         for (;;) {
             if (g_app_bg_test_signal) {
                 g_app_bg_test_signal = 0;
-                app_bg_test_cycle(bg);
+                app_bg_test_cycle(bg, 10000);   /* the app waits 10 s */
             }
             usleep(10000);
         }
@@ -15349,7 +15349,7 @@ static void *app_bg_test_thread(void *arg) {
     }
     usleep((useconds_t)first * 1000u);
     for (;;) {
-        app_bg_test_cycle(bg);
+        app_bg_test_cycle(bg, 3000);
         if (period <= 0) break;
         usleep((useconds_t)period * 1000u);
     }
