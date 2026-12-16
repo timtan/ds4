@@ -7358,22 +7358,20 @@ static uint64_t reopen_vsize(void) {
 static uint64_t reopen_file_mapped(const char *path, uint64_t *first_addr) {
     char want[PATH_MAX];
     if (!realpath(path, want)) snprintf(want, sizeof(want), "%s", path);
-    mach_vm_address_t addr = 0;
-    uint64_t total = 0;
+    uint64_t addr = 0, total = 0;
     if (first_addr) *first_addr = 0;
-    for (;;) {
-        mach_vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t obj = MACH_PORT_NULL;
-        if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
-                           (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
-        char name[PATH_MAX] = {0};
-        if (proc_regionfilename(getpid(), addr, name, sizeof(name)) > 0 && !strcmp(name, want)) {
-            if (first_addr && !*first_addr) *first_addr = addr;
-            total += size;
+    for (;;) {   /* PROC_PIDREGIONPATHINFO: the region at or after addr, with its vnode path */
+        struct proc_regionwithpathinfo info;
+        memset(&info, 0, sizeof(info));
+        const int n = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, addr, &info, sizeof(info));
+        if (n < (int)sizeof(info)) break;
+        const uint64_t a = info.prp_prinfo.pri_address, sz = info.prp_prinfo.pri_size;
+        if (!strcmp(info.prp_vip.vip_path, want)) {
+            if (first_addr && !*first_addr) *first_addr = a;
+            total += sz;
         }
-        addr += size;
+        if (a + sz <= addr) break;
+        addr = a + sz;
     }
     return total;
 }
