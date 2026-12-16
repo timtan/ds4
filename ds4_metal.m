@@ -55824,7 +55824,20 @@ int ds4_gpu_qwen_ios_suspended(void) {
  * the inference thread idle. */
 int ds4_gpu_qwen_ios_quiesce_host(void) {
     if (!g_initialized) return 1;
-    if (g_batch_cb && g_batch_has_work) return 0;
+    if (g_batch_cb && g_batch_has_work) {
+        fprintf(stderr, "ds4: background quiesce: an open command batch has work; snapshot skipped\n");
+        return 0;
+    }
+    /* A queued handshake job is serviced only by the inference thread; its
+     * command buffer waits on a host event, so waiting for it here would
+     * block for ever.  DS4_TEST_QWEN_IOS_HS_QUEUED=1 pretends one is queued. */
+    static int test_hs = -1;
+    if (test_hs < 0) test_hs = getenv("DS4_TEST_QWEN_IOS_HS_QUEUED") != NULL;
+    if (g_qwen4_hs_count || test_hs) {
+        fprintf(stderr, "ds4: background quiesce: %u handshake job(s) queued; snapshot skipped\n",
+                g_qwen4_hs_count + (test_hs ? 1u : 0u));
+        return 0;
+    }
     return ds4_gpu_wait_pending_command_buffers("background quiesce");
 }
 

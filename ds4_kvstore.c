@@ -692,32 +692,46 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     free(superseded);
 }
 
-/* qwen_ios: a store write goes to "<sha>.kv.tmp.<pid>" and is renamed when
+/* qwen_ios: a store write goes to "<sha>.kv.tmp.<pid>" (its payload is
+ * staged first in "payload.kv.tmp.<pid>.XXXXXX") and is renamed when
  * complete, so a process killed mid-write (iOS terminating a suspended app
- * during a background save) never leaves a partial .kv, only this temp file.
- * It is not a .kv, so the budget never sees it: remove the ones whose writer
- * is gone. */
+ * during a background save) never leaves a partial .kv, only these temp
+ * files.  They are not .kv files, so the budget never sees them: remove the
+ * ones whose writer is gone, and any older than a few hours (a reused pid). */
+#define KV_CACHE_STALE_TMP_SECONDS (6 * 3600)
+static long kv_cache_tmp_writer_pid(const char *name) {
+    const char *t = strstr(name, ".kv.tmp.");
+    if (!t) return -1;
+    const size_t prefix = (size_t)(t - name);
+    if (prefix == 40) {
+        for (size_t i = 0; i < 40; i++) if (!isxdigit((unsigned char)name[i])) return -1;
+    } else if (prefix != 7 || strncmp(name, "payload", 7)) {
+        return -1;
+    }
+    char *end = NULL;
+    const long pid = strtol(t + 8, &end, 10);
+    if (!end || end == t + 8 || pid <= 0) return -1;
+    if (prefix == 40 ? *end != '\0' : *end != '.') return -1;
+    return pid;
+}
+
 static void kv_cache_remove_stale_tmp(ds4_kvstore *kc) {
     DIR *d = opendir(kc->dir);
     if (!d) return;
+    const time_t now = time(NULL);
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        const char *t = strstr(de->d_name, ".kv.tmp.");
-        char sha[41];
-        char name[44];
-        if (!t || t - de->d_name != 40) continue;
-        memcpy(name, de->d_name, 43);
-        name[43] = '\0';
-        if (!ds4_kvstore_sha_hex_name(name, sha)) continue;
-        char *end = NULL;
-        const long pid = strtol(t + 8, &end, 10);
-        if (!end || *end || pid <= 0) continue;
-        /* another process (Mac: several servers may share a dir) still writing */
-        if (pid != (long)getpid() && (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) continue;
+        const long pid = kv_cache_tmp_writer_pid(de->d_name);
+        if (pid <= 0) continue;
         char *path = ds4_kvstore_path_join(kc->dir, de->d_name);
-        if (unlink(path) == 0)
+        struct stat st;
+        const bool old = stat(path, &st) == 0 && now - st.st_mtime > KV_CACHE_STALE_TMP_SECONDS;
+        /* another process (Mac: several servers may share a dir) still writing */
+        const bool alive = pid != (long)getpid() && (kill((pid_t)pid, 0) == 0 || errno != ESRCH);
+        if ((!alive || old) && unlink(path) == 0)
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache removed unfinished write %s", kv_log_name(kc), de->d_name);
+                    "%s: kv cache removed unfinished write %s (%s)", kv_log_name(kc), de->d_name,
+                    alive ? "older than 6 h" : "writer gone");
         free(path);
     }
     closedir(d);
@@ -1133,9 +1147,36 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         return true;
     }
 
+    /* qwen_ios: check the size before staging (a 128K checkpoint is ~3.6 GiB
+     * of staging I/O that the cap below would then throw away).  The staged
+     * size is checked again after staging. */
+    const uint64_t payload_est = ds4_session_payload_bytes(session);
+    if (payload_est > 0) {
+        uint64_t pre_file = 0, pre_required = 0;
+        const bool pre_fits = ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_est,
+                                                         trailer_est_bytes, &pre_file, &pre_required);
+        if (!pre_fits || pre_required > ds4_kvstore_max_entry_bytes(kc)) {
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache skipped tokens=%d reason=%s before staging: checkpoint %.2f MiB (%.2f MiB with safety) exceeds %s %.2f MiB (budget %.2f MiB, per-entry cap %u%%); this conversation will re-prefill",
+                    kv_log_name(kc),
+                    store_tokens.len,
+                    reason,
+                    (double)pre_file / (1024.0 * 1024.0),
+                    (double)pre_required / (1024.0 * 1024.0),
+                    pre_fits ? "the per-entry cap" : "the budget",
+                    (double)(pre_fits ? ds4_kvstore_max_entry_bytes(kc) : kc->budget_bytes) / (1024.0 * 1024.0),
+                    (double)kc->budget_bytes / (1024.0 * 1024.0),
+                    DS4_KVSTORE_MAX_ENTRY_PERCENT);
+            free(text);
+            free(path);
+            ds4_tokens_free(&store_tokens);
+            return false;
+        }
+    }
+
     ds4_session_payload_file staged = {0};
-    if (ds4_session_stage_payload(session, &staged,
-                                  save_err, sizeof(save_err)) != 0) {
+    if (ds4_session_stage_payload_in(session, kc->dir, &staged,
+                                     save_err, sizeof(save_err)) != 0) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache skipped tokens=%d reason=%s because KV payload staging failed: %s",
                 kv_log_name(kc),
@@ -1150,6 +1191,10 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         return false;
     }
     uint64_t payload_bytes = staged.bytes;
+    if (payload_est > 0 && payload_est != payload_bytes)
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache payload estimate %llu != staged %llu bytes (size pre-check is approximate)",
+                kv_log_name(kc), (unsigned long long)payload_est, (unsigned long long)payload_bytes);
 
     uint64_t est_file_bytes = 0, est_required_bytes = 0;
     if (!ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_bytes,
@@ -1238,7 +1283,8 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
               ds4_session_write_staged_payload(&staged, fp,
                                                save_err, sizeof(save_err)) == 0 &&
               kv_trailer_write(hooks, fp, text, &trailer_bytes) &&
-              fflush(fp) == 0;
+              fflush(fp) == 0 &&
+              fsync(fileno(fp)) == 0;   /* data on disk before the rename publishes it */
     int saved_errno = errno;
     if (fclose(fp) != 0) {
         if (!saved_errno) saved_errno = errno;

@@ -15405,12 +15405,14 @@ int ds4_server_app_state(int state, int timeout_ms) {
  * temp name and renamed, so a kill mid-save leaves no partial entry.
  * DS4_QWEN_IOS_BG_KV_SAVE=0 disables it (known-bad control).
  * Returns 1 stored (or already stored), 0 nothing stored (no store, too few
- * tokens, a session with images, staging failed: logged), -1 not allowed
- * now (app not in the background, worker busy, batched server). */
+ * tokens, a session with images, over the size cap, a handshake job still
+ * queued, staging failed: logged), -1 not allowed now (app not in the
+ * background, worker busy, batched or multi-slot server). */
 int ds4_server_app_persist_kv(void) {
     pthread_mutex_lock(&g_app_mu);
     server *s = g_app_server;
-    if (!s || g_app_state != 2 || g_worker_busy || g_app_saving) {
+    /* g_worker_busy is kept by worker_main only (one slot, one worker) */
+    if (!s || s->slot_count != 1 || g_app_state != 2 || g_worker_busy || g_app_saving) {
         pthread_mutex_unlock(&g_app_mu);
         return -1;
     }
@@ -16526,7 +16528,7 @@ int main(int argc, char **argv) {
     /* before the worker starts: it reads g_qcap_server without a lock (set
      * here, cleared in server_close_resources after the worker is joined) */
     qwen_ios_idle_cap_attach(&s);
-    if (!s.batched_mode) {
+    if (!s.batched_mode && s.slot_count == 1) {   /* worker_main keeps g_worker_busy */
         pthread_mutex_lock(&g_app_mu);
         g_app_server = &s;
         pthread_mutex_unlock(&g_app_mu);
@@ -22717,29 +22719,34 @@ static void test_kv_cache_open_removes_dead_writer_tmp(void) {
     TEST_ASSERT(child > 0);
     waitpid(child, NULL, 0);   /* reaped: its pid names a dead writer */
     const char *sha = "3333333333333333333333333333333333333333";
-    char dead[96], live[96], other[96];
-    snprintf(dead, sizeof(dead), "%s.kv.tmp.%ld", sha, (long)child);
-    snprintf(live, sizeof(live), "%s.kv.tmp.%ld", sha, (long)getppid());
-    snprintf(other, sizeof(other), "%s.kv.tmpx.%ld", sha, (long)child);
-    char *dead_path = path_join(dir, dead);
-    char *live_path = path_join(dir, live);
-    char *other_path = path_join(dir, other);
-    const char *paths[] = {dead_path, live_path, other_path};
-    for (int i = 0; i < 3; i++) {
+    enum { N = 6 };
+    char names[N][96];
+    /* removed: dead writer (entry, staged payload), live writer but 7 h old */
+    snprintf(names[0], 96, "%s.kv.tmp.%ld", sha, (long)child);
+    snprintf(names[1], 96, "payload.kv.tmp.%ld.AbC123", (long)child);
+    snprintf(names[2], 96, "%s.kv.tmp.%ld", sha, (long)getppid());
+    /* kept: live writer, recent; not ours */
+    snprintf(names[3], 96, "payload.kv.tmp.%ld.XyZ789", (long)getppid());
+    snprintf(names[4], 96, "%s.kv.tmpx.%ld", sha, (long)child);
+    snprintf(names[5], 96, "other.kv.tmp.%ld", (long)child);
+    const bool removed[N] = {true, true, true, false, false, false};
+    char *paths[N];
+    for (int i = 0; i < N; i++) {
+        paths[i] = path_join(dir, names[i]);
         FILE *fp = fopen(paths[i], "wb");
         TEST_ASSERT(fp != NULL);
         if (fp) { fputs("partial", fp); fclose(fp); }
     }
+    struct timeval old[2];
+    gettimeofday(&old[0], NULL);
+    old[0].tv_sec -= 7 * 3600;
+    old[1] = old[0];
+    TEST_ASSERT(utimes(paths[2], old) == 0);
     kv_disk_cache kc = {0};
     TEST_ASSERT(kv_cache_open(&kc, dir, 64, false, kv_cache_default_options()));
-    TEST_ASSERT(access(dead_path, F_OK) != 0);
-    TEST_ASSERT(access(live_path, F_OK) == 0);
-    TEST_ASSERT(access(other_path, F_OK) == 0);
+    for (int i = 0; i < N; i++) TEST_ASSERT((access(paths[i], F_OK) != 0) == removed[i]);
     kv_cache_close(&kc);
-    for (int i = 0; i < 3; i++) unlink(paths[i]);
-    free(dead_path);
-    free(live_path);
-    free(other_path);
+    for (int i = 0; i < N; i++) { unlink(paths[i]); free(paths[i]); }
     rmdir(dir);
 }
 

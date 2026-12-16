@@ -66974,6 +66974,15 @@ void ds4_session_payload_file_free(ds4_session_payload_file *payload) {
 
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen) {
+    return ds4_session_stage_payload_in(s, NULL, out, err, errlen);
+}
+
+/* qwen_ios: dir != NULL stages into "<dir>/payload.kv.tmp.<pid>.XXXXXX" (the
+ * KV store's directory: its open-time sweep removes the file of a writer
+ * that was killed); NULL = $TMPDIR as before. */
+int ds4_session_stage_payload_in(ds4_session *s, const char *dir,
+                                 ds4_session_payload_file *out,
+                                 char *err, size_t errlen) {
     if (!out) {
         payload_set_err(err, errlen, "invalid session payload staging request");
         return 1;
@@ -66986,10 +66995,15 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
 
     /* qwen_ios patch: iOS apps cannot write /tmp; use $TMPDIR (the app's tmp). */
     char tmpl[1024];
+    if (dir && dir[0]) {
+        snprintf(tmpl, sizeof(tmpl), "%s%spayload.kv.tmp.%ld.XXXXXX", dir,
+                 dir[strlen(dir) - 1] == '/' ? "" : "/", (long)getpid());
+    } else {
     const char *tmpdir = getenv("TMPDIR");
     if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
     snprintf(tmpl, sizeof(tmpl), "%s%sds4-session-payload.XXXXXX", tmpdir,
              tmpdir[strlen(tmpdir) - 1] == '/' ? "" : "/");
+    }
     int fd = mkstemp(tmpl);
     if (fd < 0) {
         payload_set_err(err, errlen, "failed to create staged session payload");
