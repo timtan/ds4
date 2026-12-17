@@ -12570,7 +12570,7 @@ void ds4_gpu_cleanup(void) {
         g_moe_q4_up_slots_buffer = nil;
         g_moe_q4_down_slots_buffer = nil;
         g_attn_out_group_ids_buffer = nil;
-        if (g_model_fd_nocache >= 0) { close(g_model_fd_nocache); g_model_fd_nocache = -1; }
+        if (g_model_fd_nocache >= 0) { qwen4_warm_wait_idle(); close(g_model_fd_nocache); g_model_fd_nocache = -1; }
         g_model_fd = -1;
         g_model_map_ptr = NULL;
         g_model_map_size = 0;
@@ -55351,7 +55351,8 @@ static void qwen4_warm_fire(const ds4_gpu_stream_expert_table *t, double now_ms)
             }
         }
     }
-    if (g_qwen4_warm_init_state != 1 || g_model_fd_nocache < 0) return;
+    const int fd = g_model_fd_nocache;   /* the request's descriptor, captured before busy is published */
+    if (g_qwen4_warm_init_state != 1 || fd < 0) return;
     if (__atomic_load_n(&g_qwen4_warm_busy, __ATOMIC_ACQUIRE)) { g_qwen4_warm_stats.skip_busy++; return; }
     if (__atomic_load_n(&g_qwen4_pread_inflight, __ATOMIC_ACQUIRE)) { g_qwen4_warm_stats.skip_inflight++; return; }
     const double since = now_ms - (double)__atomic_load_n(&g_qwen4_pread_last_end_us, __ATOMIC_RELAXED) / 1000.0;
@@ -55377,7 +55378,10 @@ static void qwen4_warm_fire(const ds4_gpu_stream_expert_table *t, double now_ms)
     if (!found) { g_qwen4_warm_stats.skip_nooff++; return; }
     uint8_t *dst = g_qwen4_warm_scratch;
     static int corrupt = -1;
-    if (corrupt < 0) corrupt = getenv("DS4_TEST_QWEN4_PREAD_WARM_CORRUPT") != NULL;
+    if (corrupt < 0) {
+        const char *cv = getenv("DS4_TEST_QWEN4_PREAD_WARM_CORRUPT");
+        corrupt = cv && cv[0] == '1';
+    }
     if (corrupt && t->layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER) {
         const ds4_gpu_stream_expert_cache_entry *best = NULL;
         uint32_t best_e = 0;
@@ -55394,10 +55398,10 @@ static void qwen4_warm_fire(const ds4_gpu_stream_expert_table *t, double now_ms)
             g_qwen4_warm_stats.corrupt++;
         }
     }
-    __atomic_store_n(&g_qwen4_warm_busy, 1u, __ATOMIC_RELAXED);
-    g_qwen4_warm_fd = g_model_fd_nocache;
+    g_qwen4_warm_fd = fd;
     g_qwen4_warm_off = off;
     g_qwen4_warm_dst = dst;
+    __atomic_store_n(&g_qwen4_warm_busy, 1u, __ATOMIC_RELEASE);
     g_qwen4_warm_stats.sent++;
     g_qwen4_warm_stats.since_ms_sum += since;
     dispatch_semaphore_signal(g_qwen4_warm_sem);   /* releases the request fields to the thread */
@@ -56122,6 +56126,15 @@ static void qwen_ios_reset_engine_state(void) {
      * MTLCreateSystemDefaultDevice returning the same singleton */
     g_qwen4_hs_event = nil;
     g_qwen4_hs_value = 0;
+    /* DS4_QWEN4_PREAD_WARM: the next model's expert spans start empty.  The
+     * warm thread and its scratch are kept and reused: ds4_gpu_cleanup waited
+     * for it to go idle before closing the descriptor, and each request
+     * carries its own fd / offset / destination set at fire time (fire
+     * checks the new engine's F_NOCACHE descriptor again). */
+    memset(g_qwen4_warm_span, 0, sizeof(g_qwen4_warm_span));
+    g_qwen4_warm_lo = UINT64_MAX;
+    g_qwen4_warm_hi = 0;
+    memset(&g_qwen4_warm_stats, 0, sizeof(g_qwen4_warm_stats));
 }
 
 /* qwen_ios (adaptive cap).  Any thread: stop lending the prefill reserve
