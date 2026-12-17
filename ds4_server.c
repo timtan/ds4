@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -44,6 +45,10 @@
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_listen_fd = -1;
+/* qwen_ios (in-process model switch, ds4_server_request_stop): skip the
+ * shutdown KV persist; where the accept loop listens, to wake it. */
+static volatile sig_atomic_t g_skip_shutdown_persist = 0;
+static volatile int g_listen_port = 0;
 
 #define DS4_SERVER_IO_TIMEOUT_SEC 10
 #define DS4_SERVER_SEND_STALL_TIMEOUT_MS 2000
@@ -10352,6 +10357,45 @@ static bool job_cancelled(void *ud) {
     return cancelled;
 }
 
+/* qwen_ios (app lifecycle, ds4_server_app_state): 0 active, 1 inactive (the
+ * engine leaves no GPU work parked on host events), 2 background (finish the
+ * running generation at the next token as a normal stop, do not start jobs).
+ * Only the single-worker (non-batched) server honours 2. */
+static _Atomic int g_app_state;
+static pthread_mutex_t g_app_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_app_cv = PTHREAD_COND_INITIALIZER;
+static int g_worker_busy;   /* guarded by g_app_mu: a dequeued job or idle engine work is running */
+/* ds4_server_app_persist_kv holds the engine (written under g_app_mu): no job
+ * starts, even when the app is active again before the save ends */
+static _Atomic int g_app_saving;
+static server *g_app_server;   /* guarded by g_app_mu: the single-worker server */
+static bool app_backgrounded(void) { return g_app_state >= 2; }
+/* the worker may not claim the engine (dequeue polls instead of sleeping) */
+static bool app_engine_held(void) { return app_backgrounded() || g_app_saving; }
+
+/* The worker claims the engine: refused (0) while the app is in the
+ * background.  The state is read and busy set under one lock, so
+ * ds4_server_app_state(2) either sees busy or is seen here. */
+static bool worker_claim(void) {
+    pthread_mutex_lock(&g_app_mu);
+    const bool ok = g_app_state < 2 && !g_app_saving;
+    if (ok) g_worker_busy = 1;
+    pthread_mutex_unlock(&g_app_mu);
+    return ok;
+}
+
+static void worker_release(void) {
+    pthread_mutex_lock(&g_app_mu);
+    g_worker_busy = 0;
+    pthread_cond_broadcast(&g_app_cv);
+    pthread_mutex_unlock(&g_app_mu);
+}
+
+/* Prefill polls this: a background stop interrupts it like a client cancel. */
+static bool job_cancelled_or_backgrounded(void *ud) {
+    return app_backgrounded() || job_cancelled(ud);
+}
+
 static void job_mark_cancelled(job *j) {
     if (!j) return;
     pthread_mutex_lock(&j->mu);
@@ -11202,7 +11246,7 @@ static void kv_fill_header(uint8_t h[KV_CACHE_FIXED_HEADER], uint8_t quant_bits,
                            uint32_t tokens, uint32_t hits, uint32_t ctx_size,
                            uint64_t created_at, uint64_t last_used,
                            uint64_t payload_bytes) {
-    ds4_kvstore_fill_header(h, 0, quant_bits, reason, ext_flags, tokens, hits,
+    ds4_kvstore_fill_header(h, 0, quant_bits, NULL, reason, ext_flags, tokens, hits,
                             ctx_size, created_at, last_used, payload_bytes);
 }
 #endif
@@ -11243,7 +11287,8 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
         uint32_t text_bytes = 0;
         bool ok = kv_read_header(fp, &hdr, &text_bytes);
         uint64_t skip = (uint64_t)text_bytes + hdr.payload_bytes;
-        if (ok && hdr.model_id == model_id && (hdr.ext_flags & KV_EXT_TOOL_MAP) &&
+        if (ok && hdr.model_id == model_id && ds4_kvstore_entry_model_ok(&s->kv, &hdr) &&
+            (hdr.ext_flags & KV_EXT_TOOL_MAP) &&
             skip <= (uint64_t)INT64_MAX &&
             fseeko(fp, (off_t)skip, SEEK_CUR) == 0)
         {
@@ -11417,11 +11462,11 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                            NULL, 0, NULL);
 }
 
-static void kv_cache_store_current(server *s, server_slot *slot,
+static bool kv_cache_store_current(server *s, server_slot *slot,
                                    const char *reason) {
-    if (!s || !slot) return;
+    if (!s || !slot) return false;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
-    if (!tokens) return;
+    if (!tokens) return false;
 
     char *visible_text = NULL;
     uint8_t visible_ext = 0;
@@ -11452,13 +11497,15 @@ static void kv_cache_store_current(server *s, server_slot *slot,
      * key that payload by the visible protocol transcript, not by rendering the
      * hidden sampled tokens.  On load, DS4 restores the hidden KV payload and
      * tokenizes only the visible suffix that follows this key. */
+    bool ok;
     if (visible_text) {
-        kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
-                                        visible_text, visible_ext, visible_key);
+        ok = kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
+                                             visible_text, visible_ext, visible_key);
         free(visible_text);
     } else {
-        kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
+        ok = kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
     }
+    return ok;
 }
 
 #ifdef DS4_SERVER_TEST
@@ -12902,6 +12949,20 @@ static void send_prefill_failure_response(server *s, const job *j,
     http_error(j->fd, s->enable_cors, 500, err);
 }
 
+/* qwen_ios: a prefill interrupted because the app went to the background.
+ * The client gets a recognisable error ("app in background", HTTP 503 before
+ * the stream started) that the app reports as a stop, not a failure. */
+static void send_background_prefill_stop(server *s, const job *j,
+                                         const server_prefill_progress *progress,
+                                         const char *ctx) {
+    server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s prefill stopped: app in background", ctx);
+    if (j->req.stream && progress && progress->headers_sent) {
+        if (!progress->stream_failed) (void)sse_error_event(j->fd, &j->req, "app in background");
+        return;
+    }
+    http_error(j->fd, s->enable_cors, 503, "app in background");
+}
+
 /* The bytes render_qwen_chat_prompt_text() appends after this turn's
  * generation prompt, so the live checkpoint and the next prompt agree byte for
  * byte. */
@@ -13873,6 +13934,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 trace_event(s, trace_id, "cancelled during prefill");
                 return;
             }
+            if (app_backgrounded()) {
+                request_live_state_clear(s, slot);
+                trace_event(s, trace_id, "prefill stopped: app in background");
+                send_background_prefill_stop(s, j, &progress, ctx_span);
+                return;
+            }
             trace_event(s, trace_id, "prefill failed: %s", err);
             send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
             return;
@@ -13905,6 +13972,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         if (job_cancelled(j)) {
             request_live_state_clear(s, slot);
             trace_event(s, trace_id, "cancelled during prefill");
+            return;
+        }
+        if (app_backgrounded()) {
+            /* the interrupted session is rebuilt by the next request */
+            request_live_state_clear(s, slot);
+            trace_event(s, trace_id, "prefill stopped: app in background");
+            send_background_prefill_stop(s, j, &progress, ctx_span);
             return;
         }
         trace_event(s, trace_id, "prefill failed: %s", err);
@@ -14070,7 +14144,7 @@ decode_again:
     int tbudget_forced_pos = 0;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
-    while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
+    while (!g_stop_requested && !job_cancelled(j) && !app_backgrounded() && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
@@ -14438,6 +14512,30 @@ decode_again:
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
         snprintf(err, sizeof(err), "shutdown requested");
+    }
+    /* A failed decode step may have left a partial step in the live KV
+     * (qwen_ios: e.g. a pass that ran before the step failed): drop the
+     * session so the next request rebuilds it from the conversation. */
+    const bool decode_failed = !strcmp(finish, "error");
+    if (decode_failed) {
+        pthread_mutex_lock(&s->inference_mu);
+        ds4_session_invalidate(slot->session);
+        pthread_mutex_unlock(&s->inference_mu);
+        request_live_state_clear(s, slot);
+    }
+    /* qwen_ios: the app went to the background.  The text so far is the
+     * answer; finish "background" tells the client why it stopped.  Only an
+     * answer that ran out of steps or failed in the background is relabelled;
+     * one that reached its stop token keeps "stop". */
+    if (app_backgrounded() && !g_stop_requested && (decode_failed || !strcmp(finish, "length"))) {
+        if (decode_failed) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s decode failed in background (%s): ending as a background stop, session dropped",
+                       ctx_span, err);
+            err[0] = '\0';
+        }
+        finish = "background";
+        stop_detail = "app in background";
+        server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s stopped after %d tokens: app in background", ctx_span, completion);
     }
 
     if (j->req.kind == REQ_CHAT && j->req.has_tools &&
@@ -14912,7 +15010,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     slot->running = j;
     pthread_mutex_unlock(&s->model_mu);
 
-    ds4_session_set_cancel(slot->session, job_cancelled, j);
+    ds4_session_set_cancel(slot->session, job_cancelled_or_backgrounded, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_session_set_cancel(slot->session, NULL, NULL);
 
@@ -15088,10 +15186,87 @@ static bool enqueue(server *s, job *j) {
     return true;
 }
 
+/* qwen_ios (G4 adaptive cap): apply a pending expert-cache cap while the
+ * engine is idle.  Done by the single inference worker itself while it waits
+ * for the next job (non-batched mode), so no forward can be running; during
+ * generation the engine applies caps at the next layer 0.  inference_mu is
+ * taken too, as for any other engine use outside a job.  The engine wakes the
+ * worker when a cap / borrow pause is requested (plus a 1 s safety poll).
+ * Weak symbols: only the Metal backend has them. */
+int ds4_gpu_qwen_ios_cap_pending(void) __attribute__((weak));
+int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
+void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void)) __attribute__((weak));
+void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts) __attribute__((weak));
+void ds4_gpu_qwen_ios_disable_caps(const char *why) __attribute__((weak));
+
+static pthread_mutex_t g_qcap_mu = PTHREAD_MUTEX_INITIALIZER;
+static server *g_qcap_server;   /* guarded by g_qcap_mu; NULL = no wake-ups */
+
+static bool qwen_ios_idle_cap_enabled(void) {
+    return ds4_gpu_qwen_ios_cap_pending && ds4_gpu_qwen_ios_apply_pending_cap &&
+           ds4_gpu_qwen_ios_set_cap_notify && !getenv("DS4_QWEN_IOS_NO_IDLE_CAP");
+}
+
+static void qwen_ios_cap_notify(void) {
+    pthread_mutex_lock(&g_qcap_mu);
+    if (g_qcap_server) {
+        pthread_mutex_lock(&g_qcap_server->mu);
+        pthread_cond_broadcast(&g_qcap_server->cv);
+        pthread_mutex_unlock(&g_qcap_server->mu);
+    }
+    pthread_mutex_unlock(&g_qcap_mu);
+}
+
+static void qwen_ios_idle_cap_attach(server *s) {
+    /* Batched: slot workers and the decode coordinator run forwards without a
+     * common lock, so there is no point where a cap could be applied safely. */
+    if (s->batched_mode) {
+        if (ds4_gpu_qwen_ios_disable_caps) ds4_gpu_qwen_ios_disable_caps("batched ds4-server");
+        return;
+    }
+    if (!qwen_ios_idle_cap_enabled()) return;
+    pthread_mutex_lock(&g_qcap_mu);
+    g_qcap_server = s;
+    pthread_mutex_unlock(&g_qcap_mu);
+    ds4_gpu_qwen_ios_set_cap_notify(qwen_ios_cap_notify);
+}
+
+/* Before s->mu / the engine go away: no more wake-ups. */
+static void qwen_ios_idle_cap_detach(void) {
+    if (!ds4_gpu_qwen_ios_set_cap_notify) return;
+    ds4_gpu_qwen_ios_set_cap_notify(NULL);
+    pthread_mutex_lock(&g_qcap_mu);
+    g_qcap_server = NULL;
+    pthread_mutex_unlock(&g_qcap_mu);
+}
+
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
-    while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
-    if (!s->head) {
+    for (;;) {
+        if (s->stopping) break;
+        if (s->head) {
+            if (worker_claim()) break;   /* released by worker_main after the job */
+        } else if (g_qcap_server == s && !app_backgrounded() && ds4_gpu_qwen_ios_cap_pending() && worker_claim()) {
+            pthread_mutex_unlock(&s->mu);
+            pthread_mutex_lock(&s->inference_mu);
+            if (!ds4_gpu_qwen_ios_apply_pending_cap())
+                server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios idle cap / borrow release failed (engine retries with backoff)");
+            pthread_mutex_unlock(&s->inference_mu);
+            worker_release();
+            pthread_mutex_lock(&s->mu);
+            continue;
+        }
+        if (g_qcap_server == s || app_engine_held()) {
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += 1;
+            pthread_cond_timedwait(&s->cv, &s->mu, &deadline);
+        } else {
+            pthread_cond_wait(&s->cv, &s->mu);
+        }
+    }
+    if (!s->head || s->stopping) {
+        if (s->head) worker_release();   /* claimed, but shutting down */
         pthread_mutex_unlock(&s->mu);
         return NULL;
     }
@@ -15110,13 +15285,182 @@ static void *worker_main(void *arg) {
         if (!j) break;
         generate_job(s, &s->slots[0], j);
         job_complete(j);
+        /* test hook (qwen_ios idle cap): DS4_QWEN_IOS_TEST_IDLE_CAPS="c1,c2,..." requests
+         * the next cap (expert count, 0 = lift) after each job, applied while idle */
+        if (g_qcap_server == s && ds4_gpu_qwen_ios_request_cache_cap) {
+            static int idx;
+            const char *e = getenv("DS4_QWEN_IOS_TEST_IDLE_CAPS");
+            for (int k = 0; e && *e && k < idx; k++) { e = strchr(e, ','); if (e) e++; }
+            if (e && *e) { ds4_gpu_qwen_ios_request_cache_cap((uint32_t)strtoul(e, NULL, 10)); idx++; }
+        }
         /* Mirror slot_worker_main: the checkpoint may have changed in any way
          * during the job, and the memory-text probe tier plus the staleness
          * tiers read the slot's rendered-text cache and activity stamp. */
         slot_refresh_live_text(s, &s->slots[0]);
         s->slots[0].last_used = time(NULL);
+        worker_release();
     }
     return NULL;
+}
+
+void ds4_gpu_qwen_ios_set_suspended(int on) __attribute__((weak));
+
+/* test hook: DS4_TEST_APP_BG="<first_ms>,<bg_ms>[,<period_ms>]" simulates the
+ * app lifecycle from a thread: inactive + background <first_ms> after the first job starts
+ * (and every <period_ms> after that), active again <bg_ms> later.
+ * DS4_TEST_APP_BG="sig,<bg_ms>": the same cycle each time the process gets
+ * SIGUSR1 (a test drives it, e.g. background -> kill -9 while still in the
+ * background, as iOS terminating a suspended app).  Like the app
+ * (QwenEngine.m), an idle engine then persists the live KV
+ * (ds4_server_app_persist_kv). */
+int ds4_server_app_state(int state, int timeout_ms);
+int ds4_server_app_persist_kv(void);
+static volatile sig_atomic_t g_app_bg_test_signal;
+static void app_bg_test_on_signal(int sig) { (void)sig; g_app_bg_test_signal = 1; }
+static void app_bg_test_cycle(int bg_ms, int wait_ms) {
+    ds4_server_app_state(1, 0);
+    const double t0 = now_sec();
+    const int idle = ds4_server_app_state(2, wait_ms);
+    fprintf(stderr, "ds4-server: test app background: idle=%d after %.0f ms\n", idle, (now_sec() - t0) * 1e3);
+    if (idle) {
+        const int saved = ds4_server_app_persist_kv();
+        fprintf(stderr, "ds4-server: test app background: persist=%d after %.0f ms\n", saved, (now_sec() - t0) * 1e3);
+    }
+    usleep((useconds_t)bg_ms * 1000u);
+    ds4_server_app_state(0, 0);
+    fprintf(stderr, "ds4-server: test app active again\n");
+}
+static void *app_bg_test_thread(void *arg) {
+    (void)arg;
+    int first = 0, bg = 0, period = 0;
+    const char *spec = getenv("DS4_TEST_APP_BG");
+    if (!strncmp(spec, "sig,", 4)) {
+        bg = atoi(spec + 4);
+        for (;;) {
+            if (g_app_bg_test_signal) {
+                g_app_bg_test_signal = 0;
+                app_bg_test_cycle(bg, 10000);   /* the app waits 10 s */
+            }
+            usleep(10000);
+        }
+    }
+    if (sscanf(spec, "%d,%d,%d", &first, &bg, &period) < 2) return NULL;
+    for (;;) {   /* counted from the first job */
+        pthread_mutex_lock(&g_app_mu);
+        const int busy = g_worker_busy;
+        pthread_mutex_unlock(&g_app_mu);
+        if (busy) break;
+        usleep(5000);
+    }
+    usleep((useconds_t)first * 1000u);
+    for (;;) {
+        app_bg_test_cycle(bg, 3000);
+        if (period <= 0) break;
+        usleep((useconds_t)period * 1000u);
+    }
+    return NULL;
+}
+
+/* qwen_ios (app lifecycle).  Called by the app from the main thread:
+ *   1  will resign active: the engine stops leaving GPU work parked on host
+ *      events (generation continues);
+ *   2  entered the background: the running generation ends at the next token
+ *      (finish "background", text so far kept; a prefill is interrupted and
+ *      answered "app in background") and no new job starts; waits up to
+ *      timeout_ms (0 = just report) for the worker to be idle.  A step that
+ *      still runs after a timeout fails on the refused GPU work and its
+ *      session is dropped (see generate_job_inner);
+ *   0  active again: everything resumes.
+ * Returns 1 when the worker is idle (or state != 2), 0 on timeout. */
+int ds4_server_app_state(int state, int timeout_ms) {
+    if (state < 0 || state > 2) return 0;
+    /* engine first: leaving the foreground it stops parking work at once;
+     * coming back it is fully resumed before a job can start */
+    if (ds4_gpu_qwen_ios_set_suspended) ds4_gpu_qwen_ios_set_suspended(state != 0);
+    pthread_mutex_lock(&g_app_mu);
+    g_app_state = state;
+    int idle = 1;
+    if (state == 2) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+        while (g_worker_busy && timeout_ms > 0)
+            if (pthread_cond_timedwait(&g_app_cv, &g_app_mu, &deadline) != 0) break;
+        idle = !g_worker_busy;
+    }
+    pthread_mutex_unlock(&g_app_mu);
+    if (state == 0) qwen_ios_cap_notify();   /* wake the worker for queued jobs */
+    return idle;
+}
+
+/* qwen_ios (app lifecycle).  Called by the app, off the main thread, after
+ * ds4_server_app_state(2, ...) reported the worker idle: write the live
+ * conversation's KV to the --kv-disk-dir store, the same checkpoint (file,
+ * key, reason "evict") a conversation switch writes, so that a process iOS
+ * terminates while suspended continues from disk instead of re-prefilling.
+ * An unchanged checkpoint already in the store is not rewritten.  No GPU
+ * work is submitted (the snapshot waits for committed command buffers and
+ * reads the shared buffers).  The engine stays held until the save ends,
+ * also if the app becomes active meanwhile.  A paged (E4) session is
+ * written in full (the payload carries every KV row, read back from the
+ * layer files); a checkpoint over the store's per-entry cap is skipped
+ * (logged) and that conversation re-prefills.  The file is written to a
+ * temp name and renamed, so a kill mid-save leaves no partial entry.
+ * DS4_QWEN_IOS_BG_KV_SAVE=0 disables it (known-bad control).
+ * Returns 1 stored (or already stored), 0 nothing stored (no store, too few
+ * tokens, a session with images, over the size cap, a handshake job still
+ * queued, staging failed: logged), -1 not allowed now (app not in the
+ * background, worker busy, batched or multi-slot server). */
+int ds4_server_app_persist_kv(void) {
+    pthread_mutex_lock(&g_app_mu);
+    server *s = g_app_server;
+    /* g_worker_busy is kept by worker_main only (one slot, one worker) */
+    if (!s || s->slot_count != 1 || g_app_state != 2 || g_worker_busy || g_app_saving) {
+        pthread_mutex_unlock(&g_app_mu);
+        return -1;
+    }
+    g_app_saving = 1;
+    pthread_mutex_unlock(&g_app_mu);
+
+    const double t0 = now_sec();
+    server_slot *slot = &s->slots[0];
+    const ds4_tokens *tokens = ds4_session_tokens(slot->session);
+    const int n = tokens ? tokens->len : 0;
+    const char *off = getenv("DS4_QWEN_IOS_BG_KV_SAVE");
+    int rc = 0;
+    const char *what = "stored";
+    if (off && !strcmp(off, "0")) what = "disabled";
+    else if (!s->kv.enabled) what = "no-store";
+    else if (n < s->kv.opt.min_tokens) what = "too-short";
+    else {
+        ds4_qwen_ios_host_only_save(1);
+        ds4_kvstore_set_durable_writes(1);   /* the app may be killed right after */
+        rc = kv_cache_store_current(s, slot, "evict") ? 1 : 0;
+        ds4_kvstore_set_durable_writes(0);
+        ds4_qwen_ios_host_only_save(0);
+        if (!rc) what = "not-stored";
+    }
+    server_log(DS4_LOG_KVCACHE, "ds4-server: app background kv save: %s tokens=%d in %.0f ms",
+               what, n, (now_sec() - t0) * 1e3);
+
+    pthread_mutex_lock(&g_app_mu);
+    g_app_saving = 0;
+    pthread_cond_broadcast(&g_app_cv);
+    pthread_mutex_unlock(&g_app_mu);
+    pthread_mutex_lock(&s->mu);   /* a job queued meanwhile */
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+    return rc;
+}
+
+/* Before the server goes away: no more background saves (waits for one). */
+static void app_persist_detach(void) {
+    pthread_mutex_lock(&g_app_mu);
+    g_app_server = NULL;
+    while (g_app_saving) pthread_cond_wait(&g_app_cv, &g_app_mu);
+    pthread_mutex_unlock(&g_app_mu);
 }
 
 static void *slot_worker_main(void *arg) {
@@ -15665,7 +16009,10 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
                    (caches * (double)session_count + (double)m.scratch_bytes) / gib);
     }
 }
+static void app_persist_detach(void);
 static void server_close_resources(server *s) {
+    app_persist_detach();          /* a background KV save uses s->kv and the session */
+    qwen_ios_idle_cap_detach();   /* no engine wake-ups into s->mu / s->cv once they are destroyed */
     if (s->trace) {
         fclose(s->trace);
         s->trace = NULL;
@@ -16004,8 +16351,35 @@ static void server_request_decode_stop(server *s) {
     pthread_mutex_unlock(&s->model_mu);
 }
 
+/* qwen_ios: stop a server running in this process (the app runs main() on a
+ * thread and restarts it to switch models).  Same path as SIGTERM: the accept
+ * loop ends, requests drain, resources (engine included) are released and
+ * main() returns.  persist_kv=0 skips the shutdown KV store (a model switch:
+ * the next model cannot use it).  Returns -1 if no server is listening. */
+int ds4_server_request_stop(int persist_kv) {
+    const int port = g_listen_port;
+    g_skip_shutdown_persist = persist_kv ? 0 : 1;
+    g_stop_requested = 1;
+    if (g_listen_fd < 0 || port <= 0) return -1;
+    /* wake accept(): a connection it closes at once */
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        (void)connect(fd, (struct sockaddr *)&a, sizeof(a));
+        close(fd);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    g_stop_requested = 0;          /* qwen_ios: main() can run again in-process */
+    g_skip_shutdown_persist = 0;
+    g_listen_port = 0;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = stop_signal_handler;
@@ -16156,6 +16530,9 @@ int main(int argc, char **argv) {
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
+        /* qwen_ios: checkpoints are keyed to this model file, not only to
+         * the architecture id + routed quant bits. */
+        ds4_kvstore_bind_model(&s.kv, engine);
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
@@ -16185,6 +16562,19 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: tracing session to %s", cfg.trace_path);
     }
 
+    /* before the worker starts: it reads g_qcap_server without a lock (set
+     * here, cleared in server_close_resources after the worker is joined) */
+    qwen_ios_idle_cap_attach(&s);
+    if (!s.batched_mode && s.slot_count == 1) {   /* worker_main keeps g_worker_busy */
+        pthread_mutex_lock(&g_app_mu);
+        g_app_server = &s;
+        pthread_mutex_unlock(&g_app_mu);
+    }
+    if (getenv("DS4_TEST_APP_BG")) {
+        if (!strncmp(getenv("DS4_TEST_APP_BG"), "sig,", 4)) signal(SIGUSR1, app_bg_test_on_signal);
+        pthread_t t;
+        if (pthread_create(&t, NULL, app_bg_test_thread, NULL) == 0) pthread_detach(t);
+    }
     pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;
     bool decode_thread_started = false;
@@ -16235,6 +16625,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_listen_fd = lfd;
+    g_listen_port = cfg.port;
     server_log(DS4_LOG_DEFAULT, "ds4-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {
@@ -16288,8 +16679,11 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&s.mu);
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
+    app_persist_detach();
 
-    for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
+    if (g_skip_shutdown_persist && s.kv.enabled)
+        server_log(DS4_LOG_KVCACHE, "ds4-server: shutdown KV persist skipped (in-process stop without persist)");
+    for (int i = 0; s.kv.enabled && !g_skip_shutdown_persist && i < s.slot_count; i++) {
         server_slot *slot = &s.slots[i];
         const ds4_tokens *tokens = ds4_session_tokens(slot->session);
         if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
@@ -21846,8 +22240,9 @@ static void test_kv_cache_file_size_must_fit_budget(void) {
     kv_disk_cache kc = {0};
     kc.budget_bytes = 1100;
 
-    TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 930, 0, NULL, NULL));
-    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 938, 0, NULL, NULL));
+    /* 64-byte KVC v2 header (+16 for the model identity) + 4 + text + payload */
+    TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 914, 0, NULL, NULL));
+    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 922, 0, NULL, NULL));
     TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 900, 40, NULL, NULL));
     TEST_ASSERT(!kv_cache_file_size_fits(&kc, UINT64_MAX, 1, 0, NULL, NULL));
 
@@ -21904,7 +22299,7 @@ static void test_kv_text_stub_file_model(const char *dir, const char *text,
     }
 
     uint8_t h[KV_CACHE_FIXED_HEADER];
-    ds4_kvstore_fill_header(h, model_id, 2, reason, 0, tokens, 0,
+    ds4_kvstore_fill_header(h, model_id, 2, NULL, reason, 0, tokens, 0,
                             32768, 100, 100, payload_bytes);
     uint8_t text_len[4];
     le_put32(text_len, (uint32_t)strlen(text));
@@ -21993,6 +22388,83 @@ static void test_kv_cache_lookup_rejects_wrong_model(void) {
     char *path = path_join(dir, name);
     unlink(path);
     free(path);
+    rmdir(dir);
+}
+
+/* qwen_ios: same architecture id + quant bits, another model file -> miss;
+ * KVC v1 (no identity) -> never loaded, still budgeted and evicted first. */
+static void test_kv_write_fp_file(const char *dir, const char *text, const uint8_t *fp,
+                                  int version, uint64_t last_used) {
+    char sha[41];
+    sha1_bytes_hex(text, strlen(text), sha);
+    char name[44];
+    snprintf(name, sizeof(name), "%.40s.kv", sha);
+    char *path = path_join(dir, name);
+    FILE *f = fopen(path, "wb");
+    TEST_ASSERT(f != NULL);
+    if (!f) { free(path); return; }
+    uint8_t h[KV_CACHE_FIXED_HEADER];
+    ds4_kvstore_fill_header(h, 0, 2, fp, KV_REASON_COLD, 0, 512, 0, 32768,
+                            last_used, last_used, 0);
+    size_t hb = sizeof(h);
+    if (version == 1) { h[3] = 1; hb = DS4_KVSTORE_V1_FIXED_HEADER; }
+    uint8_t tl[4];
+    le_put32(tl, (uint32_t)strlen(text));
+    TEST_ASSERT(fwrite(h, 1, hb, f) == hb);
+    TEST_ASSERT(fwrite(tl, 1, 4, f) == 4);
+    TEST_ASSERT(fwrite(text, 1, strlen(text), f) == strlen(text));
+    TEST_ASSERT(fclose(f) == 0);
+    free(path);
+}
+
+static void test_kv_cache_model_identity(void) {
+    char tmpl[] = "/tmp/ds4-kv-model-fp-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    uint8_t fa[DS4_MODEL_FP_BYTES], fb[DS4_MODEL_FP_BYTES];
+    memset(fa, 0xA1, sizeof(fa));
+    memset(fb, 0xA1, sizeof(fb));
+    fb[15] = 0xB2;   /* one byte apart */
+    test_kv_write_fp_file(dir, "model A rendered prefix", fa, 2, 200);
+    test_kv_write_fp_file(dir, "legacy rendered prefix", fa, 1, 300);
+
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    memcpy(kc.model_fp, fa, sizeof(fa));
+    int idx = ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768);
+    TEST_ASSERT(idx >= 0);
+    TEST_ASSERT(kc.len == 2);   /* the v1 file is listed (budget) ... */
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);  /* ... never loaded */
+
+    memcpy(kc.model_fp, fb, sizeof(fb));
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768) < 0);
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);
+    setenv("DS4_TEST_KV_IGNORE_MODEL_ID", "1", 1);   /* known-bad control */
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768) >= 0);
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);
+    unsetenv("DS4_TEST_KV_IGNORE_MODEL_ID");
+
+    /* the v1 file is the first victim even though it is the newest */
+    uint64_t total = 0;
+    for (int i = 0; i < kc.len; i++) total += kc.entry[i].file_size;
+    kc.budget_bytes = total - 1;
+    ds4_kvstore_evict(&kc, NULL, 0, NULL);
+    TEST_ASSERT(kc.len == 1 && !kc.entry[0].legacy);
+
+    kv_cache_close(&kc);
+    const char *texts[] = {"model A rendered prefix", "legacy rendered prefix"};
+    for (int i = 0; i < 2; i++) {
+        char sha[41];
+        sha1_bytes_hex(texts[i], strlen(texts[i]), sha);
+        char name[44];
+        snprintf(name, sizeof(name), "%.40s.kv", sha);
+        char *path = path_join(dir, name);
+        unlink(path);
+        free(path);
+    }
     rmdir(dir);
 }
 
@@ -22349,6 +22821,50 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
     unlink(cold_path);
     free(continued_path);
     free(cold_path);
+    rmdir(dir);
+}
+
+/* qwen_ios: opening the store removes the temp file of a write whose process
+ * died (iOS killed the app mid background save), keeps one whose writer is
+ * alive, and never touches other files. */
+static void test_kv_cache_open_removes_dead_writer_tmp(void) {
+    char tmpl[] = "/tmp/ds4-kv-stale-tmp-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    TEST_ASSERT(child > 0);
+    waitpid(child, NULL, 0);   /* reaped: its pid names a dead writer */
+    const char *sha = "3333333333333333333333333333333333333333";
+    enum { N = 6 };
+    char names[N][96];
+    /* removed: dead writer (entry, staged payload), live writer but 7 h old */
+    snprintf(names[0], 96, "%s.kv.tmp.%ld", sha, (long)child);
+    snprintf(names[1], 96, "payload.kv.tmp.%ld.AbC123", (long)child);
+    snprintf(names[2], 96, "%s.kv.tmp.%ld", sha, (long)getppid());
+    /* kept: live writer, recent; not ours */
+    snprintf(names[3], 96, "payload.kv.tmp.%ld.XyZ789", (long)getppid());
+    snprintf(names[4], 96, "%s.kv.tmpx.%ld", sha, (long)child);
+    snprintf(names[5], 96, "other.kv.tmp.%ld", (long)child);
+    const bool removed[N] = {true, true, true, false, false, false};
+    char *paths[N];
+    for (int i = 0; i < N; i++) {
+        paths[i] = path_join(dir, names[i]);
+        FILE *fp = fopen(paths[i], "wb");
+        TEST_ASSERT(fp != NULL);
+        if (fp) { fputs("partial", fp); fclose(fp); }
+    }
+    struct timeval old[2];
+    gettimeofday(&old[0], NULL);
+    old[0].tv_sec -= 7 * 3600;
+    old[1] = old[0];
+    TEST_ASSERT(utimes(paths[2], old) == 0);
+    kv_disk_cache kc = {0};
+    TEST_ASSERT(kv_cache_open(&kc, dir, 64, false, kv_cache_default_options()));
+    for (int i = 0; i < N; i++) TEST_ASSERT((access(paths[i], F_OK) != 0) == removed[i]);
+    kv_cache_close(&kc);
+    for (int i = 0; i < N; i++) { unlink(paths[i]); free(paths[i]); }
     rmdir(dir);
 }
 
@@ -23410,6 +23926,7 @@ static void ds4_server_unit_tests_run(void) {
     test_sha1_bytes_hex_matches_known_vector();
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
+    test_kv_cache_model_identity();
     test_kv_cache_lookup_rejects_stale_payload_abi();
     test_kv_cache_eviction_values_fresh_snapshots();
     test_kv_cache_eviction_prefers_anchor_reason();
@@ -23420,6 +23937,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
+    test_kv_cache_open_removes_dead_writer_tmp();
     test_kv_cache_eviction_lru_beats_old_hits();
     test_kv_cache_eviction_never_evicts_last_stored();
     test_kv_cache_max_entry_is_quarter_budget();

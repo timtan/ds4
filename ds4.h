@@ -319,6 +319,14 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
  * KV files with the previously-zero reserved byte remain Flash-compatible;
  * Pro and later shapes must use nonzero ids. */
 int ds4_engine_model_id(ds4_engine *e);
+/* qwen_ios: identity of the loaded model file(s), for KV checkpoint
+ * compatibility.  ds4_engine_model_id() names only the architecture, so two
+ * quantizations of one architecture (same routed bits) share it; this one is
+ * a 128-bit hash of the file size, the whole GGUF directory (metadata + tensor
+ * names / shapes / types / offsets) and fixed samples of tensor data, plus the
+ * same for a separate --mtp-model file.  Computed once at load. */
+#define DS4_MODEL_FP_BYTES 16
+void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
@@ -664,12 +672,20 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
 
 uint64_t ds4_session_payload_bytes(ds4_session *s);
+/* qwen_ios: stage into dir (NULL = $TMPDIR, same as ds4_session_stage_payload). */
+int ds4_session_stage_payload_in(ds4_session *s, const char *dir,
+                                 ds4_session_payload_file *out,
+                                 char *err, size_t errlen);
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen);
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
                                      FILE *fp, char *err, size_t errlen);
 void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+/* qwen_ios (app in the background, inference idle): while on, Qwen snapshots
+ * written by this thread wait for committed GPU work without submitting any
+ * (iOS refuses background GPU work).  Metal only; elsewhere a no-op. */
+void ds4_qwen_ios_host_only_save(int on);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);

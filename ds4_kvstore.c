@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,9 @@
 #define KV_CACHE_MAGIC0 'K'
 #define KV_CACHE_MAGIC1 'V'
 #define KV_CACHE_MAGIC2 'C'
-#define KV_CACHE_VERSION 1u
+/* 2 (qwen_ios): the header carries the model file identity (bytes 48..63). */
+#define KV_CACHE_VERSION 2u
+#define KV_CACHE_VERSION_LEGACY 1u
 /* Header byte 20 carries the graph-payload ABI.  It is separate from the outer
  * file version because the KVC envelope can remain stable while the serialized
  * ds4_session internals become unsafe to restore across runtime changes. */
@@ -392,6 +395,7 @@ static void kv_cache_push(ds4_kvstore *kc, ds4_kvstore_entry e) {
 
 void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
                              uint8_t model_id, uint8_t quant_bits,
+                             const uint8_t model_fp[DS4_MODEL_FP_BYTES],
                              uint8_t reason, uint8_t ext_flags,
                              uint32_t tokens, uint32_t hits, uint32_t ctx_size,
                              uint64_t created_at, uint64_t last_used,
@@ -412,6 +416,34 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
     kv_le_put64(h + 24, created_at);
     kv_le_put64(h + 32, last_used);
     kv_le_put64(h + 40, payload_bytes);
+    if (model_fp) memcpy(h + DS4_KVSTORE_MODEL_FP_OFFSET, model_fp, DS4_MODEL_FP_BYTES);
+}
+
+void ds4_kvstore_bind_model(ds4_kvstore *kc, ds4_engine *engine) {
+    if (kc && engine) ds4_engine_model_fingerprint(engine, kc->model_fp);
+}
+
+static bool kv_ignore_model_identity(void) {
+    const char *v = getenv("DS4_TEST_KV_IGNORE_MODEL_ID");
+    return v && !strcmp(v, "1");
+}
+
+static bool kv_model_fp_equal(const uint8_t *a, const uint8_t *b) {
+    return kv_ignore_model_identity() || !memcmp(a, b, DS4_MODEL_FP_BYTES);
+}
+
+bool ds4_kvstore_entry_model_ok(const ds4_kvstore *kc, const ds4_kvstore_entry *e) {
+    if (!kc || !e || e->legacy) return false;
+    return kv_model_fp_equal(e->model_fp, kc->model_fp);
+}
+
+static void kv_fp_hex(const uint8_t fp[DS4_MODEL_FP_BYTES], char out[2 * DS4_MODEL_FP_BYTES + 1]) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < (int)DS4_MODEL_FP_BYTES; i++) {
+        out[2 * i] = hex[fp[i] >> 4];
+        out[2 * i + 1] = hex[fp[i] & 15];
+    }
+    out[2 * DS4_MODEL_FP_BYTES] = '\0';
 }
 
 /* routed-expert quantizations whose checkpoints the store keys on */
@@ -438,11 +470,45 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
     e->created_at = kv_le_get64(h + 24);
     e->last_used = kv_le_get64(h + 32);
     e->payload_bytes = kv_le_get64(h + 40);
+    memcpy(e->model_fp, h + DS4_KVSTORE_MODEL_FP_OFFSET, DS4_MODEL_FP_BYTES);
+    e->legacy = false;
     uint8_t tb[4];
     if (fread(tb, 1, sizeof(tb), fp) != sizeof(tb)) return false;
     *text_bytes = ds4_kvstore_le_get32(tb);
     e->text_bytes = *text_bytes;
     return e->tokens != 0 && ds4_kvstore_quant_bits_supported(e->quant_bits);
+}
+
+/* qwen_ios: a KVC v1 file (no model identity).  Parsed only so the budget can
+ * count and evict it; e->legacy keeps it from ever being loaded. */
+static bool kv_read_legacy_entry(const char *path, const struct stat *st,
+                                 const char sha[41], ds4_kvstore_entry *out) {
+    if (st->st_size < (off_t)(DS4_KVSTORE_V1_FIXED_HEADER + 4)) return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    uint8_t h[DS4_KVSTORE_V1_FIXED_HEADER + 4];
+    const bool ok = fread(h, 1, sizeof(h), fp) == sizeof(h);
+    fclose(fp);
+    if (!ok || h[0] != KV_CACHE_MAGIC0 || h[1] != KV_CACHE_MAGIC1 ||
+        h[2] != KV_CACHE_MAGIC2 || h[3] != KV_CACHE_VERSION_LEGACY) return false;
+    ds4_kvstore_entry e = {0};
+    e.legacy = true;
+    e.quant_bits = h[4];
+    e.reason = h[5] <= DS4_KVSTORE_REASON_AGENT_SESSION ? h[5] : DS4_KVSTORE_REASON_UNKNOWN;
+    e.ext_flags = h[6];
+    e.model_id = h[7];
+    e.tokens = ds4_kvstore_le_get32(h + 8);
+    e.hits = ds4_kvstore_le_get32(h + 12);
+    e.ctx_size = ds4_kvstore_le_get32(h + 16);
+    e.created_at = kv_le_get64(h + 24);
+    e.last_used = kv_le_get64(h + 32);
+    e.payload_bytes = kv_le_get64(h + 40);
+    e.text_bytes = ds4_kvstore_le_get32(h + DS4_KVSTORE_V1_FIXED_HEADER);
+    memcpy(e.sha, sha, 41);
+    e.path = kv_xstrdup(path);
+    e.file_size = (uint64_t)st->st_size;
+    *out = e;
+    return true;
 }
 
 bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
@@ -457,7 +523,7 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
     uint32_t text_bytes = 0;
     bool ok = ds4_kvstore_read_header(fp, &e, &text_bytes);
     fclose(fp);
-    if (!ok) return false;
+    if (!ok) return kv_read_legacy_entry(path, &st, sha, out);
     const uint64_t fixed = DS4_KVSTORE_FIXED_HEADER + 4ull;
     if (UINT64_MAX - fixed < (uint64_t)text_bytes ||
         UINT64_MAX - fixed - (uint64_t)text_bytes < e.payload_bytes)
@@ -482,7 +548,15 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
         if (!ds4_kvstore_sha_hex_name(de->d_name, sha)) continue;
         char *path = ds4_kvstore_path_join(kc->dir, de->d_name);
         ds4_kvstore_entry e = {0};
-        if (ds4_kvstore_read_entry_file(path, sha, &e)) kv_cache_push(kc, e);
+        if (ds4_kvstore_read_entry_file(path, sha, &e)) {
+            if (e.legacy && !kc->legacy_logged) {
+                kc->legacy_logged = true;
+                kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                        "%s: kv cache has old-format (KVC v1, no model identity) entries, e.g. %s: never loaded, evicted first",
+                        kv_log_name(kc), path);
+            }
+            kv_cache_push(kc, e);
+        }
         free(path);
     }
     closedir(d);
@@ -497,7 +571,7 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
     if (ok) {
         uint8_t h[DS4_KVSTORE_FIXED_HEADER];
         uint64_t now = (uint64_t)time(NULL);
-        ds4_kvstore_fill_header(h, e.model_id, e.quant_bits, e.reason, e.ext_flags,
+        ds4_kvstore_fill_header(h, e.model_id, e.quant_bits, e.model_fp, e.reason, e.ext_flags,
                                 e.tokens, hits, e.ctx_size,
                                 e.created_at, now, e.payload_bytes);
         ok = fseek(fp, 0, SEEK_SET) == 0 &&
@@ -515,6 +589,8 @@ static bool kv_cache_incoming_supersedes_continued(
     if (e->text_bytes == 0 || e->text_bytes > SIZE_MAX) return false;
     if ((size_t)e->text_bytes >= incoming->text_len) return false;
     if (e->model_id != incoming->model_id) return false;
+    if (e->legacy) return false;
+    if (incoming->model_fp && !kv_model_fp_equal(e->model_fp, incoming->model_fp)) return false;
     if (incoming->reject_different_quant &&
         e->quant_bits != incoming->quant_bits)
         return false;
@@ -584,6 +660,7 @@ static int kv_cache_victim_cmp(const ds4_kvstore_entry *a, bool sa,
                                const ds4_tokens *live,
                                uint64_t now) {
     if (sa != sb) return sa ? -1 : 1;
+    if (a->legacy != b->legacy) return a->legacy ? -1 : 1;   /* can never be loaded */
     const uint64_t ua = kv_cache_entry_used_at(a);
     const uint64_t ub = kv_cache_entry_used_at(b);
     if (ua != ub) return ua < ub ? -1 : 1;
@@ -691,6 +768,57 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     free(superseded);
 }
 
+/* qwen_ios: a store write goes to "<sha>.kv.tmp.<pid>" (its payload is
+ * staged first in "payload.kv.tmp.<pid>.XXXXXX") and is renamed when
+ * complete, so a process killed mid-write (iOS terminating a suspended app
+ * during a background save) never leaves a partial .kv, only these temp
+ * files.  They are not .kv files, so the budget never sees them: remove the
+ * ones whose writer is gone, and any older than a few hours (a reused pid). */
+#define KV_CACHE_STALE_TMP_SECONDS (6 * 3600)
+
+/* qwen_ios: set by the background save on its own thread (the app may be
+ * killed right after): its entry is fsynced before the rename publishes it.
+ * Foreground writes (cold anchor, evict, continued) keep fflush + rename. */
+static _Thread_local int g_kvstore_durable;
+void ds4_kvstore_set_durable_writes(int on) { g_kvstore_durable = on != 0; }
+static long kv_cache_tmp_writer_pid(const char *name) {
+    const char *t = strstr(name, ".kv.tmp.");
+    if (!t) return -1;
+    const size_t prefix = (size_t)(t - name);
+    if (prefix == 40) {
+        for (size_t i = 0; i < 40; i++) if (!isxdigit((unsigned char)name[i])) return -1;
+    } else if (prefix != 7 || strncmp(name, "payload", 7)) {
+        return -1;
+    }
+    char *end = NULL;
+    const long pid = strtol(t + 8, &end, 10);
+    if (!end || end == t + 8 || pid <= 0) return -1;
+    if (prefix == 40 ? *end != '\0' : *end != '.') return -1;
+    return pid;
+}
+
+static void kv_cache_remove_stale_tmp(ds4_kvstore *kc) {
+    DIR *d = opendir(kc->dir);
+    if (!d) return;
+    const time_t now = time(NULL);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const long pid = kv_cache_tmp_writer_pid(de->d_name);
+        if (pid <= 0) continue;
+        char *path = ds4_kvstore_path_join(kc->dir, de->d_name);
+        struct stat st;
+        const bool old = stat(path, &st) == 0 && now - st.st_mtime > KV_CACHE_STALE_TMP_SECONDS;
+        /* another process (Mac: several servers may share a dir) still writing */
+        const bool alive = pid != (long)getpid() && (kill((pid_t)pid, 0) == 0 || errno != ESRCH);
+        if ((!alive || old) && unlink(path) == 0)
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache removed unfinished write %s (%s)", kv_log_name(kc), de->d_name,
+                    alive ? "older than 6 h" : "writer gone");
+        free(path);
+    }
+    closedir(d);
+}
+
 bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
                       bool reject_different_quant, ds4_kvstore_options opt,
                       const char *log_name,
@@ -713,6 +841,7 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     kc->budget_bytes = budget_mb * 1024ull * 1024ull;
     kc->reject_different_quant = reject_different_quant;
     kc->opt = opt;
+    kv_cache_remove_stale_tmp(kc);
     ds4_kvstore_evict(kc, NULL, 0, NULL);
     kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
             "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
@@ -939,7 +1068,8 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
     if (access(path, F_OK) != 0) return false;
     ds4_kvstore_entry e = {0};
     if (!ds4_kvstore_read_entry_file(path, sha, &e)) return false;
-    bool compatible = e.model_id == (uint8_t)model_id &&
+    const bool model_ok = ds4_kvstore_entry_model_ok(kc, &e);
+    bool compatible = e.model_id == (uint8_t)model_id && model_ok &&
                       (!kc->reject_different_quant ||
                        e.quant_bits == (uint8_t)quant_bits) &&
                       e.ctx_size <= (uint32_t)ctx_size &&
@@ -948,8 +1078,8 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
     if (!compatible) {
         if (unlink(path) == 0) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache replaced incompatible file %s",
-                    kv_log_name(kc), path);
+                    "%s: kv cache replaced incompatible file%s %s",
+                    kv_log_name(kc), model_ok ? "" : " reason=model-mismatch", path);
         }
         return false;
     }
@@ -998,7 +1128,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
         if (ok && ignored > 0) {
             uint8_t h[DS4_KVSTORE_FIXED_HEADER];
             uint64_t now = (uint64_t)time(NULL);
-            ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.reason,
+            ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.model_fp, hdr.reason,
                                     (uint8_t)(hdr.ext_flags | hooks->ext_flag),
                                     hdr.tokens, hdr.hits, hdr.ctx_size,
                                     hdr.created_at, now, hdr.payload_bytes);
@@ -1037,6 +1167,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         return false;
     }
     const int model_id = ds4_engine_model_id(engine);
+    ds4_kvstore_bind_model(kc, engine);
 
     char save_err[160] = {0};
     const ds4_tokens *live_tokens = ds4_session_tokens(session);
@@ -1091,15 +1222,50 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                      quant_bits, ds4_session_ctx(session))) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
         memcpy(kc->protect_sha, sha, sizeof(kc->protect_sha));
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache already stored tokens=%d reason=%s (payload not rewritten)",
+                kv_log_name(kc), store_tokens.len, reason);
         free(text);
         free(path);
         ds4_tokens_free(&store_tokens);
         return true;
     }
 
+    /* qwen_ios: check the size before staging (a 128K checkpoint is ~3.6 GiB
+     * of staging I/O that the cap below would then throw away).  Only a
+     * checkpoint clearly over the limit (the estimate alone, without the
+     * store's 1% slack, beyond the limit plus 1%) is skipped here; inside that
+     * margin the checks after staging decide, as before. */
+    const uint64_t payload_est = ds4_session_payload_bytes(session);
+    if (payload_est > 0) {
+        uint64_t pre_file = 0, pre_required = 0;
+        (void)ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_est,
+                                         trailer_est_bytes, &pre_file, &pre_required);
+        const uint64_t cap = ds4_kvstore_max_entry_bytes(kc);
+        const uint64_t lim = kc->budget_bytes && kc->budget_bytes < cap ? kc->budget_bytes : cap;
+        const bool over = pre_file > 0 && lim != UINT64_MAX && pre_file > lim + lim / 100u;
+        if (over) {
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache skipped tokens=%d reason=%s before staging: checkpoint %.2f MiB (%.2f MiB with safety) exceeds %s %.2f MiB (budget %.2f MiB, per-entry cap %u%%); this conversation will re-prefill",
+                    kv_log_name(kc),
+                    store_tokens.len,
+                    reason,
+                    (double)pre_file / (1024.0 * 1024.0),
+                    (double)pre_required / (1024.0 * 1024.0),
+                    lim == cap ? "the per-entry cap" : "the budget",
+                    (double)lim / (1024.0 * 1024.0),
+                    (double)kc->budget_bytes / (1024.0 * 1024.0),
+                    DS4_KVSTORE_MAX_ENTRY_PERCENT);
+            free(text);
+            free(path);
+            ds4_tokens_free(&store_tokens);
+            return false;
+        }
+    }
+
     ds4_session_payload_file staged = {0};
-    if (ds4_session_stage_payload(session, &staged,
-                                  save_err, sizeof(save_err)) != 0) {
+    if (ds4_session_stage_payload_in(session, kc->dir, &staged,
+                                     save_err, sizeof(save_err)) != 0) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache skipped tokens=%d reason=%s because KV payload staging failed: %s",
                 kv_log_name(kc),
@@ -1114,6 +1280,10 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         return false;
     }
     uint64_t payload_bytes = staged.bytes;
+    if (payload_est > 0 && payload_est != payload_bytes)
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache payload estimate %llu != staged %llu bytes (size pre-check is approximate)",
+                kv_log_name(kc), (unsigned long long)payload_est, (unsigned long long)payload_bytes);
 
     uint64_t est_file_bytes = 0, est_required_bytes = 0;
     if (!ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_bytes,
@@ -1162,6 +1332,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         .quant_bits = (uint8_t)quant_bits,
         .ctx_size = (uint32_t)ds4_session_ctx(session),
         .reject_different_quant = kc->reject_different_quant,
+        .model_fp = kc->model_fp,
     };
     ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
 
@@ -1187,7 +1358,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
     uint8_t ext_flags = trailer_est_bytes > 0 && hooks ? hooks->ext_flag : 0;
     if (text_override) ext_flags |= cache_text_ext;
-    ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
+    ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits, kc->model_fp,
                             reason_code, ext_flags,
                             (uint32_t)store_tokens.len, 0,
                             (uint32_t)ds4_session_ctx(session),
@@ -1202,7 +1373,8 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
               ds4_session_write_staged_payload(&staged, fp,
                                                save_err, sizeof(save_err)) == 0 &&
               kv_trailer_write(hooks, fp, text, &trailer_bytes) &&
-              fflush(fp) == 0;
+              fflush(fp) == 0 &&
+              (!g_kvstore_durable || fsync(fileno(fp)) == 0);   /* background save: on disk before the rename */
     int saved_errno = errno;
     if (fclose(fp) != 0) {
         if (!saved_errno) saved_errno = errno;
@@ -1313,6 +1485,22 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
         if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
         if ((int)e->tokens < kc->opt.min_tokens) continue;
         if (e->model_id != (uint8_t)model_id) continue;
+        if (!ds4_kvstore_entry_model_ok(kc, e)) {
+            /* qwen_ios: same architecture, another model file (or a v1 file
+             * with no identity): a miss.  Log it when it would have matched. */
+            char sha[41];
+            ds4_kvstore_sha1_bytes_hex(prompt_text, (size_t)e->text_bytes, sha);
+            if (!strcmp(sha, e->sha)) {
+                char have[2 * DS4_MODEL_FP_BYTES + 1], want[2 * DS4_MODEL_FP_BYTES + 1];
+                kv_fp_hex(e->model_fp, have);
+                kv_fp_hex(kc->model_fp, want);
+                kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                        "%s: kv cache miss reason=%s tokens=%u entry_model=%s this_model=%s file=%s",
+                        kv_log_name(kc), e->legacy ? "old-format" : "model-mismatch",
+                        e->tokens, e->legacy ? "none" : have, want, e->path ? e->path : "?");
+            }
+            continue;
+        }
         if ((uint32_t)ctx_size < e->ctx_size) continue;
         if (kc->reject_different_quant && e->quant_bits != (uint8_t)quant_bits) continue;
         if (best >= 0) {
@@ -1341,6 +1529,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     const int quant_bits = ds4_engine_routed_quant_bits(engine);
     if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
     const int model_id = ds4_engine_model_id(engine);
+    ds4_kvstore_bind_model(kc, engine);
     const size_t prompt_bytes = strlen(prompt_text);
     int idx = ds4_kvstore_find_text_prefix(kc, prompt_text, model_id, quant_bits,
                                            ds4_session_ctx(session));
@@ -1363,6 +1552,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
         if (hdr.model_id != (uint8_t)model_id) {
             header_ok = false;
             fail_reason = "cached checkpoint was written for a different model";
+        } else if (!ds4_kvstore_entry_model_ok(kc, &hdr)) {
+            header_ok = false;
+            fail_reason = "reason=model-mismatch (cached checkpoint was written by a different model file)";
         } else if ((uint64_t)text_bytes > prompt_bytes) {
             header_ok = false;
             fail_reason = "cached text is longer than prompt";

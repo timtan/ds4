@@ -8,7 +8,13 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define DS4_KVSTORE_FIXED_HEADER 48u
+/* qwen_ios KVC v2: the v1 48-byte header + the 16-byte model identity
+ * (ds4_engine_model_fingerprint) at bytes 48..63.  v1 files carry no identity
+ * and are never loaded (any model); they still count against the budget and
+ * are the first eviction victims. */
+#define DS4_KVSTORE_FIXED_HEADER 64u
+#define DS4_KVSTORE_MODEL_FP_OFFSET 48u
+#define DS4_KVSTORE_V1_FIXED_HEADER 48u
 #define DS4_KVSTORE_DEFAULT_MB 4096
 #define DS4_KVSTORE_HIT_HALF_LIFE_SECONDS (6ull * 60ull * 60ull)
 /* One checkpoint may use at most this share of the disk budget.  A checkpoint
@@ -48,6 +54,11 @@ typedef struct {
     /* Stored in header byte 7.  Flash is 0 for backward compatibility with
      * older cache files where this reserved byte was always written as zero. */
     uint8_t model_id;
+    /* qwen_ios: the model file identity it was written with (v2 header). */
+    uint8_t model_fp[DS4_MODEL_FP_BYTES];
+    /* qwen_ios: a v1 (pre-identity) file: listed for the budget and eviction
+     * only, never loaded. */
+    bool legacy;
     uint8_t reason;
     uint32_t tokens;
     uint32_t hits;
@@ -73,6 +84,10 @@ typedef struct {
     char *dir;
     uint64_t budget_bytes;
     bool reject_different_quant;
+    /* qwen_ios: identity of the model this store reads and writes for
+     * (ds4_kvstore_bind_model); entries with another identity are misses. */
+    uint8_t model_fp[DS4_MODEL_FP_BYTES];
+    bool legacy_logged;
     ds4_kvstore_options opt;
     int continued_last_store_tokens;
     /* sha of the checkpoint this store wrote last: never an eviction victim
@@ -93,6 +108,7 @@ typedef struct {
     uint8_t quant_bits;
     uint32_t ctx_size;
     bool reject_different_quant;
+    const uint8_t *model_fp;   /* qwen_ios: NULL = the store's */
 } ds4_kvstore_eviction_context;
 
 typedef struct {
@@ -123,6 +139,13 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
                       void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                       void *log_ud);
 void ds4_kvstore_close(ds4_kvstore *kc);
+/* qwen_ios: key the store to this engine's model file identity.  The load and
+ * store entry points also bind from their engine argument. */
+void ds4_kvstore_bind_model(ds4_kvstore *kc, ds4_engine *engine);
+/* qwen_ios: does this entry belong to the store's model?  (false for v1
+ * files; DS4_TEST_KV_IGNORE_MODEL_ID=1 skips the identity compare: the
+ * known-bad control of the model-mismatch tests.) */
+bool ds4_kvstore_entry_model_ok(const ds4_kvstore *kc, const ds4_kvstore_entry *e);
 void ds4_kvstore_clear(ds4_kvstore *kc);
 void ds4_kvstore_entry_free(ds4_kvstore_entry *e);
 
@@ -151,6 +174,8 @@ void ds4_kvstore_restore_suppressed_continued(ds4_kvstore *kc,
                                               int suppressed_tokens);
 
 uint64_t ds4_kvstore_max_entry_bytes(const ds4_kvstore *kc);
+/* qwen_ios: on this thread, fsync each stored entry before its rename (background save). */
+void ds4_kvstore_set_durable_writes(int on);
 bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
                                 uint64_t text_bytes,
                                 uint64_t payload_bytes,
@@ -210,6 +235,7 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
                                  ds4_kvstore_entry *out);
 void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
                              uint8_t model_id, uint8_t quant_bits,
+                             const uint8_t model_fp[DS4_MODEL_FP_BYTES],
                              uint8_t reason, uint8_t ext_flags,
                              uint32_t tokens, uint32_t hits, uint32_t ctx_size,
                              uint64_t created_at, uint64_t last_used,

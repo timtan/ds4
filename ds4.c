@@ -57,6 +57,12 @@ int proc_pid_rusage(int pid, int flavor, void **buffer);
  * ds4_metal.m; these weak no-ops keep CPU / CUDA builds linking. */
 __attribute__((weak)) void ds4_rl_mark(int kind, int layer) { (void)kind; (void)layer; }
 __attribute__((weak)) void ds4_rl_set_layer(int layer) { (void)layer; }
+
+/* qwen_ios (background KV save): set on the thread that writes the snapshot
+ * while the app is in the background (see ds4_qwen_ios_host_only_save). */
+static _Thread_local int g_qwen_ios_host_only_save;
+void ds4_qwen_ios_host_only_save(int on) { g_qwen_ios_host_only_save = on != 0; }
+
 #include "ds4.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
@@ -1412,7 +1418,7 @@ static const uint64_t iq2xxs_grid[256] = {
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 };
 
-/* qwen_ios patch: IQ3_XXS codebook (Qwen4 routed experts). */
+/* qwen_ios patch: IQ codebooks (Qwen4 routed experts). */
 #include "ds4_iq_grids.inc"
 
 
@@ -2538,6 +2544,9 @@ enum {
     DS4_TENSOR_Q6_K     = 14,
     DS4_TENSOR_Q8_K     = 15,
     DS4_TENSOR_IQ2_XXS  = 16,
+    DS4_TENSOR_IQ2_XS   = 17,
+    DS4_TENSOR_IQ3_S    = 21,
+    DS4_TENSOR_IQ2_S    = 22,
     DS4_TENSOR_IQ3_XXS  = 18,   /* qwen_ios patch: Qwen4 routed experts only */
     DS4_TENSOR_I8       = 24,
     DS4_TENSOR_I32      = 26,
@@ -2572,6 +2581,7 @@ typedef struct ds4_model {
     uint64_t size;       /* Addressable weights, excluding disk-only n-grams. */
     uint64_t file_size;
     bool non_routed_weights_locked;
+    bool va_reserved;    /* qwen_ios: mapped inside g_model_va (model_release_range) */
 
     uint32_t version;
     uint64_t n_kv;
@@ -2809,6 +2819,76 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
     return true;
 }
 
+/* qwen_ios (in-process model switch): the main model is mapped into one
+ * process-wide address-space reservation that outlives the engine.  iOS gives
+ * a process a limited virtual address space; after a ~54 GB model is unmapped,
+ * other mappings made while it was loaded can leave no hole large enough for a
+ * slightly larger model ("cannot mmap model: Cannot allocate memory").  The
+ * reservation (DS4_MODEL_VA_RESERVE_MB, set by the app to its largest model)
+ * keeps that hole: model_close turns the range back into PROT_NONE anonymous
+ * memory instead of unmapping it, and the next model is mapped MAP_FIXED at
+ * the same address.  Without the variable nothing changes. */
+static uint8_t *g_model_va;
+static uint64_t g_model_va_size;
+static bool g_model_va_in_use;
+static _Thread_local bool g_model_open_main;   /* set around the engine's main model_open (this thread only) */
+
+static uint64_t model_va_reserve_bytes(void) {
+    const char *v = getenv("DS4_MODEL_VA_RESERVE_MB");
+    if (!v || !v[0]) return 0;
+    const unsigned long long mb = strtoull(v, NULL, 10);
+    return mb > 0 && mb < (1ull << 40) ? (uint64_t)mb << 20 : 0;
+}
+
+/* Give back [p, p + len) of a model mapping: munmap, or (inside the
+ * reservation) replace it with PROT_NONE so no other mapping lands there. */
+static int model_release_range(const ds4_model *m, const uint8_t *p, uint64_t len) {
+    if (!len) return 0;
+    if (m->va_reserved) {
+        void *r = mmap((void *)p, (size_t)len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        return r == MAP_FAILED ? -1 : 0;
+    }
+    return munmap((void *)p, (size_t)len);
+}
+
+/* Map the main model file into the reservation (making or growing it if
+ * needed); NULL = no reservation configured or it could not be made (the
+ * caller then maps normally). */
+static void *model_map_reserved(int fd, uint64_t file_size, int flags, const char *path) {
+    const uint64_t want = model_va_reserve_bytes();
+    if (!want && !g_model_va) return NULL;
+    const long page = sysconf(_SC_PAGESIZE);
+    const uint64_t need = align_up(file_size, page > 0 ? (uint64_t)page : 16384u);
+    if (g_model_va_in_use) return NULL;   /* a second main model at once: not ours */
+    if (g_model_va && need > g_model_va_size) {   /* grow: give the old hole back first */
+        munmap(g_model_va, (size_t)g_model_va_size);
+        g_model_va = NULL;
+        g_model_va_size = 0;
+    }
+    if (!g_model_va) {
+        const uint64_t size = need > want ? need : align_up(want, page > 0 ? (uint64_t)page : 16384u);
+        void *r = mmap(NULL, (size_t)size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (r == MAP_FAILED) {
+            fprintf(stderr, "ds4: model address-space reservation of %.2f GiB failed (%s); mapping %s normally\n",
+                    (double)size / 1073741824.0, strerror(errno), path);
+            return NULL;
+        }
+        g_model_va = r;
+        g_model_va_size = size;
+        fprintf(stderr, "ds4: model address-space reservation %.2f GiB at %p\n", (double)size / 1073741824.0, r);
+    }
+    void *map = mmap(g_model_va, (size_t)file_size, PROT_READ, flags | MAP_FIXED, fd, 0);
+    if (map == MAP_FAILED) {
+        /* keep the hole (best effort) and let the caller map normally */
+        fprintf(stderr, "ds4: mapping %s into the address-space reservation failed (%s); mapping it normally\n",
+                path, strerror(errno));
+        (void)mmap(g_model_va, (size_t)g_model_va_size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        return NULL;
+    }
+    g_model_va_in_use = true;
+    return map;
+}
+
 static void model_close(ds4_model *m) {
     if (!m) return;
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
@@ -2816,7 +2896,15 @@ static void model_close(ds4_model *m) {
     free(m->ngram_index);
     free(m->kv);
     free(m->tensors);
-    if (m->map) munmap((void *)m->map, (size_t)m->size);
+    if (m->map) {
+        if (m->va_reserved) {
+            /* the whole reservation back to PROT_NONE (tails were already) */
+            (void)model_release_range(m, g_model_va, g_model_va_size);
+            g_model_va_in_use = false;
+        } else {
+            munmap((void *)m->map, (size_t)m->size);
+        }
+    }
     if (m->fd >= 0) close(m->fd);
     memset(m, 0, sizeof(*m));
     m->fd = -1;
@@ -2979,7 +3067,7 @@ static void model_unmap_engram(ds4_model *m) {
     if (page <= 0 || start % (uint64_t)page || resident_end > start ||
         tables[1]->abs_offset < start + tables[0]->bytes)
         ds4_die("V4.1 Engram tables must follow the page-aligned main weights");
-    if (munmap((void *)(m->map + start), (size_t)(m->size - start)) != 0)
+    if (model_release_range(m, m->map + start, m->size - start) != 0)
         ds4_die_errno("cannot unmap disk-only region", "Engram");
     m->size = start;
 }
@@ -3085,7 +3173,7 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     (void)posix_fadvise(fd, (off_t)table->abs_offset, (off_t)table->bytes, POSIX_FADV_NOREUSE);
 #endif
 #endif
-    if (munmap((void *)(m->map + table->abs_offset), (size_t)(m->size - table->abs_offset)))
+    if (model_release_range(m, m->map + table->abs_offset, m->size - table->abs_offset))
         ds4_die_errno("cannot unmap disk-only n-grams", path);
     m->size = table->abs_offset;
     m->ngram_fd = fd;
@@ -3192,7 +3280,13 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     if (map == MAP_FAILED) ds4_die_errno("cannot reserve model address space", path);
     free(m->kv);
     free(m->tensors);
-    munmap((void *)m->map, m->size);
+    if (m->va_reserved) {   /* split models do not use the reservation */
+        (void)model_release_range(m, g_model_va, g_model_va_size);
+        g_model_va_in_use = false;
+        m->va_reserved = false;
+    } else {
+        munmap((void *)m->map, m->size);
+    }
     int expected = 0;
     for (int i = 0; i < 3; i++) {
         uint64_t length = i == 2 ? last_header : sizes[i];
@@ -3248,14 +3342,23 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
  * MTLBuffers; CPU uses a private read-only mapping to avoid Darwin VM stress.
  * Tokenizer-only callers pass prefetch_cpu=false so inspecting tokens never
  * walks the huge tensor payload. */
-static void model_open(ds4_model *m, const char *path, bool metal_mapping,
+/* Returns false (main model only: g_model_open_main) when the file cannot be
+ * opened or mapped, so an in-process server returns an error instead of
+ * exiting (the app then reverts a model switch).  Every other failure, and
+ * every failure of the other model_open callers, still dies. */
+static bool model_open(ds4_model *m, const char *path, bool metal_mapping,
                        bool prefetch_cpu) {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
     m->ngram_fd = -1;
+    const bool main_model = g_model_open_main;
 
     int fd = open(path, O_RDONLY);
-    if (fd == -1) ds4_die_errno("cannot open model", path);
+    if (fd == -1) {
+        if (!main_model) ds4_die_errno("cannot open model", path);
+        fprintf(stderr, "ds4: cannot open model '%s': %s\n", path, strerror(errno));
+        return false;
+    }
 
     struct stat st;
     if (fstat(fd, &st) == -1) ds4_die_errno("cannot stat model", path);
@@ -3274,11 +3377,22 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
      * avoids that VM accounting path while preserving normal file-backed reads.
      */
     const int mmap_flags = metal_mapping ? MAP_SHARED : MAP_PRIVATE;
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, mmap_flags, fd, 0);
-    if (map == MAP_FAILED) ds4_die_errno("cannot mmap model", path);
+    void *map = main_model ? model_map_reserved(fd, (uint64_t)st.st_size, mmap_flags, path) : NULL;
+    const bool reserved = map != NULL;
+    if (!map) map = mmap(NULL, (size_t)st.st_size, PROT_READ, mmap_flags, fd, 0);
+    if (map == MAP_FAILED) {
+        if (!main_model) ds4_die_errno("cannot mmap model", path);
+        fprintf(stderr, "ds4: cannot mmap model '%s': %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    if (main_model)
+        fprintf(stderr, "ds4: model mapped at %p (%.2f GiB%s)\n", map, (double)st.st_size / 1073741824.0,
+                reserved ? ", in the address-space reservation" : "");
 
     m->fd = fd;
     m->map = map;
+    m->va_reserved = reserved;
     m->size = (uint64_t)st.st_size;
     m->file_size = m->size;
 
@@ -3289,6 +3403,67 @@ static void model_open(ds4_model *m, const char *path, bool metal_mapping,
     ng_load_index(m);
 
     if (!metal_mapping && prefetch_cpu) model_prefetch_cpu_mapping(m);
+    return true;
+}
+
+/* qwen_ios: model identity for KV checkpoints (ds4_engine_model_fingerprint).
+ * Two 64-bit multiply-rotate lanes over 8-byte words: not cryptographic, only
+ * a guard against loading a checkpoint written by a different model file. */
+#define DS4_MODEL_FP_SAMPLES 64u
+#define DS4_MODEL_FP_SAMPLE_BYTES 4096u
+
+static inline uint64_t model_fp_rotl(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static void model_fp_word(uint64_t h[2], uint64_t w) {
+    h[0] = model_fp_rotl(h[0] ^ (w * 0x9E3779B97F4A7C15ull), 31) * 0xBF58476D1CE4E5B9ull;
+    h[1] = model_fp_rotl(h[1] ^ (w * 0xC2B2AE3D27D4EB4Full), 29) * 0x94D049BB133111EBull;
+}
+
+static void model_fp_update(uint64_t h[2], const void *ptr, uint64_t len) {
+    const uint8_t *p = ptr;
+    model_fp_word(h, len);
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        model_fp_word(h, w);
+        p += 8;
+        len -= 8;
+    }
+    if (len) {
+        uint64_t w = 0;
+        memcpy(&w, p, (size_t)len);
+        model_fp_word(h, w ^ (0xA5ull << 56));
+    }
+}
+
+static uint64_t model_fp_finish64(uint64_t x) {
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x;
+}
+
+/* Fold one opened GGUF into the identity: file size, the directory bytes
+ * [0, tensor_data_pos) and DS4_MODEL_FP_SAMPLES evenly spaced 4 KiB samples
+ * of the addressable tensor data (all read through the existing mapping). */
+static void model_fp_fold(uint64_t h[2], const ds4_model *m, double *dir_mib) {
+    if (!m->map) return;
+    model_fp_word(h, m->file_size);
+    const uint64_t dir_end = m->tensor_data_pos < m->size ? m->tensor_data_pos : m->size;
+    model_fp_update(h, m->map, dir_end);
+    if (dir_mib) *dir_mib += (double)dir_end / 1048576.0;
+    /* Data samples only from a single-file mapping: a split model's reserved
+     * range may hold unmapped gaps between shards (a read there is SIGBUS);
+     * its identity is then the size + directory alone. */
+    if (m->fd >= 0 && m->size > dir_end + DS4_MODEL_FP_SAMPLE_BYTES) {
+        const uint64_t span = m->size - dir_end - DS4_MODEL_FP_SAMPLE_BYTES;
+        for (uint64_t i = 0; i < DS4_MODEL_FP_SAMPLES; i++) {
+            const uint64_t off = dir_end + span / (DS4_MODEL_FP_SAMPLES - 1) * i;
+            model_fp_update(h, m->map + off, DS4_MODEL_FP_SAMPLE_BYTES);
+        }
+    }
 }
 
 static void print_size(uint64_t bytes) {
@@ -5394,7 +5569,10 @@ static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
     case DS4_TENSOR_BF16:    return sizeof(uint16_t);
     case DS4_TENSOR_Q8_0:    return 34;
     case DS4_TENSOR_IQ2_XXS: return sizeof(block_iq2_xxs);
+    case DS4_TENSOR_IQ2_XS:  return 74;
     case DS4_TENSOR_IQ3_XXS: return 98;
+    case DS4_TENSOR_IQ3_S:   return 110;
+    case DS4_TENSOR_IQ2_S:   return 82;
     case DS4_TENSOR_Q2_K:    return sizeof(block_q2_K);
     case DS4_TENSOR_Q4_K:    return sizeof(block_q4_K);
     case DS4_TENSOR_Q5_K:    return sizeof(block_q5_K);
@@ -5942,10 +6120,34 @@ static void tensor_expect_qwen4_dense_layout(
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
 
+static bool qwen4_metal_iq_expert(uint32_t type) {
+    return type == DS4_TENSOR_IQ2_XS || type == DS4_TENSOR_IQ3_S || type == DS4_TENSOR_IQ2_S;
+}
+
+static bool qwen4_extended_iq_expert(uint32_t type) {
+#ifdef DS4_HAS_QWEN4_METAL
+    if (qwen4_metal_iq_expert(type)) return true;
+#endif
+    return type == DS4_TENSOR_IQ3_XXS;
+}
+
 static void tensor_expect_qwen4_expert_layout(
         const ds4_tensor *t, uint64_t d0, uint64_t d1, uint64_t d2) {
     if (!t) ds4_die("internal error: missing tensor while validating layout");
-    if (!tensor_is_routed_expert_type(t->type) && t->type != DS4_TENSOR_IQ3_XXS &&
+    if (qwen4_metal_iq_expert(t->type)) {
+        if (!t->dim[0] || t->dim[0] % 256u) {
+            fprintf(stderr, "ds4: Qwen4 expert %.*s (%s) row width %" PRIu64
+                    " must be a positive multiple of 256\n",
+                    (int)t->name.len, t->name.ptr, tensor_type_name(t->type), t->dim[0]);
+            exit(1);
+        }
+#ifndef DS4_HAS_QWEN4_METAL
+        fprintf(stderr, "ds4: Qwen4 expert %.*s uses %s, which requires a Metal build\n",
+                (int)t->name.len, t->name.ptr, tensor_type_name(t->type));
+        exit(1);
+#endif
+    }
+    if (!tensor_is_routed_expert_type(t->type) && !qwen4_extended_iq_expert(t->type) &&
         t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_F32 &&
         t->type != DS4_TENSOR_Q4_0 && t->type != DS4_TENSOR_BF16) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
@@ -45009,6 +45211,7 @@ typedef enum {
 
 struct ds4_engine {
     char *model_path;
+    uint64_t model_fp_lane[2];   /* qwen_ios: ds4_engine_model_fingerprint */
     uint64_t ds41_session_bytes;
     uint64_t qwen4_session_bytes;
     ds4_model model;
@@ -60742,14 +60945,14 @@ static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
 /* expert types the tiled prefill GEMM stages (kernel_qwen4_moe_mm_*) */
 static bool qwen4_expert_type_has_mm(uint32_t type) {
     return type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_MXFP4 || type == DS4_TENSOR_Q4_K ||
-           type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS || type == DS4_TENSOR_IQ3_XXS;
+           type == DS4_TENSOR_Q2_K || type == DS4_TENSOR_IQ2_XXS || qwen4_extended_iq_expert(type);
 }
 
 static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_MXFP4 || t->type == DS4_TENSOR_Q4_0 ||
                  t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_F32 ||
                  ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q2_K || t->type == DS4_TENSOR_IQ2_XXS ||
-                   t->type == DS4_TENSOR_IQ3_XXS) &&
+                   qwen4_extended_iq_expert(t->type)) &&
                   (t->dim[0] % 256u) == 0));
 }
 
@@ -60810,7 +61013,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
         if (!qwen4_graph_expert_ok(l->ffn_gate_exps) || !qwen4_graph_expert_ok(l->ffn_up_exps) ||
             !qwen4_graph_expert_ok(l->ffn_down_exps)) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported routed expert type in layer %u "
-                    "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, iq3_xxs, f16, f32)\n", il);
+                    "(q8_0, mxfp4, q4_K, q2_K, iq2_xxs, iq2_xs, iq3_xxs, iq3_s, iq2_s, f16, f32)\n", il);
             return false;
         }
     }
@@ -67030,6 +67233,15 @@ void ds4_session_payload_file_free(ds4_session_payload_file *payload) {
 
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen) {
+    return ds4_session_stage_payload_in(s, NULL, out, err, errlen);
+}
+
+/* qwen_ios: dir != NULL stages into "<dir>/payload.kv.tmp.<pid>.XXXXXX" (the
+ * KV store's directory: its open-time sweep removes the file of a writer
+ * that was killed); NULL = $TMPDIR as before. */
+int ds4_session_stage_payload_in(ds4_session *s, const char *dir,
+                                 ds4_session_payload_file *out,
+                                 char *err, size_t errlen) {
     if (!out) {
         payload_set_err(err, errlen, "invalid session payload staging request");
         return 1;
@@ -67042,10 +67254,15 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
 
     /* qwen_ios patch: iOS apps cannot write /tmp; use $TMPDIR (the app's tmp). */
     char tmpl[1024];
+    if (dir && dir[0]) {
+        snprintf(tmpl, sizeof(tmpl), "%s%spayload.kv.tmp.%ld.XXXXXX", dir,
+                 dir[strlen(dir) - 1] == '/' ? "" : "/", (long)getpid());
+    } else {
     const char *tmpdir = getenv("TMPDIR");
     if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
     snprintf(tmpl, sizeof(tmpl), "%s%sds4-session-payload.XXXXXX", tmpdir,
              tmpdir[strlen(tmpdir) - 1] == '/' ? "" : "/");
+    }
     int fd = mkstemp(tmpl);
     if (fd < 0) {
         payload_set_err(err, errlen, "failed to create staged session payload");
@@ -67242,7 +67459,19 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
         payload_set_err(err, errlen, "Qwen3.8 snapshot requires sync or eval after rewind");
         return 1;
     }
-    if (ds4_gpu_synchronize() == 0) {
+    /* qwen_ios: a background save (ds4_qwen_ios_host_only_save on this
+     * thread) must not submit GPU work; it only waits for what is already
+     * committed.
+     * DS4_TEST_QWEN_IOS_BG_SAVE_SUBMIT=1 (known-bad control) synchronizes
+     * the ordinary way, which iOS (or DS4_TEST_QWEN_IOS_BG_FAIL) refuses. */
+    int synced;
+#ifdef DS4_HAS_QWEN4_METAL
+    if (g_qwen_ios_host_only_save && !getenv("DS4_TEST_QWEN_IOS_BG_SAVE_SUBMIT"))
+        synced = ds4_gpu_qwen_ios_quiesce_host();
+    else
+#endif
+        synced = ds4_gpu_synchronize();
+    if (synced == 0) {
         payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 snapshot");
         return 1;
     }
@@ -71759,6 +71988,50 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
         }
         break;
     }
+    case DS4_TENSOR_IQ2_XS:
+    case DS4_TENSOR_IQ2_S:
+    case DS4_TENSOR_IQ3_S: {
+        const uint64_t bytes = routed_expert_block_bytes(t->type);
+        const uint8_t *p = (const uint8_t *)tensor_data(m, t) + row * (n / 256u) * bytes;
+        for (uint64_t b = 0; b < n / 256u; b++, p += bytes) {
+            uint16_t dh;
+            memcpy(&dh, p, 2);
+            const float d = f16_to_f32(dh);
+            for (unsigned k = 0; k < 32; k++) {
+                uint8_t signs;
+                float dl;
+                const uint8_t *lo, *hi;
+                if (t->type == DS4_TENSOR_IQ3_S) {
+                    const unsigned high = (p[66 + k / 4] >> (2 * (k % 4))) & 3;
+                    const unsigned sc = (p[106 + k / 8] >> (4 * ((k / 4) % 2))) & 15;
+                    dl = d * (1 + 2 * sc);
+                    signs = p[74 + k];
+                    lo = (const uint8_t *)&ds4_iq3s_grid[p[2 + 2*k] | ((high & 1) << 8)];
+                    hi = (const uint8_t *)&ds4_iq3s_grid[p[3 + 2*k] | ((high >> 1) << 8)];
+                } else {
+                    const unsigned sc = (p[bytes - 8 + k / 4] >> (4 * ((k / 2) % 2))) & 15;
+                    dl = d * (0.5f + sc) * 0.25f;
+                    if (t->type == DS4_TENSOR_IQ2_XS) {
+                        uint16_t q;
+                        memcpy(&q, p + 2 + 2*k, 2);
+                        signs = ksigns_iq2xs[q >> 9];
+                        lo = (const uint8_t *)&ds4_iq2xs_grid[q & 511];
+                    } else {
+                        const unsigned high = (p[66 + k / 4] >> (2 * (k % 4))) & 3;
+                        signs = p[34 + k];
+                        lo = (const uint8_t *)&ds4_iq2s_grid[p[2 + k] | (high << 8)];
+                    }
+                    hi = lo + 4;
+                }
+                float *o = out + b * 256 + k * 8;
+                for (unsigned i = 0; i < 4; i++) {
+                    o[i] = dl * lo[i] * (signs & kmask_iq2xs[i] ? -1.f : 1.f);
+                    o[i+4] = dl * hi[i] * (signs & kmask_iq2xs[i+4] ? -1.f : 1.f);
+                }
+            }
+        }
+        break;
+    }
     case DS4_TENSOR_IQ3_XXS: {
         /* qwen_ios patch: llama.cpp dequantize_row_iq3_xxs */
         const uint64_t blocks = n / 256u;
@@ -75559,6 +75832,36 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
+static void engine_model_fp_fold(ds4_engine *e, const ds4_model *m, const char *what) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (e->model_fp_lane[0] == 0 && e->model_fp_lane[1] == 0) {
+        e->model_fp_lane[0] = 0x6473342d6b766964ull;   /* "ds4-kvid" */
+        e->model_fp_lane[1] = 0x6d6f64656c2d6670ull;   /* "model-fp" */
+    }
+    double dir_mib = 0.0;
+    model_fp_fold(e->model_fp_lane, m, &dir_mib);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    uint8_t fp[DS4_MODEL_FP_BYTES];
+    ds4_engine_model_fingerprint(e, fp);
+    char hex[2 * DS4_MODEL_FP_BYTES + 1];
+    for (int i = 0; i < DS4_MODEL_FP_BYTES; i++) snprintf(hex + 2 * i, 3, "%02x", fp[i]);
+    ds4_log(stderr, DS4_LOG_DEFAULT,
+            "ds4: model identity %s after %s (size %llu, GGUF directory %.2f MiB + %u x %u B samples, %.1f ms)\n",
+            hex, what, (unsigned long long)m->file_size, dir_mib,
+            m->fd >= 0 ? DS4_MODEL_FP_SAMPLES : 0u, DS4_MODEL_FP_SAMPLE_BYTES,
+            (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6);
+}
+
+void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]) {
+    const uint64_t a = e ? model_fp_finish64(e->model_fp_lane[0] ^ model_fp_rotl(e->model_fp_lane[1], 17)) : 0;
+    const uint64_t b = e ? model_fp_finish64(e->model_fp_lane[1] + a) : 0;
+    for (int i = 0; i < 8; i++) {
+        out[i] = (uint8_t)(a >> (8 * i));
+        out[8 + i] = (uint8_t)(b >> (8 * i));
+    }
+}
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return ds4_engine_open_internal(out, opt, NULL);
 }
@@ -75704,7 +76007,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
 
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
-    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    g_model_open_main = true;
+    const bool model_ok = model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    g_model_open_main = false;
+    if (!model_ok) {   /* qwen_ios: an in-process server returns, the app reverts */
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
+    engine_model_fp_fold(e, &e->model, "model");
     if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
                         "The split model reads n-grams from disk by default.\n");
@@ -76303,6 +76614,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         model_open(&e->mtp_model, opt->mtp_path, graph_backend, true);
+        engine_model_fp_fold(e, &e->mtp_model, "mtp model");
         ds4_dspark_summary dspark = {0};
         e->support_kind =
             support_model_detect(&e->mtp_model, &e->support_stages, &dspark);
@@ -78029,9 +78341,6 @@ void ds4_engine_close(ds4_engine *e) {
     weights_free(&e->weights);
     vocab_free(&e->vocab);
     ds4_threads_shutdown();
-    if (e->mtp_model.map) model_close(&e->mtp_model);
-    if (e->vision_model.map) model_close(&e->vision_model);
-    model_close(&e->model);
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_QWEN4_GPU
     qwen4_state_pool_free(e);
@@ -78047,6 +78356,11 @@ void ds4_engine_close(ds4_engine *e) {
     }
     ds4_gpu_cleanup();
 #endif
+    /* qwen_ios: after the GPU side is gone (no no-copy MTLBuffer still wraps
+     * the mapping), so the address space really comes back. */
+    if (e->mtp_model.map) model_close(&e->mtp_model);
+    if (e->vision_model.map) model_close(&e->vision_model);
+    model_close(&e->model);
     ds4_ssd_memory_lock_release(&e->simulated_memory);
     ds4_release_instance_lock();
     free(e->directional_steering_dirs);

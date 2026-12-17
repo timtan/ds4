@@ -5096,6 +5096,16 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
         snprintf(err, err_len, "KV checkpoint was written for a different model");
         ok = false;
     }
+    if (ok && hdr.payload_bytes != 0) {
+        /* qwen_ios: same architecture is not enough: the same model file. */
+        uint8_t model_fp[DS4_MODEL_FP_BYTES];
+        ds4_engine_model_fingerprint(w->engine, model_fp);
+        if (memcmp(model_fp, hdr.model_fp, DS4_MODEL_FP_BYTES) &&
+            !(getenv("DS4_TEST_KV_IGNORE_MODEL_ID") && !strcmp(getenv("DS4_TEST_KV_IGNORE_MODEL_ID"), "1"))) {
+            snprintf(err, err_len, "KV checkpoint was written by a different model file (reason=model-mismatch)");
+            ok = false;
+        }
+    }
     if (ok && hdr.payload_bytes != 0 &&
         hdr.quant_bits != (uint8_t)ds4_engine_routed_quant_bits(w->engine))
     {
@@ -5253,7 +5263,9 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     }
 
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
-    ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
+    uint8_t model_fp[DS4_MODEL_FP_BYTES];
+    ds4_engine_model_fingerprint(w->engine, model_fp);
+    ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits, model_fp,
                             ds4_kvstore_reason_code(reason),
                             session_identity ? DS4_KVSTORE_EXT_SESSION_TITLE : 0,
                             (uint32_t)tokens->len, 0,
@@ -6670,7 +6682,7 @@ static bool agent_worker_strip_session(agent_worker *w, const char *prefix,
 
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
     uint64_t now = (uint64_t)time(NULL);
-    ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.reason, hdr.ext_flags,
+    ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.model_fp, hdr.reason, hdr.ext_flags,
                             stripped_token_count, hdr.hits, hdr.ctx_size,
                             hdr.created_at, now, 0);
     uint8_t tb[4];
