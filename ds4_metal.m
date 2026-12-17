@@ -875,6 +875,21 @@ static id<MTLBuffer> g_moe_q4_down_slots_buffer;
 static id<MTLBuffer> g_attn_out_group_ids_buffer;
 static int g_model_fd = -1;
 static int g_model_fd_nocache = -1; /* DS4_QWEN4_EXPERT_NOCACHE */
+/* DS4_QWEN4_PREAD_WARM (see qwen4_warm_fire): real expert preads in flight and
+ * the end time (us, ds4_gpu_now_ms clock) of the last one, kept only when the
+ * flag is on. */
+static int g_qwen4_warm_on = -1;
+static uint32_t g_qwen4_pread_inflight;
+static uint64_t g_qwen4_pread_last_end_us;
+static int qwen4_warm_enabled(void) {
+    if (g_qwen4_warm_on < 0) {
+        const char *e = getenv("DS4_QWEN4_PREAD_WARM");
+        g_qwen4_warm_on = e && e[0] == '1';
+    }
+    return g_qwen4_warm_on;
+}
+static void qwen4_warm_wait_idle(void);
+static void qwen4_warm_report(void);
 static const void *g_model_map_ptr;
 static uint64_t g_model_map_size;
 static uint64_t g_model_mapped_offset;
@@ -13526,7 +13541,7 @@ int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size) {
  * (F_RDADVISE) keep using the original descriptor, g_model_fd_cached. */
 static int g_model_fd_cached = -1;
 int ds4_gpu_set_model_fd(int fd) {
-    if (g_model_fd_nocache >= 0) { close(g_model_fd_nocache); g_model_fd_nocache = -1; }
+    if (g_model_fd_nocache >= 0) { qwen4_warm_wait_idle(); close(g_model_fd_nocache); g_model_fd_nocache = -1; }
     g_model_fd = fd;
     g_model_fd_cached = fd;
     const char *e = getenv("DS4_QWEN4_EXPERT_NOCACHE");
@@ -14195,6 +14210,8 @@ static int ds4_gpu_stream_expert_pread_into(
         return 0;
     }
 
+    const int warm_track = qwen4_warm_enabled();
+    if (warm_track) __atomic_fetch_add(&g_qwen4_pread_inflight, 1u, __ATOMIC_RELAXED);
     const double t0 = ds4_gpu_now_ms();
     uint64_t pos = 0;
     int ok = 1;
@@ -14212,6 +14229,10 @@ static int ds4_gpu_stream_expert_pread_into(
         pos += (uint64_t)nread;
     }
     const double dt = ds4_gpu_now_ms() - t0;
+    if (warm_track) {
+        __atomic_store_n(&g_qwen4_pread_last_end_us, (uint64_t)((t0 + dt) * 1000.0), __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&g_qwen4_pread_inflight, 1u, __ATOMIC_RELEASE);
+    }
     __atomic_fetch_add(&g_rl_pread_total, pos, __ATOMIC_RELAXED);
     if (read_bytes) *read_bytes = pos;
     if (ms_out) *ms_out = dt;
@@ -54808,6 +54829,7 @@ static void ds4_gpu_qwen4_hs_report(void) {
                 s->split_jobs ? s->release_a_ms / (double)s->split_jobs : 0.0,
                 s->split_jobs ? s->load_ms / (double)s->split_jobs : 0.0, qwen4_hs_spin_us(), qwen4_hs2_margin_us(),
                 s->spin_ms, s->sleep_ms);
+    qwen4_warm_report();
 }
 
 static NSSet<id<MTLBuffer>> *qwen4_hs_slab_set(void) {
@@ -55210,8 +55232,197 @@ static double qwen4_hs2_margin_us(void) {
     return us;
 }
 
-static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb, uint32_t layer) {
+/* DS4_QWEN4_PREAD_WARM=1 (qwen_ios speed plan item 2, default off): keep-warm
+ * SSD read.  On the iPad, after ~1 ms of SSD idle between MoE layers the first
+ * expert pread of a layer costs ~0.37-0.45 ms instead of ~0.29 ms; a 16 KiB
+ * F_NOCACHE pread sent ~150 us before the layer's real reads (not waited for)
+ * restores ~0.30 ms (FINDINGS, serial-layer pread microbench).
+ *
+ * Trigger: the paced wait of handshake mode 2, when the host wakes ~margin
+ * (DS4_QWEN4_HS2_SLEEP_MARGIN_US, 200 us) before the predicted router signal
+ * of the layer and the signal is not there yet.  Only then is the layer's
+ * first expert read known to be ~margin + service away.  Not fired when: the
+ * signal is already there (the reads start now: a simultaneous warm read buys
+ * nothing), a real expert pread is in flight or ended less than
+ * DS4_QWEN4_PREAD_WARM_MIN_GAP_US (100) ago (back-to-back reads, the SSD is
+ * awake), or the previous warm read is still in flight (at most one).  Other
+ * handshake modes and unpaced waits (first layer of a pass) never fire.
+ *
+ * The read: one dedicated thread, one 16 KiB pread on the F_NOCACHE expert
+ * descriptor (DS4_QWEN4_EXPERT_NOCACHE=1; without it the flag does nothing)
+ * into its own 16 KiB scratch, at a random 16 KiB-aligned offset inside the
+ * union of the expert tensors seen so far, outside the current and previous
+ * layer's expert spans.  It touches nothing else: the cache, routing and
+ * compute are unchanged, so the output is bit-identical.
+ *
+ * DS4_TEST_QWEN4_PREAD_WARM_CORRUPT=1 (known-bad for the bit-identity test):
+ * the warm read lands in the gate weights of the current layer's most
+ * recently used cached expert instead of the scratch (and reads the next
+ * expert's gate there, so the weights stay well-formed but wrong). */
+#define QWEN4_WARM_BYTES 16384u
+static dispatch_semaphore_t g_qwen4_warm_sem;
+static uint32_t g_qwen4_warm_busy;          /* 1 from fire until the read returned */
+static int g_qwen4_warm_fd = -1;            /* the request (valid while busy) */
+static uint64_t g_qwen4_warm_off;
+static uint8_t *g_qwen4_warm_dst;
+static uint8_t *g_qwen4_warm_scratch;
+static int g_qwen4_warm_init_state;         /* 0 not tried, 1 ready, -1 unavailable */
+static uint64_t g_qwen4_warm_rng = 0x9e3779b97f4a7c15ull;
+static uint64_t g_qwen4_warm_span[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][2];   /* [lo, hi) per layer */
+static uint64_t g_qwen4_warm_lo = UINT64_MAX, g_qwen4_warm_hi;
+static struct {
+    uint64_t sent, skip_busy, skip_recent, skip_inflight, skip_ready, skip_nooff, corrupt;
+    uint64_t done, fail;                    /* written by the warm thread */
+    double ms_sum, ms_max, since_ms_sum;    /* ms_* by the warm thread; since = SSD idle at fire */
+} g_qwen4_warm_stats;
+
+static double qwen4_warm_min_gap_ms(void) {
+    static double ms = -1.0;
+    if (ms < 0.0) {
+        const char *e = getenv("DS4_QWEN4_PREAD_WARM_MIN_GAP_US");
+        ms = (e ? atof(e) : 100.0) / 1000.0;
+        if (ms < 0.0) ms = 0.0;
+    }
+    return ms;
+}
+
+static void *qwen4_warm_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        dispatch_semaphore_wait(g_qwen4_warm_sem, DISPATCH_TIME_FOREVER);
+        const int fd = g_qwen4_warm_fd;
+        uint8_t *dst = g_qwen4_warm_dst;
+        const off_t off = (off_t)g_qwen4_warm_off;
+        const double t0 = ds4_gpu_now_ms();
+        ssize_t n;
+        do { n = pread(fd, dst, QWEN4_WARM_BYTES, off); } while (n < 0 && errno == EINTR);
+        const double dt = ds4_gpu_now_ms() - t0;
+        if (n == (ssize_t)QWEN4_WARM_BYTES) {
+            g_qwen4_warm_stats.done++;
+            g_qwen4_warm_stats.ms_sum += dt;
+            if (dt > g_qwen4_warm_stats.ms_max) g_qwen4_warm_stats.ms_max = dt;
+        } else {
+            g_qwen4_warm_stats.fail++;
+        }
+        __atomic_store_n(&g_qwen4_warm_busy, 0u, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+/* Before the expert descriptor is closed: let an in-flight warm read finish. */
+static void qwen4_warm_wait_idle(void) {
+    const double end = ds4_gpu_now_ms() + 1000.0;
+    while (__atomic_load_n(&g_qwen4_warm_busy, __ATOMIC_ACQUIRE) && ds4_gpu_now_ms() < end) usleep(50);
+}
+
+static void qwen4_warm_note_span(const ds4_gpu_stream_expert_table *t) {
+    if (!t || t->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER || !t->n_total_expert) return;
+    const uint64_t n = t->n_total_expert;
+    uint64_t lo = t->gate_offset, hi = t->gate_offset + n * t->gate_expert_bytes;
+    if (t->up_offset < lo) lo = t->up_offset;
+    if (t->up_offset + n * t->gate_expert_bytes > hi) hi = t->up_offset + n * t->gate_expert_bytes;
+    if (t->down_offset < lo) lo = t->down_offset;
+    if (t->down_offset + n * t->down_expert_bytes > hi) hi = t->down_offset + n * t->down_expert_bytes;
+    g_qwen4_warm_span[t->layer][0] = lo;
+    g_qwen4_warm_span[t->layer][1] = hi;
+    if (lo < g_qwen4_warm_lo) g_qwen4_warm_lo = lo;
+    if (hi > g_qwen4_warm_hi) g_qwen4_warm_hi = hi;
+}
+
+static int qwen4_warm_in_layer(int layer, uint64_t off) {
+    if (layer < 0 || layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER) return 0;
+    const uint64_t lo = g_qwen4_warm_span[layer][0], hi = g_qwen4_warm_span[layer][1];
+    return hi > lo && off + QWEN4_WARM_BYTES > lo && off < hi;
+}
+
+static void qwen4_warm_fire(const ds4_gpu_stream_expert_table *t, double now_ms) {
+    if (g_qwen4_warm_init_state == 0) {
+        g_qwen4_warm_init_state = -1;
+        if (g_model_fd_nocache < 0) {
+            fprintf(stderr, "ds4: DS4_QWEN4_PREAD_WARM needs DS4_QWEN4_EXPERT_NOCACHE=1 (an F_NOCACHE descriptor); off\n");
+        } else if (posix_memalign((void **)&g_qwen4_warm_scratch, QWEN4_WARM_BYTES, QWEN4_WARM_BYTES) == 0) {
+            pthread_t th;
+            g_qwen4_warm_sem = dispatch_semaphore_create(0);
+            if (pthread_create(&th, NULL, qwen4_warm_thread, NULL) == 0) {
+                pthread_detach(th);
+                g_qwen4_warm_init_state = 1;
+                fprintf(stderr, "ds4: DS4_QWEN4_PREAD_WARM: 16 KiB keep-warm read at the handshake2 paced wake (min gap %.0f us)\n",
+                        qwen4_warm_min_gap_ms() * 1000.0);
+            }
+        }
+    }
+    if (g_qwen4_warm_init_state != 1 || g_model_fd_nocache < 0) return;
+    if (__atomic_load_n(&g_qwen4_warm_busy, __ATOMIC_ACQUIRE)) { g_qwen4_warm_stats.skip_busy++; return; }
+    if (__atomic_load_n(&g_qwen4_pread_inflight, __ATOMIC_ACQUIRE)) { g_qwen4_warm_stats.skip_inflight++; return; }
+    const double since = now_ms - (double)__atomic_load_n(&g_qwen4_pread_last_end_us, __ATOMIC_RELAXED) / 1000.0;
+    if (since < qwen4_warm_min_gap_ms()) { g_qwen4_warm_stats.skip_recent++; return; }
+    /* a far offset: inside the expert tensors, not the current or previous layer */
+    if (g_qwen4_warm_hi <= g_qwen4_warm_lo || g_qwen4_warm_hi - g_qwen4_warm_lo < 4u * QWEN4_WARM_BYTES) {
+        g_qwen4_warm_stats.skip_nooff++;
+        return;
+    }
+    const uint64_t first = (g_qwen4_warm_lo + QWEN4_WARM_BYTES - 1u) & ~(uint64_t)(QWEN4_WARM_BYTES - 1u);
+    const uint64_t last = (g_qwen4_warm_hi - QWEN4_WARM_BYTES) & ~(uint64_t)(QWEN4_WARM_BYTES - 1u);
+    if (last <= first) { g_qwen4_warm_stats.skip_nooff++; return; }
+    const uint64_t pages = (last - first) / QWEN4_WARM_BYTES + 1u;
+    uint64_t off = 0;
+    int found = 0;
+    for (int tries = 0; tries < 8 && !found; tries++) {
+        uint64_t x = g_qwen4_warm_rng;
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        g_qwen4_warm_rng = x;
+        off = first + (x % pages) * QWEN4_WARM_BYTES;
+        found = !qwen4_warm_in_layer((int)t->layer, off) && !qwen4_warm_in_layer(g_qwen4_hs2_last_layer, off);
+    }
+    if (!found) { g_qwen4_warm_stats.skip_nooff++; return; }
+    uint8_t *dst = g_qwen4_warm_scratch;
+    static int corrupt = -1;
+    if (corrupt < 0) corrupt = getenv("DS4_TEST_QWEN4_PREAD_WARM_CORRUPT") != NULL;
+    if (corrupt && t->layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER) {
+        const ds4_gpu_stream_expert_cache_entry *best = NULL;
+        uint32_t best_e = 0;
+        for (uint32_t e = 0; e < t->n_total_expert && e < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT; e++) {
+            const ds4_gpu_stream_expert_cache_entry *c = &g_stream_expert_cache[t->layer][e];
+            if (c->valid && c->gate_buffer && t->gate_expert_bytes >= QWEN4_WARM_BYTES &&
+                (!best || c->last_used > best->last_used)) { best = c; best_e = e; }
+        }
+        if (best) {
+            /* well-formed but wrong weights (the first 16 KiB of the next
+             * expert's gate), so the logits change instead of going NaN */
+            dst = (uint8_t *)[best->gate_buffer contents] + best->gate_inner;
+            off = t->gate_offset + (uint64_t)((best_e + 1u) % t->n_total_expert) * t->gate_expert_bytes;
+            g_qwen4_warm_stats.corrupt++;
+        }
+    }
+    __atomic_store_n(&g_qwen4_warm_busy, 1u, __ATOMIC_RELAXED);
+    g_qwen4_warm_fd = g_model_fd_nocache;
+    g_qwen4_warm_off = off;
+    g_qwen4_warm_dst = dst;
+    g_qwen4_warm_stats.sent++;
+    g_qwen4_warm_stats.since_ms_sum += since;
+    dispatch_semaphore_signal(g_qwen4_warm_sem);   /* releases the request fields to the thread */
+}
+
+static void qwen4_warm_report(void) {
+    if (!qwen4_warm_enabled()) return;
+    const typeof(g_qwen4_warm_stats) *s = &g_qwen4_warm_stats;
+    fprintf(stderr,
+            "ds4:   qwen4 pread_warm sent=%llu done=%llu fail=%llu skip_busy=%llu skip_recent=%llu skip_inflight=%llu "
+            "skip_ready=%llu skip_nooff=%llu read_avg=%.3f ms read_max=%.3f ms idle_at_fire_avg=%.3f ms%s\n",
+            (unsigned long long)s->sent, (unsigned long long)s->done, (unsigned long long)s->fail,
+            (unsigned long long)s->skip_busy, (unsigned long long)s->skip_recent,
+            (unsigned long long)s->skip_inflight, (unsigned long long)s->skip_ready,
+            (unsigned long long)s->skip_nooff,
+            s->done ? s->ms_sum / (double)s->done : 0.0, s->ms_max,
+            s->sent ? s->since_ms_sum / (double)s->sent : 0.0,
+            s->corrupt ? " (TEST CORRUPT: written into cached experts)" : "");
+}
+
+static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb, const ds4_gpu_stream_expert_table *table) {
+    const uint32_t layer = table->layer;
     id<MTLSharedEvent> ev = g_qwen4_hs_event;
+    const int warm = qwen4_warm_enabled();
+    if (warm) qwen4_warm_note_span(table);
     if (ev.signaledValue >= v) return 1;
     const int paced = layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER && qwen4_hs2_margin_us() > 0.0 &&
         g_qwen4_hs2_last_layer >= 0 && (uint32_t)g_qwen4_hs2_last_layer + 1u == layer && g_qwen4_hs2_ema[layer] > 0.0;
@@ -55223,10 +55434,15 @@ static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb, uint32_t la
             g_qwen4_hs_stats.sleep_ms += ds4_gpu_now_ms() - now;
             if (ev.signaledValue >= v) {   /* overslept: aim earlier next time */
                 g_qwen4_hs2_ema[layer] *= 0.9;
+                if (warm) g_qwen4_warm_stats.skip_ready++;
                 return 1;
             }
         }
-        if (ev.signaledValue >= v) return 1;
+        if (ev.signaledValue >= v) {
+            if (warm) g_qwen4_warm_stats.skip_ready++;
+            return 1;
+        }
+        if (warm) qwen4_warm_fire(table, ds4_gpu_now_ms());
     }
     const double t_spin = ds4_gpu_now_ms();
     int ok = 0;
@@ -55341,7 +55557,7 @@ static int qwen4_hs2_service_one(int blocking) {
         else g_qwen4_hs_stats.ready_at_poll++;
     }
     ds4_rl_mark_aux(54, (int)table->layer, jid);
-    int ok = qwen4_hs2_wait_value(job->value, job->cb, table->layer);
+    int ok = qwen4_hs2_wait_value(job->value, job->cb, table);
     ds4_rl_mark_aux(55, (int)table->layer, jid);
     const double t0 = ds4_gpu_now_ms();
     g_qwen4_hs_stats.wait_ms += t0 - t_wait;
