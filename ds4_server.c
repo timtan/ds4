@@ -13195,7 +13195,10 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
     thinking_live_remember(s, slot, visible, &j->req);
     if (qwen_ios_tool_token_key_enabled()) {
         pthread_mutex_lock(&s->tool_mu);
+        /* Think-gated like the non-tool path (should_remember_thinking_checkpoint):
+         * with thinking off the visible key already is the canonical render. */
         slot->thinking_live.token_text_disk_key =
+            ds4_think_mode_enabled(j->req.think_mode) &&
             j->req.prompt_preserves_reasoning && !visible_continuation;
         pthread_mutex_unlock(&s->tool_mu);
     }
@@ -13856,7 +13859,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * a different conversation) or extended with images.  Persist the
          * current checkpoint first, otherwise the newer conversation state is
          * silently lost. */
-        kv_cache_store_current(s, slot, evict_kind == 2 ? "evict-mm-extend" : "evict");
+        /* The kvstore header only knows "evict"; keep the extend case in the log. */
+        if (evict_kind == 2)
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: evict save before an image request that extends the live session (evict-mm-extend)");
+        kv_cache_store_current(s, slot, "evict");
     }
     if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
