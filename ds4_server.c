@@ -13787,7 +13787,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    j->req.image_count, cached, prompt_for_sync->len);
     }
     if (cached == 0) slot->continued_last_store_tokens = 0;
-    if (!multimodal && s->kv.enabled && cached == 0 &&
+    /* qwen_ios agent: an image request (a one-off screenshot check) also
+     * replaces the live session, so a text-only conversation going out must be
+     * saved first or its return re-prefills everything.  Sessions that hold
+     * image state are still never stored (kv_cache_store_live_prefix*), and
+     * image requests still never load from disk.
+     * DS4_QWEN_IOS_MM_EVICT_SAVE=0 restores the old skip (known-bad control). */
+    const char *mm_evict_env = getenv("DS4_QWEN_IOS_MM_EVICT_SAVE");
+    const bool mm_evict_save = !(mm_evict_env && mm_evict_env[0] == '0');
+    if ((!multimodal || mm_evict_save) && s->kv.enabled && cached == 0 &&
         old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
