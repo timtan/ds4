@@ -13165,20 +13165,44 @@ static char *build_qwen_tool_turn_visible_text(const request *r,
     return buf_take(&visible);
 }
 
+/* qwen_ios agent (DeepSeek review H1): after a tool-call turn, key the disk
+ * entry the same way remember_thinking_checkpoint() does.  A client that
+ * replays reasoning_content re-renders <think>{reasoning}</think>, which the
+ * visible key (built without reasoning) can never match, so with thinking on
+ * every evict-save after a tool turn was unreachable.
+ * DS4_QWEN_IOS_TOOL_TOKEN_KEY=0 keeps the old visible key (known-bad). */
+static bool qwen_ios_tool_token_key_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *off = getenv("DS4_QWEN_IOS_TOOL_TOKEN_KEY");
+        cached = (off && !strcmp(off, "0")) ? 0 : 1;
+        server_log(DS4_LOG_KVCACHE, "ds4-server: qwen_ios tool-turn token-text disk key %s",
+                   cached ? "on" : "off (DS4_QWEN_IOS_TOOL_TOKEN_KEY=0)");
+    }
+    return cached != 0;
+}
+
 static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *slot,
                                                        job *j, const char *ctx,
                                                        const char *finish,
                                                        bool inside_thinking,
                                                        const char *content,
-                                                       const tool_calls *calls) {
+                                                       const tool_calls *calls,
+                                                       bool visible_continuation) {
     char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
                                                      inside_thinking, content, calls);
     if (!visible) return false;
     thinking_live_remember(s, slot, visible, &j->req);
+    if (qwen_ios_tool_token_key_enabled()) {
+        pthread_mutex_lock(&s->tool_mu);
+        slot->thinking_live.token_text_disk_key =
+            j->req.prompt_preserves_reasoning && !visible_continuation;
+        pthread_mutex_unlock(&s->tool_mu);
+    }
     server_log(DS4_LOG_KVCACHE,
-               "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
+               "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu disk_key=%s",
                ctx, ds4_session_pos(slot->session),
-               strlen(visible));
+               strlen(visible), slot->thinking_live.token_text_disk_key ? "token-text" : "visible");
     free(visible);
     return true;
 }
@@ -14893,7 +14917,9 @@ decode_again:
         if (!remember_qwen_tool_turn_visible_checkpoint(
                 s, slot, j, ctx_span, finish, thinking.inside,
                 parsed_content ? parsed_content : "",
-                &parsed_calls))
+                &parsed_calls,
+                thinking_live_continuation ||
+                (disk_cache_ext_flags & KV_EXT_THINKING_VISIBLE)))
         {
             thinking_live_clear(s, slot);
         }
