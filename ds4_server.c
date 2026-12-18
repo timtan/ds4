@@ -11440,6 +11440,9 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
      * checkpoint_image_count covers completed sessions. */
     if (ds4_session_has_vision_state(slot->session)) {
         pthread_mutex_unlock(&s->inference_mu);
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: kv cache store skipped reason=%s tokens=%d: session holds image state",
+                   reason ? reason : "?", store_len);
         return false;
     }
     pthread_mutex_lock(&s->kv_mu);
@@ -11460,6 +11463,32 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                        int store_len, const char *reason) {
     return kv_cache_store_live_prefix_text(s, slot, tokens, store_len, reason,
                                            NULL, 0, NULL);
+}
+
+/* qwen_ios agent: save the outgoing session before an image request too
+ * (DS4_QWEN_IOS_MM_EVICT_SAVE=0 turns it off: known-bad control).  Read once
+ * and logged, so a benchmark log shows which arm produced it. */
+static bool qwen_ios_mm_evict_save_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *off = getenv("DS4_QWEN_IOS_MM_EVICT_SAVE");
+        cached = (off && !strcmp(off, "0")) ? 0 : 1;
+        server_log(DS4_LOG_KVCACHE, "ds4-server: qwen_ios multimodal evict save %s",
+                   cached ? "on" : "off (DS4_QWEN_IOS_MM_EVICT_SAVE=0)");
+    }
+    return cached != 0;
+}
+
+/* Whether to persist the live session before this request: 0 = no,
+ * 1 = "evict" (the live session is about to be replaced), 2 =
+ * "evict-mm-extend" (an image request extends the live text session; once it
+ * holds image state it can never be stored). */
+static int kv_cache_evict_save_wanted(bool multimodal, bool mm_save, bool kv_enabled,
+                                      int cached, int old_pos, int min_tokens) {
+    if (!kv_enabled || old_pos < min_tokens) return 0;
+    if (!multimodal) return cached == 0 ? 1 : 0;
+    if (!mm_save) return 0;
+    return cached == 0 ? 1 : 2;
 }
 
 static bool kv_cache_store_current(server *s, server_slot *slot,
@@ -13788,19 +13817,22 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     if (cached == 0) slot->continued_last_store_tokens = 0;
     /* qwen_ios agent: an image request (a one-off screenshot check) also
-     * replaces the live session, so a text-only conversation going out must be
-     * saved first or its return re-prefills everything.  Sessions that hold
-     * image state are still never stored (kv_cache_store_live_prefix*), and
-     * image requests still never load from disk.
-     * DS4_QWEN_IOS_MM_EVICT_SAVE=0 restores the old skip (known-bad control). */
-    const char *mm_evict_env = getenv("DS4_QWEN_IOS_MM_EVICT_SAVE");
-    const bool mm_evict_save = !(mm_evict_env && mm_evict_env[0] == '0');
-    if ((!multimodal || mm_evict_save) && s->kv.enabled && cached == 0 &&
-        old_pos >= s->kv.opt.min_tokens) {
-        /* Loading a disk snapshot replaces the live Metal session.  Persist the
-         * current checkpoint first, otherwise a cache hit for an older prefix
-         * would silently discard the newer conversation state. */
-        kv_cache_store_current(s, slot, "evict");
+     * replaces the live session -- or, if it extends it, gives it image state
+     * that can never be stored afterwards -- so a text-only conversation must
+     * be saved first or its return re-prefills everything.  Sessions that
+     * already hold image state are still never stored
+     * (kv_cache_store_live_prefix*), and image requests still never load from
+     * disk.  DS4_QWEN_IOS_MM_EVICT_SAVE=0 restores the old skip (known-bad). */
+    const bool mm_evict_save = qwen_ios_mm_evict_save_enabled();
+    const int evict_kind = kv_cache_evict_save_wanted(multimodal, mm_evict_save,
+                                                      s->kv.enabled, cached,
+                                                      old_pos, s->kv.opt.min_tokens);
+    if (evict_kind) {
+        /* The live Metal session is about to be replaced (a disk snapshot or
+         * a different conversation) or extended with images.  Persist the
+         * current checkpoint first, otherwise the newer conversation state is
+         * silently lost. */
+        kv_cache_store_current(s, slot, evict_kind == 2 ? "evict-mm-extend" : "evict");
     }
     if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
@@ -17112,6 +17144,24 @@ static void test_slot_probe_live_state_tiers(void) {
  * coverage for the 81a7658 merge (live first-image / thinking-new-image
  * misses): the probe gate is fingerprint-prefix, and visible tiers compare
  * in visible_prompt_key space. */
+static void test_kv_evict_save_gate(void) {
+    /* text request: save only when the live session is replaced */
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, true, true, 0, 4096, 512) == 1);
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, true, true, 4096, 4096, 512) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, false, true, 0, 4096, 512) == 1);
+    /* image request replacing the session: save (the qwen_ios change) */
+    TEST_ASSERT(kv_cache_evict_save_wanted(true, true, true, 0, 4096, 512) == 1);
+    /* image request extending the session: save before it gains image state */
+    TEST_ASSERT(kv_cache_evict_save_wanted(true, true, true, 4096, 4096, 512) == 2);
+    /* known-bad control: old behavior, image requests never save */
+    TEST_ASSERT(kv_cache_evict_save_wanted(true, false, true, 0, 4096, 512) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(true, false, true, 4096, 4096, 512) == 0);
+    /* disk cache off or session too short: never */
+    TEST_ASSERT(kv_cache_evict_save_wanted(true, true, false, 0, 4096, 512) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, true, true, 0, 100, 512) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(true, true, true, 0, 100, 512) == 0);
+}
+
 static void test_slot_probe_vision_tiers(void) {
     server s = {0};
     const time_t now = 1000000;
@@ -23788,6 +23838,7 @@ static void ds4_server_unit_tests_run(void) {
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_slot_probe_live_state_tiers();
+    test_kv_evict_save_gate();
     test_slot_probe_vision_tiers();
     test_slot_routing_staleness_tiers();
     test_dispatch_routes_alien_request_to_empty_slot();
