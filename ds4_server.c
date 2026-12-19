@@ -15555,18 +15555,19 @@ uint64_t ds4_gpu_qwen_ios_cache_slot_bytes(void) __attribute__((weak));
 uint32_t ds4_gpu_qwen_ios_helper_hold(uint32_t cap) __attribute__((weak));
 int ds4_gpu_qwen_ios_cap_request_pending(void) __attribute__((weak));
 int ds4_gpu_qwen_ios_cancel_cap_request(uint32_t req) __attribute__((weak));
-static uint32_t g_helper_prev_cap = UINT32_MAX, g_helper_cap;
+int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_cap_floor(void) __attribute__((weak));
+static uint32_t g_helper_prev_cap = UINT32_MAX;
 static bool g_helper_capped;
 static uint64_t g_helper_runs, g_helper_fallbacks;
 
-#define QWEN_IOS_CAP_FLOOR 480u   /* ds4_metal.m never applies a cap below this */
-
 /* The cap the helper needs: the cache in force (an applied cap below the
- * budget, else the budget) minus the helper's units.  0 = not possible. */
-static uint32_t helper_cap_target(uint32_t prev_applied, uint32_t budget, uint32_t units) {
+ * budget, else the budget) minus the helper's units; never below the
+ * engine's floor (ds4_gpu_qwen_ios_cap_floor).  0 = not possible. */
+static uint32_t helper_cap_target(uint32_t prev_applied, uint32_t budget, uint32_t units, uint32_t floor) {
     if (!budget || !units) return 0;
     const uint32_t from = prev_applied != UINT32_MAX && prev_applied < budget ? prev_applied : budget;
-    if (from <= units || from - units < QWEN_IOS_CAP_FLOOR) return 0;
+    if (from <= units || from - units < floor) return 0;
     return from - units;
 }
 
@@ -15580,7 +15581,8 @@ static bool helper_cap_api(void) {
     return ds4_gpu_qwen_ios_request_cache_cap && ds4_gpu_qwen_ios_apply_pending_cap &&
            ds4_gpu_qwen_ios_cache_cap_applied && ds4_gpu_qwen_ios_cache_budget &&
            ds4_gpu_qwen_ios_cache_slot_bytes && ds4_gpu_qwen_ios_helper_hold &&
-           ds4_gpu_qwen_ios_cap_request_pending && ds4_gpu_qwen_ios_cancel_cap_request;
+           ds4_gpu_qwen_ios_cap_request_pending && ds4_gpu_qwen_ios_cancel_cap_request &&
+           ds4_gpu_qwen_ios_request_cache_cap_if_idle && ds4_gpu_qwen_ios_cap_floor;
 }
 
 static void helper_on_demand_end(server *s);
@@ -15617,18 +15619,22 @@ static bool helper_on_demand_begin(server *s) {
             const uint64_t slot_bytes = ds4_gpu_qwen_ios_cache_slot_bytes();
             g_helper_prev_cap = ds4_gpu_qwen_ios_cache_cap_applied();
             const uint32_t units = slot_bytes ? (uint32_t)((bytes + slot_bytes - 1u) / slot_bytes) : 0u;
-            to = helper_cap_target(g_helper_prev_cap, ds4_gpu_qwen_ios_cache_budget(), units);
+            to = helper_cap_target(g_helper_prev_cap, ds4_gpu_qwen_ios_cache_budget(), units,
+                                   ds4_gpu_qwen_ios_cap_floor());
             if (!to) why = "cache too small for the helper";
             else {
                 /* DS4_QWEN_IOS_HELPER_NO_HOLD=1: known-bad, a cap sent during
                  * the helper (memory guard resend) can lift the cache under it */
                 const char *nh = getenv("DS4_QWEN_IOS_HELPER_NO_HOLD");
                 if (!(nh && !strcmp(nh, "1"))) (void)ds4_gpu_qwen_ios_helper_hold(to);
-                ds4_gpu_qwen_ios_request_cache_cap(to);
-                (void)ds4_gpu_qwen_ios_apply_pending_cap();
-                if (ds4_gpu_qwen_ios_cache_cap_applied() == to) {
+                /* only into an empty slot: an app request that slipped in since
+                 * the check above is never overwritten */
+                if (!ds4_gpu_qwen_ios_request_cache_cap_if_idle(to)) {
+                    (void)ds4_gpu_qwen_ios_helper_hold(0);
+                    why = "an app cap request arrived";
+                } else if ((void)ds4_gpu_qwen_ios_apply_pending_cap(),
+                           ds4_gpu_qwen_ios_cache_cap_applied() == to) {
                     g_helper_capped = true;
-                    g_helper_cap = to;
                 } else {
                     /* issued but not applied (backoff / failure): withdraw it */
                     (void)ds4_gpu_qwen_ios_cancel_cap_request(to);
@@ -15688,13 +15694,13 @@ static void helper_on_demand_end(server *s) {
     uint32_t target = 0;
     if (g_helper_capped) {
         const uint32_t seen = ds4_gpu_qwen_ios_helper_hold(0);
-        if (ds4_gpu_qwen_ios_cap_request_pending()) {
-            restored = "the queued app request";   /* it wins */
-        } else {
-            target = helper_restore_target(seen, g_helper_prev_cap);
-            ds4_gpu_qwen_ios_request_cache_cap(target == UINT32_MAX ? 0u : target);
+        target = helper_restore_target(seen, g_helper_prev_cap);
+        /* CAS into an empty slot: a request queued meanwhile (also one that
+         * lands between the hold ending and here) wins */
+        if (!ds4_gpu_qwen_ios_request_cache_cap_if_idle(target == UINT32_MAX ? 0u : target))
+            restored = "the queued app request";
+        else
             restored = seen ? "the app's request from during the helper" : "the cap from before";
-        }
         (void)ds4_gpu_qwen_ios_apply_pending_cap();   /* a failure stays queued and is retried */
         g_helper_capped = false;
     }
@@ -15738,8 +15744,9 @@ static void *worker_main(void *arg) {
             pthread_mutex_unlock(&s->inference_mu);
         }
         if (on_demand && !helper_on_demand_begin(s)) slot = &s->slots[0];
-        g_resp_extra_header = !s->helper || !j->req.ds4_slot_set || j->req.ds4_slot != 1 ? NULL :
-                              slot == s->helper ? "X-Ds4-Helper: helper\r\n" : "X-Ds4-Helper: fallback\r\n";
+        g_resp_extra_header = !j->req.ds4_slot_set || j->req.ds4_slot != 1 ? NULL :
+                              s->helper && slot == s->helper ? "X-Ds4-Helper: helper\r\n"
+                                                             : "X-Ds4-Helper: fallback\r\n";
         generate_job(s, slot, j);
         g_resp_extra_header = NULL;
         debug_job_boundary("after");
@@ -15771,7 +15778,9 @@ static void *worker_main(void *arg) {
                            changed ? "zeroed (all linear layers)" : "unchanged (no Qwen graph)");
             }
         }
-        if (main_hash0) {
+        if (main_hash0 && slot != s->helper) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: TEST main state hash: not compared (the job fell back to the main session)");
+        } else if (main_hash0) {
             pthread_mutex_lock(&s->inference_mu);
             const uint64_t main_hash1 = ds4_session_qwen_ios_state_hash(s->slots[0].session);
             pthread_mutex_unlock(&s->inference_mu);
@@ -16511,6 +16520,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
 }
 static void app_persist_detach(void);
 static void server_close_resources(server *s) {
+    if (ds4_gpu_qwen_ios_helper_hold) (void)ds4_gpu_qwen_ios_helper_hold(0);   /* no hold outlives the server */
     app_persist_detach();          /* a background KV save uses s->kv and the session */
     qwen_ios_idle_cap_detach();   /* no engine wake-ups into s->mu / s->cv once they are destroyed */
     if (s->trace) {
@@ -17012,6 +17022,8 @@ int main(int argc, char **argv) {
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
     s.slot0_kv_disk_only = s.batched_mode && cfg.slot0_kv_disk_only;
+    if (cfg.slot0_kv_disk_only && !s.batched_mode)
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --slot0-kv-disk-only ignored without --batched-session");
     if (s.batched_mode)
         server_log(DS4_LOG_DEFAULT, "ds4-server: batched kv-disk: %s",
                    s.slot0_kv_disk_only ? "slot 0 only (--slot0-kv-disk-only)" : "every slot");
@@ -17058,10 +17070,15 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (cfg.helper_session_ctx > 0 && !ds4_engine_is_qwen4(engine)) {
-        server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios helper session off: the model is not Qwen4; "
-                   "\"ds4_slot\": 1 runs on the main session");
+    if (cfg.helper_session_ctx > 0 &&
+        (!ds4_engine_is_qwen4(engine) || ds4_engine_backend(engine) != DS4_BACKEND_METAL ||
+         !ds4_engine_ssd_streaming(engine))) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios helper session off: the engine is not Qwen4 + Metal + "
+                   "SSD streaming; \"ds4_slot\": 1 runs on the main session");
         cfg.helper_session_ctx = 0;
+        cfg.helper_on_demand = false;
+        cfg.engine.qwen_ios_helper_ctx = 0;
+        cfg.engine.qwen_ios_helper_on_demand = false;
     }
     if (cfg.helper_session_ctx > 0) {
         server_slot *h = xmalloc(sizeof(*h));
@@ -18116,14 +18133,15 @@ static void test_qwen_ios_helper_session(void) {
 static void test_qwen_ios_helper_decisions(void) {
     const uint32_t M = UINT32_MAX;
     /* cap target: from the applied cap when it is below the budget, else the budget */
-    TEST_ASSERT(helper_cap_target(M, 2089, 585) == 1504);
-    TEST_ASSERT(helper_cap_target(1800, 2089, 585) == 1215);
-    TEST_ASSERT(helper_cap_target(3000, 2089, 585) == 1504);   /* cap above budget = no cap */
-    TEST_ASSERT(helper_cap_target(M, 2089, 0) == 0);
-    TEST_ASSERT(helper_cap_target(M, 0, 585) == 0);
-    TEST_ASSERT(helper_cap_target(M, 585, 585) == 0);          /* nothing left */
-    TEST_ASSERT(helper_cap_target(M, 1064, 585) == 0);         /* below the 480 floor */
-    TEST_ASSERT(helper_cap_target(M, 1065, 585) == 480);
+    TEST_ASSERT(helper_cap_target(M, 2089, 585, 480) == 1504);
+    TEST_ASSERT(helper_cap_target(1800, 2089, 585, 480) == 1215);
+    TEST_ASSERT(helper_cap_target(3000, 2089, 585, 480) == 1504);   /* cap above budget = no cap */
+    TEST_ASSERT(helper_cap_target(M, 2089, 0, 480) == 0);
+    TEST_ASSERT(helper_cap_target(M, 0, 585, 480) == 0);
+    TEST_ASSERT(helper_cap_target(M, 585, 585, 480) == 0);          /* nothing left */
+    TEST_ASSERT(helper_cap_target(M, 1064, 585, 480) == 0);         /* below the 480 floor */
+    TEST_ASSERT(helper_cap_target(M, 1065, 585, 480) == 480);
+    TEST_ASSERT(helper_cap_target(M, 1065, 585, 600) == 0);       /* the floor comes from the engine */
     /* restore: an app request seen during the hold wins (a lift too) */
     TEST_ASSERT(helper_restore_target(0, M) == M);
     TEST_ASSERT(helper_restore_target(0, 1800) == 1800);

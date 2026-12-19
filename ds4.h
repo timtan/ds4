@@ -649,6 +649,10 @@ bool ds4_engine_has_mtp(ds4_engine *e);
 int ds4_engine_mtp_draft_tokens(ds4_engine *e);
 /* qwen_ios helper session: its private bytes (0 when not configured) and, in
  * the engine's expert units, how many experts that is (rounded up). */
+/* The backend the engine actually runs on and whether it streams experts
+ * from SSD (after open: --gpu-vram can change the requested backend). */
+ds4_backend ds4_engine_backend(const ds4_engine *e);
+bool ds4_engine_ssd_streaming(const ds4_engine *e);
 uint64_t ds4_engine_qwen_ios_helper_bytes(const ds4_engine *e, uint32_t *experts_out);
 /* qwen_ios on-demand helper: experts the capped cache gave up for it; session
  * admission counts the cache as that much smaller while set. */

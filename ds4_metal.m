@@ -13868,6 +13868,7 @@ static _Atomic int g_qwen_ios_caps_disabled;        /* batched server: caps refu
  * helper's memory stays given back.  g_qwen_ios_hold_seen: the last request
  * applied (clamped) during the hold, UINT32_MAX = a lift, 0 = none. */
 static _Atomic uint32_t g_qwen_ios_helper_hold_cap;
+#define QWEN_IOS_CAP_FLOOR 480u   /* the smallest cap applied: one token's working set */
 static _Atomic uint32_t g_qwen_ios_hold_seen;
 static int g_qwen_ios_apply_idle;
 
@@ -56085,7 +56086,12 @@ void ds4_gpu_qwen_ios_request_cache_cap(uint32_t cap_experts) {
             fprintf(stderr, "ds4: qwen_ios cache cap request ignored: caps are disabled (batched server)\n");
         return;
     }
-    g_qwen_ios_cache_cap_request = cap_experts ? cap_experts : UINT32_MAX;
+    const uint32_t req = cap_experts ? cap_experts : UINT32_MAX;
+    /* during a helper hold, remember any other request at once: the helper
+     * restores to it even if its own CAS later finds the slot taken */
+    const uint32_t hold = g_qwen_ios_helper_hold_cap;
+    if (hold && req != hold) g_qwen_ios_hold_seen = req;
+    g_qwen_ios_cache_cap_request = req;
     void (*fn)(void) = g_qwen_ios_cap_notify;
     if (fn) fn();
 }
@@ -56345,6 +56351,30 @@ uint32_t ds4_gpu_qwen_ios_helper_hold(uint32_t cap) {
     return seen;
 }
 
+/* A helper hold is on (the app's memory guard then does not re-send a cap
+ * the engine clamped). */
+int ds4_gpu_qwen_ios_helper_active(void) {
+    return g_qwen_ios_helper_hold_cap != 0;
+}
+
+/* The smallest cap the engine applies. */
+uint32_t ds4_gpu_qwen_ios_cap_floor(void) {
+    return QWEN_IOS_CAP_FLOOR;
+}
+
+/* Queue a cap request only if none is queued (CAS from empty).  Returns 0
+ * when another request is already queued (it is kept). */
+int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap_experts) {
+    if (g_qwen_ios_caps_disabled) return 0;
+    uint32_t want = 0;
+    const uint32_t req = cap_experts ? cap_experts : UINT32_MAX;
+    if (!__c11_atomic_compare_exchange_strong(&g_qwen_ios_cache_cap_request, &want, req,
+                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 0;
+    void (*fn)(void) = g_qwen_ios_cap_notify;
+    if (fn) fn();
+    return 1;
+}
+
 /* A cap request is queued (borrow releases are not counted, unlike
  * ds4_gpu_qwen_ios_cap_pending). */
 int ds4_gpu_qwen_ios_cap_request_pending(void) {
@@ -56408,7 +56438,7 @@ static int qwen_ios_apply_cache_cap_req(uint32_t req) {
     qwen_ios_footprint_mib(&fp0);
     fprintf(stderr, "ds4: qwen_ios cache cap: phys_footprint before %.0f MiB (rss %.0f MiB)\n", fp0, qwen_ios_rss_mib());
     const uint32_t old_cap = g_qwen_ios_cache_cap;
-    g_qwen_ios_cache_cap = req == UINT32_MAX ? 0u : (req < 480u ? 480u : req);   /* never below one token's working set */
+    g_qwen_ios_cache_cap = req == UINT32_MAX ? 0u : (req < QWEN_IOS_CAP_FLOOR ? QWEN_IOS_CAP_FLOOR : req);   /* never below one token's working set */
     uint64_t released = 0, reused = 0;
     uint32_t evicted = 0;
     if (!ds4_gpu_stream_expert_slab_enabled()) {

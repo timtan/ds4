@@ -66884,11 +66884,14 @@ uint64_t ds4_session_qwen_ios_state_hash(ds4_session *s) {
     const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     uint64_t h = UINT64_C(1469598103934665603);
     h = qwen_ios_hash_bytes(h, &g->pos, sizeof(g->pos));
+    h = qwen_ios_hash_bytes(h, &g->mtp_pos, sizeof(g->mtp_pos));
     const uint64_t kv_row = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         h = qwen_ios_hash_tensor(h, g->layer_lin_state[il], 0);
         h = qwen_ios_hash_tensor(h, g->layer_lin_hist[il], 0);
         h = qwen_ios_hash_tensor(h, g->kv_tab[il], 0);
+        h = qwen_ios_hash_tensor(h, g->layer_ik_cache[il], 0);
+        h = qwen_ios_hash_tensor(h, g->layer_block_key[il], 0);
         if (!g->kv_pool_t[il]) {   /* unpaged: the rows in use */
             h = qwen_ios_hash_tensor(h, g->layer_k_cache[il], (uint64_t)g->pos * kv_row);
             h = qwen_ios_hash_tensor(h, g->layer_v_cache[il], (uint64_t)g->pos * kv_row);
@@ -66919,6 +66922,14 @@ int ds4_session_qwen_ios_test_perturb(ds4_session *s) {
     (void)s;
 #endif
     return 0;
+}
+
+ds4_backend ds4_engine_backend(const ds4_engine *e) {
+    return e ? e->backend : DS4_BACKEND_CPU;
+}
+
+bool ds4_engine_ssd_streaming(const ds4_engine *e) {
+    return e && e->ssd_streaming;
 }
 
 uint64_t ds4_engine_qwen_ios_helper_bytes(const ds4_engine *e, uint32_t *experts_out) {
