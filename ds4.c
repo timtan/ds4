@@ -66896,8 +66896,7 @@ uint64_t ds4_session_qwen_ios_state_hash(ds4_session *s) {
     }
     h = qwen_ios_hash_tensor(h, g->ple_hist, 0);
     h = qwen_ios_hash_tensor(h, g->mtp_tail_R, 0);
-    (void)glm_graph_begin_commands_if_needed();
-    return h ? h : 1;
+    return h ? h : 1;   /* between jobs: no command batch is reopened */
 #else
     (void)s;
     return 0;
@@ -66914,6 +66913,7 @@ int ds4_session_qwen_ios_test_perturb(ds4_session *s) {
         ds4_gpu_tensor *t = s->qwen4_graph.layer_lin_state[il];
         if (t && ds4_gpu_tensor_fill_f32(t, 0.0f, n)) changed = 1;
     }
+    (void)ds4_gpu_synchronize();   /* no batch left open between jobs */
     return changed;
 #else
     (void)s;
