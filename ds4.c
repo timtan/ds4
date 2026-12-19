@@ -1125,7 +1125,16 @@ static uint32_t qwen4_prefill_chunk_resolve(uint32_t ctx, uint32_t requested) {
 
 static uint32_t qwen4_kv_pool_blocks(uint32_t ctx_cap);
 static uint32_t qwen4_kv_ik_ring_rows(uint32_t cap_tokens);
+/* shared_out (optional): the transient part an arena-borrowing session does
+ * not allocate itself (qwen_ios helper session). */
+static ds4_context_memory qwen4_graph_memory_estimate_split(uint32_t ctx, uint32_t prefill_chunk,
+                                                           uint64_t *shared_out);
 static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t prefill_chunk) {
+    return qwen4_graph_memory_estimate_split(ctx, prefill_chunk, NULL);
+}
+
+static ds4_context_memory qwen4_graph_memory_estimate_split(uint32_t ctx, uint32_t prefill_chunk,
+                                                           uint64_t *shared_out) {
     ds4_context_memory m = {0};
     /* Match the bounded graph workspace, including CPU staging. This API
      * has no MTP flag, so an embedded predictor reserves its primary and
@@ -1187,6 +1196,7 @@ static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t pre
     const uint64_t gpu_reserved_row = gpu_row + (E + used * F + 1u) / 2u;
     m.scratch_bytes = (T * ((gpu_reserved_row > old_row ? gpu_reserved_row : old_row) + hc_dim + 4u) + fixed) * 4u;
     m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
+    if (shared_out) *shared_out = m.scratch_bytes - fixed * 4u;
     return m;
 }
 
@@ -45276,6 +45286,11 @@ struct ds4_engine {
     bool vision_ready;
     bool vision_map_ready;
     bool share_session_prefill_workspace;
+    uint32_t qwen_ios_helper_ctx;   /* see ds4_engine_options */
+    uint64_t qwen_ios_helper_bytes; /* its private bytes */
+    uint32_t qwen_ios_helper_experts; /* the same in expert units (rounded up) */
+    bool qwen_ios_helper_on_demand;
+    uint32_t qwen_ios_lent_experts;
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
     ds4_gpu_graph shared_prefill_workspace;
@@ -66811,6 +66826,15 @@ bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
     return e && e->dspark_exact_sampling;
 }
 
+uint64_t ds4_engine_qwen_ios_helper_bytes(const ds4_engine *e, uint32_t *experts_out) {
+    if (experts_out) *experts_out = e ? e->qwen_ios_helper_experts : 0;
+    return e ? e->qwen_ios_helper_bytes : 0;
+}
+
+void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts) {
+    if (e) e->qwen_ios_lent_experts = experts;
+}
+
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
     if (e && ds4_model_is_qwen4()) {
         return e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && e->backend != DS4_BACKEND_CPU ? 2 : 0;
@@ -75720,7 +75744,8 @@ static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bo
     uint64_t count = (budget - fixed) / expert_bytes;
     if (count > max_experts) count = max_experts;
     if (!fit_cache) {
-        if (e->ssd_streaming_cache_experts > count) {
+        const uint64_t lent = e->qwen_ios_lent_experts;
+        if ((uint64_t)e->ssd_streaming_cache_experts > count + lent) {
             fprintf(stderr, "ds4: no room for another Qwen SSD session; reduce context or expert cache\n");
             return false;
         }
@@ -75976,6 +76001,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
      * server scheduler. Do not allocate a full prefill workspace per session. */
     e->share_session_prefill_workspace = opt->share_session_prefill_workspace ||
         opt->tp.role == DS4_TP_WORKER;
+    if (opt->qwen_ios_helper_ctx > 0) e->qwen_ios_helper_ctx = (uint32_t)opt->qwen_ios_helper_ctx;
+    e->qwen_ios_helper_on_demand = opt->qwen_ios_helper_on_demand;
     ds4_acquire_instance_lock();
 
     if (opt->simulate_used_memory_bytes != 0 &&
@@ -76799,7 +76826,31 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 e->backend, opt->context_size > 0 ? opt->context_size : 4096, e->prefill_chunk, true);
             const uint32_t sessions = e->placement_session_count_hint > 0 ?
                 (uint32_t)e->placement_session_count_hint : 1u;
-            if (!qwen4_streaming_memory_admit(e, ds4_mul_sat_u64(memory.total_bytes, sessions), true)) {
+            uint64_t graph_reserve = ds4_mul_sat_u64(memory.total_bytes, sessions);
+            if (e->qwen_ios_helper_ctx) {
+                /* qwen_ios helper session: its own KV / recurrent / MTP state at
+                 * its own (smaller) context; transients come from the arena the
+                 * main session already reserves above. */
+                const uint32_t main_ctx = opt->context_size > 0 ? (uint32_t)opt->context_size : 4096u;
+                if (e->qwen_ios_helper_ctx > main_ctx) e->qwen_ios_helper_ctx = main_ctx;
+                uint64_t shared = 0;
+                const ds4_context_memory hm = qwen4_graph_memory_estimate_split(
+                    e->qwen_ios_helper_ctx, e->prefill_chunk, &shared);
+                e->qwen_ios_helper_bytes = hm.total_bytes - shared;
+                uint64_t xb = 0;
+                if (ds4_streaming_routed_expert_bytes(&e->weights, &xb) && xb)
+                    e->qwen_ios_helper_experts = (uint32_t)((e->qwen_ios_helper_bytes + xb - 1u) / xb);
+                if (!e->qwen_ios_helper_on_demand)
+                    graph_reserve = ds4_add_sat_u64(graph_reserve, e->qwen_ios_helper_bytes);
+                fprintf(stderr, "ds4: qwen_ios helper session: ctx %u, %.2f GiB %s "
+                                "(KV %.2f + state %.2f; transients shared with the main session), %u experts\n",
+                        e->qwen_ios_helper_ctx, ds4_bytes_to_gib(e->qwen_ios_helper_bytes),
+                        e->qwen_ios_helper_on_demand ? "on demand (cache capped while it lives)" : "reserved",
+                        ds4_bytes_to_gib(hm.raw_bytes + hm.compressed_bytes),
+                        ds4_bytes_to_gib(e->qwen_ios_helper_bytes - hm.raw_bytes - hm.compressed_bytes),
+                        e->qwen_ios_helper_experts);
+            }
+            if (!qwen4_streaming_memory_admit(e, graph_reserve, true)) {
                 ds4_engine_close(e);
                 *out = NULL;
                 return 1;
@@ -78607,8 +78658,27 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             return 1;
         }
         const uint32_t cap_tokens = qwen4_prefill_chunk_resolve((uint32_t)ctx_size, e->prefill_chunk);
-        const ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(
+        ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(
             e->backend, ctx_size, cap_tokens, e->ssd_streaming);
+        /* qwen_ios helper session (engine option qwen_ios_helper_ctx): with SSD
+         * streaming every Qwen session borrows one transient arena; the server
+         * runs one forward at a time (one worker, inference_mu).  The main
+         * session creates the arena; the helper then costs its caches only.
+         * DS4_QWEN_IOS_HELPER_SHARE=0 keeps private transients (control). */
+        const char *helper_share_env = getenv("DS4_QWEN_IOS_HELPER_SHARE");
+        const bool helper_share = e->qwen_ios_helper_ctx && e->ssd_streaming &&
+            e->backend == DS4_BACKEND_METAL &&
+            !(helper_share_env && !strcmp(helper_share_env, "0"));
+        {
+            const uint32_t bc = (uint32_t)ctx_size / 4u + 1u;
+            if (helper_share && e->qwen4_shared_workspace &&
+                e->qwen4_shared_workspace->cap_tokens >= cap_tokens &&
+                e->qwen4_shared_workspace->n_block_cap >= bc) {
+                uint64_t shared_bytes = 0;
+                (void)qwen4_graph_memory_estimate_split((uint32_t)ctx_size, e->prefill_chunk, &shared_bytes);
+                memory.total_bytes -= shared_bytes;
+            }
+        }
 #ifdef DS4_HAS_QWEN4_METAL
         if (!qwen4_streaming_memory_admit(e,
                 ds4_add_sat_u64(e->qwen4_session_bytes, memory.total_bytes), false)) {
@@ -78622,8 +78692,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
          * when no live session borrows it (a new context size once the
          * previous sessions closed) and keeps private transients otherwise. */
         const uint32_t block_cap = (uint32_t)ctx_size / 4u + 1u;
-        const bool share = e->share_session_prefill_workspace &&
-                           e->backend == DS4_BACKEND_METAL && !e->ssd_streaming;
+        const bool share = helper_share ||
+                           (e->share_session_prefill_workspace &&
+                            e->backend == DS4_BACKEND_METAL && !e->ssd_streaming);
         const bool arena_fits = e->qwen4_shared_workspace &&
             e->qwen4_shared_workspace->cap_tokens >= cap_tokens &&
             e->qwen4_shared_workspace->n_block_cap >= block_cap;
@@ -78636,7 +78707,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         const ds4_qwen4_gpu_graph *shared =
             share && arena_fits ? e->qwen4_shared_workspace : NULL;
         s->qwen4_slot = -1;
-        if (share && !e->glm_mtp &&
+        if (share && !helper_share && !e->glm_mtp &&
             getenv("DS4_QWEN4_NO_STATE_POOL") == NULL &&
             qwen4_state_pool_ensure(e, (uint32_t)(e->placement_session_count_hint > 0
                                                   ? e->placement_session_count_hint : 0))) {

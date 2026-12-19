@@ -10302,6 +10302,17 @@ struct server {
     int slot_count;
     int ctx_size;
     bool batched_mode;
+    /* qwen_ios dual session (--helper-session N): a second resident session
+     * at its own context N on the same single worker.  "ds4_slot": 1 runs on
+     * it; everything else on slots[0] (the main conversation), whose session
+     * is never touched meanwhile.  It never reads or writes kv-disk and is
+     * not saved in the background or at shutdown.  NULL = off. */
+    server_slot *helper;
+    int helper_ctx;
+    /* --helper-on-demand: the helper's session exists only while a helper job
+     * runs (created / freed by the worker); the expert cache is capped by its
+     * size meanwhile and the previous cap is restored after. */
+    bool helper_on_demand;
     pthread_t *slot_threads;
     pthread_t decode_thread;
     int default_tokens;
@@ -11517,7 +11528,9 @@ static int request_pinned_slot(const server *s, const request *r) {
 
 static bool slot_kv_disk(const server *s, const server_slot *slot) {
     if (!s || !slot) return false;
-    if (!s->batched_mode) return s->kv.enabled;   /* unchanged single-slot path */
+    if (!s->batched_mode)   /* single slot: unchanged; the helper session never */
+        return qwen_ios_slot_kv_disk(s->kv.enabled, true, slot == s->helper ? 1 : 0,
+                                     qwen_ios_sub_slot_disk_allowed());
     return qwen_ios_slot_kv_disk(s->kv.enabled, true, slot->id,
                                  qwen_ios_sub_slot_disk_allowed());
 }
@@ -15470,12 +15483,125 @@ static job *dequeue(server *s) {
     return j;
 }
 
+/* qwen_ios dual session: the slot a job runs on in the single-worker server.
+ * "ds4_slot": 1 -> the helper session when it exists; anything else (and
+ * every job when it does not) -> slots[0].  DS4_QWEN_IOS_SLOT_PIN=0 sends
+ * everything to slots[0] (known-bad: the main session is replaced). */
+static server_slot *job_slot_single(server *s, const job *j) {
+    if (s->helper && j->req.ds4_slot_set && j->req.ds4_slot == 1 &&
+        qwen_ios_slot_pin_enabled())
+        return s->helper;
+    return &s->slots[0];
+}
+
+/* qwen_ios on-demand helper (worker thread, between jobs, so no forward runs).
+ * Begin: cap the expert cache by the helper's size (G4 cap, applied now while
+ * idle; the cut slots' pages go back), lend those experts to the engine's
+ * session admission and create the helper session.  End: free it and restore
+ * the cap that was in force before (unless the app set another meanwhile).
+ * DS4_QWEN_IOS_HELPER_NO_CAP=1 skips the cap (known-bad: memory grows by the
+ * helper and admission refuses it, so the job runs on the main session). */
+uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_cache_budget(void) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_cache_slots(void) __attribute__((weak));
+uint64_t ds4_gpu_qwen_ios_cache_slot_bytes(void) __attribute__((weak));
+static uint32_t g_helper_prev_cap = UINT32_MAX, g_helper_cap;
+static bool g_helper_capped;
+
+static void helper_on_demand_end(server *s);
+
+static bool helper_on_demand_begin(server *s) {
+    const double t0 = now_sec();
+    server_slot *h = s->helper;
+    pthread_mutex_lock(&s->inference_mu);
+    uint32_t experts = 0;
+    const uint64_t bytes = ds4_engine_qwen_ios_helper_bytes(s->engine, &experts);
+    g_helper_capped = false;
+    const char *nocap = getenv("DS4_QWEN_IOS_HELPER_NO_CAP");
+    uint32_t from = 0, to = 0;
+    if (!(nocap && !strcmp(nocap, "1")) && ds4_gpu_qwen_ios_request_cache_cap &&
+        ds4_gpu_qwen_ios_apply_pending_cap && ds4_gpu_qwen_ios_cache_cap_applied &&
+        ds4_gpu_qwen_ios_cache_budget && ds4_gpu_qwen_ios_cache_slot_bytes) {
+        const uint64_t slot_bytes = ds4_gpu_qwen_ios_cache_slot_bytes();
+        const uint32_t budget = ds4_gpu_qwen_ios_cache_budget();
+        g_helper_prev_cap = ds4_gpu_qwen_ios_cache_cap_applied();
+        from = g_helper_prev_cap != UINT32_MAX && g_helper_prev_cap < budget ? g_helper_prev_cap : budget;
+        const uint32_t units = slot_bytes ? (uint32_t)((bytes + slot_bytes - 1u) / slot_bytes) : 0u;
+        if (units && from > units) {
+            to = from - units;
+            ds4_gpu_qwen_ios_request_cache_cap(to);
+            (void)ds4_gpu_qwen_ios_apply_pending_cap();
+            g_helper_capped = ds4_gpu_qwen_ios_cache_cap_applied() == to;
+            g_helper_cap = to;
+        }
+    }
+    const double t1 = now_sec();
+    bool ok = false;
+    if (g_helper_capped) {
+        ds4_engine_qwen_ios_lend_experts(s->engine, experts);
+        ok = ds4_session_create(&h->session, s->engine, s->helper_ctx) == 0;
+        if (!ok) {
+            h->session = NULL;
+            ds4_engine_qwen_ios_lend_experts(s->engine, 0);
+        }
+    }
+    const double t2 = now_sec();
+    pthread_mutex_unlock(&s->inference_mu);
+    server_log(DS4_LOG_DEFAULT,
+               "ds4-server: qwen_ios helper on demand: %s; cache cap %u -> %u (%s) in %.1f ms, "
+               "session ctx %d created in %.1f ms (%.0f MiB, %u experts lent)",
+               ok ? "created" : "unavailable, job runs on the main session",
+               from, to, g_helper_capped ? "applied" : "not applied",
+               (t1 - t0) * 1e3, s->helper_ctx, (t2 - t1) * 1e3, bytes / 1048576.0, experts);
+    if (!ok && g_helper_capped) helper_on_demand_end(s);   /* give the cache back */
+    return ok;
+}
+
+static void helper_on_demand_end(server *s) {
+    const double t0 = now_sec();
+    server_slot *h = s->helper;
+    pthread_mutex_lock(&s->inference_mu);
+    if (h->session) {
+        ds4_session_free(h->session);
+        h->session = NULL;
+    }
+    live_tool_state_free(&h->responses_live);
+    live_tool_state_free(&h->anthropic_live);
+    visible_live_free(&h->thinking_live);
+    free(h->live_text);
+    h->live_text = NULL;
+    h->live_text_len = 0;
+    h->live_text_pos = 0;
+    ds4_engine_qwen_ios_lend_experts(s->engine, 0);
+    const double t1 = now_sec();
+    const char *restored = "no cap was set";
+    if (g_helper_capped) {
+        /* only our own cap is undone: a cap the app set meanwhile stays */
+        if (ds4_gpu_qwen_ios_cache_cap_applied() == g_helper_cap && !ds4_gpu_qwen_ios_cap_pending()) {
+            ds4_gpu_qwen_ios_request_cache_cap(g_helper_prev_cap == UINT32_MAX ? 0u : g_helper_prev_cap);
+            (void)ds4_gpu_qwen_ios_apply_pending_cap();
+            restored = ds4_gpu_qwen_ios_cache_cap_applied() == g_helper_prev_cap ? "restored" : "restore pending";
+        } else {
+            restored = "kept the app's newer cap";
+        }
+        g_helper_capped = false;
+    }
+    pthread_mutex_unlock(&s->inference_mu);
+    server_log(DS4_LOG_DEFAULT,
+               "ds4-server: qwen_ios helper on demand: session freed in %.1f ms; cache cap %s "
+               "(%u) in %.1f ms",
+               (t1 - t0) * 1e3, restored, g_helper_prev_cap, (now_sec() - t1) * 1e3);
+}
+
 static void *worker_main(void *arg) {
     server *s = arg;
     for (;;) {
         job *j = dequeue(s);
         if (!j) break;
-        generate_job(s, &s->slots[0], j);
+        server_slot *slot = job_slot_single(s, j);
+        const bool on_demand = slot == s->helper && s->helper_on_demand;
+        if (on_demand && !helper_on_demand_begin(s)) slot = &s->slots[0];
+        generate_job(s, slot, j);
         job_complete(j);
         /* test hook (qwen_ios idle cap): DS4_QWEN_IOS_TEST_IDLE_CAPS="c1,c2,..." requests
          * the next cap (expert count, 0 = lift) after each job, applied while idle */
@@ -15488,8 +15614,9 @@ static void *worker_main(void *arg) {
         /* Mirror slot_worker_main: the checkpoint may have changed in any way
          * during the job, and the memory-text probe tier plus the staleness
          * tiers read the slot's rendered-text cache and activity stamp. */
-        slot_refresh_live_text(s, &s->slots[0]);
-        s->slots[0].last_used = time(NULL);
+        slot_refresh_live_text(s, slot);
+        slot->last_used = time(NULL);
+        if (on_demand && slot == s->helper) helper_on_demand_end(s);
         worker_release();
     }
     return NULL;
@@ -16049,6 +16176,12 @@ static void *client_main(void *arg) {
             request_free(&req);
             goto done;
         }
+        if (s->helper && req.ds4_slot_set && req.ds4_slot == 1 &&
+            qwen_ios_slot_pin_enabled() && request_exceeds_context(&req, s->helper_ctx)) {
+            http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, s->helper_ctx);
+            request_free(&req);
+            goto done;
+        }
     }
 
     set_client_socket_nonblocking(fd);
@@ -16140,6 +16273,8 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    int helper_session_ctx;   /* qwen_ios: --helper-session N */
+    bool helper_on_demand;    /* qwen_ios: --helper-on-demand */
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -16229,6 +16364,15 @@ static void server_close_resources(server *s) {
         visible_live_free(&slot->thinking_live);
         free(slot->live_text);
         if (slot->session) ds4_session_free(slot->session);
+    }
+    if (s->helper) {
+        live_tool_state_free(&s->helper->responses_live);
+        live_tool_state_free(&s->helper->anthropic_live);
+        visible_live_free(&s->helper->thinking_live);
+        free(s->helper->live_text);
+        if (s->helper->session) ds4_session_free(s->helper->session);
+        free(s->helper);
+        s->helper = NULL;
     }
     free(s->slot_threads);
     free(s->slots);
@@ -16386,6 +16530,10 @@ static server_config parse_options(int argc, char **argv) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--batched-session")) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--helper-session")) {
+            c.helper_session_ctx = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--helper-on-demand")) {
+            c.helper_on_demand = true;
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
@@ -16601,6 +16749,22 @@ int main(int argc, char **argv) {
     cfg.engine.placement_session_count_hint =
         cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
+    if (cfg.helper_session_ctx > 0) {
+        const char *hs = getenv("DS4_QWEN_IOS_HELPER_SESSION");
+        if (cfg.batched_sessions > 0) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: --helper-session ignored with --batched-session");
+            cfg.helper_session_ctx = 0;
+        } else if (hs && !strcmp(hs, "0")) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: qwen_ios helper session off (DS4_QWEN_IOS_HELPER_SESSION=0): "
+                       "\"ds4_slot\": 1 runs on the main session (single-slot evict path)");
+            cfg.helper_session_ctx = 0;
+        } else if (cfg.helper_session_ctx > cfg.ctx_size) {
+            cfg.helper_session_ctx = cfg.ctx_size;
+        }
+    }
+    cfg.engine.qwen_ios_helper_ctx = cfg.helper_session_ctx;
+    cfg.engine.qwen_ios_helper_on_demand = cfg.helper_session_ctx > 0 && cfg.helper_on_demand;
     ds4_engine *engine = NULL;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
         ds4_gpu_config gpu_cfg = {0};
@@ -16726,6 +16890,33 @@ int main(int argc, char **argv) {
                        ds4_backend_name(cfg.engine.backend), i + 1, slot_count);
             server_close_resources(&s);
             return 1;
+        }
+    }
+
+    if (cfg.helper_session_ctx > 0) {
+        server_slot *h = xmalloc(sizeof(*h));
+        memset(h, 0, sizeof(*h));
+        h->srv = &s;
+        h->id = 1;
+        const double th0 = now_sec();
+        if (cfg.helper_on_demand) {
+            s.helper = h;
+            s.helper_ctx = cfg.helper_session_ctx;
+            s.helper_on_demand = true;
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: qwen_ios helper session on demand: ctx %d (main %d)",
+                       s.helper_ctx, cfg.ctx_size);
+        } else if (ds4_session_create(&h->session, engine, cfg.helper_session_ctx) != 0) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: qwen_ios helper session (ctx %d) could not be created; "
+                       "\"ds4_slot\": 1 runs on the main session", cfg.helper_session_ctx);
+            free(h);
+        } else {
+            s.helper = h;
+            s.helper_ctx = cfg.helper_session_ctx;
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: qwen_ios helper session resident: ctx %d (main %d), created in %.1f ms",
+                       s.helper_ctx, cfg.ctx_size, (now_sec() - th0) * 1e3);
         }
     }
 
@@ -17677,6 +17868,69 @@ static void test_qwen_ios_sub_slot_no_kv_disk(void) {
     TEST_ASSERT(slot_kv_disk(&s, &slots[0]));
     ds4_tokens_free(&t);
     ds4_tokens_free(&eff);
+}
+
+/* qwen_ios dual session (--helper-session): the single worker runs
+ * "ds4_slot": 1 on the resident helper session and everything else on
+ * slots[0]; the helper never reads or writes kv-disk; without a helper the
+ * field changes nothing (single-slot evict path).  Known-bad:
+ * DS4_QWEN_IOS_SLOT_PIN=0 or DS4_QWEN_IOS_SUB_SLOT_KV_DISK=1 must fail it. */
+static void test_qwen_ios_helper_session(void) {
+    server s = {0};
+    server_slot main_slot = {0}, helper = {0};
+    s.slots = &main_slot;
+    s.slot_count = 1;
+    s.batched_mode = false;
+    s.kv.enabled = true;
+    main_slot.id = 0;
+    helper.id = 1;
+    int main_tok[6] = {11, 12, 13, 14, 15, 16}, look_tok[4] = {91, 92, 93, 94};
+    main_slot.session = ds4_session_new_test_checkpoint(main_tok, 6);
+    helper.session = ds4_session_new_test_checkpoint(look_tok, 4);
+
+    job look = {0}, cont = {0}, plain = {0};
+    for (int i = 0; i < 4; i++) ds4_tokens_push(&look.req.prompt, look_tok[i]);
+    look.req.ds4_slot_set = true;
+    look.req.ds4_slot = 1;
+    for (int i = 0; i < 6; i++) ds4_tokens_push(&cont.req.prompt, main_tok[i]);
+    ds4_tokens_push(&cont.req.prompt, 17);
+    cont.req.ds4_slot_set = true;
+    cont.req.ds4_slot = 0;
+    for (int i = 0; i < 6; i++) ds4_tokens_push(&plain.req.prompt, main_tok[i]);
+
+    /* no helper: everything on the main slot (the existing evict path) */
+    TEST_ASSERT(job_slot_single(&s, &look) == &main_slot);
+    s.helper = &helper;
+    s.helper_ctx = 8192;
+    TEST_ASSERT(job_slot_single(&s, &look) == &helper);
+    TEST_ASSERT(job_slot_single(&s, &cont) == &main_slot);
+    TEST_ASSERT(job_slot_single(&s, &plain) == &main_slot);   /* unpinned = main */
+
+    /* the helper never touches kv-disk; the main slot is unchanged */
+    TEST_ASSERT(slot_kv_disk(&s, &main_slot));
+    TEST_ASSERT(!slot_kv_disk(&s, &helper));
+    ds4_tokens t = {0};
+    for (int i = 0; i < 4; i++) ds4_tokens_push(&t, look_tok[i]);
+    TEST_ASSERT(!kv_cache_store_live_prefix_text(&s, &helper, &t, 4, "cold", NULL, 0, NULL));
+    TEST_ASSERT(kv_cache_slot_continued_target(&s, &helper, 100000) == 0);
+    ds4_tokens eff = {0};
+    TEST_ASSERT(kv_cache_try_load_text(&s, &helper, "hello", &eff, NULL, NULL, false) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &helper), 0, 4096, 512) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &main_slot), 0, 4096, 512) == 1);
+
+    /* a helper run leaves the main checkpoint as it was: main's next turn
+     * reuses all of it (uncached = the new suffix only) */
+    TEST_ASSERT(ds4_session_common_prefix(main_slot.session, &cont.req.prompt) == 6);
+    TEST_ASSERT(ds4_session_common_prefix(main_slot.session, &look.req.prompt) == 0);
+
+    s.helper = NULL;
+    request_free(&look.req);
+    request_free(&cont.req);
+    request_free(&plain.req);
+    ds4_tokens_free(&t);
+    ds4_tokens_free(&eff);
+    ds4_session_free_test_checkpoint(main_slot.session);
+    ds4_session_free_test_checkpoint(helper.session);
 }
 
 /* A tool-output-only continuation has no replayable history and no disk key, so
@@ -24147,6 +24401,7 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_ds4_slot_parse();
     test_qwen_ios_pinned_routing();
     test_qwen_ios_sub_slot_no_kv_disk();
+    test_qwen_ios_helper_session();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_slot_probe_live_state_tiers();

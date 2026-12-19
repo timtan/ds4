@@ -182,6 +182,16 @@ typedef struct {
     int placement_session_count_hint;
     /* Server batch mode serializes execution and can share prefill scratch. */
     bool share_session_prefill_workspace;
+    /* qwen_ios: context of one extra resident helper session (0 = none).  The
+     * SSD expert cache is fitted with its private bytes reserved, and every
+     * Qwen session then borrows one transient arena (one worker runs one
+     * forward at a time). */
+    int qwen_ios_helper_ctx;
+    /* qwen_ios: with qwen_ios_helper_ctx, do not reserve the helper at startup;
+     * the server creates it per request after capping the expert cache by
+     * ds4_engine_qwen_ios_helper_bytes and lends those experts with
+     * ds4_engine_qwen_ios_lend_experts while it exists. */
+    bool qwen_ios_helper_on_demand;
     bool first_token_test;
     bool metal_graph_test;
     bool load_slice;
@@ -637,6 +647,12 @@ int ds4_engine_routed_quant_bits(ds4_engine *e);
 bool ds4_engine_has_output_head(ds4_engine *e);
 bool ds4_engine_has_mtp(ds4_engine *e);
 int ds4_engine_mtp_draft_tokens(ds4_engine *e);
+/* qwen_ios helper session: its private bytes (0 when not configured) and, in
+ * the engine's expert units, how many experts that is (rounded up). */
+uint64_t ds4_engine_qwen_ios_helper_bytes(const ds4_engine *e, uint32_t *experts_out);
+/* qwen_ios on-demand helper: experts the capped cache gave up for it; session
+ * admission counts the cache as that much smaller while set. */
+void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts);
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e);
 const ds4_tokens *ds4_session_tokens(ds4_session *s);
 
