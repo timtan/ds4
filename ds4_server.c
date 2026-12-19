@@ -824,6 +824,12 @@ typedef struct {
     /* qwen_ios E7: reasoning-token budget.  -1 = server default, 0 = off. */
     int thinking_budget;
     char *thinking_budget_message; /* NULL = DS4_THINK_BUDGET_DEFAULT_MESSAGE */
+    /* qwen_ios S2-ds4: "ds4_slot" (chat completions): 0 = the main
+     * conversation's slot, 1 = the sub-agent slot; valid only when
+     * ds4_slot_set (a zero-initialized request is not pinned).  Only
+     * --batched-session routes by it (see request_pinned_slot). */
+    bool ds4_slot_set;
+    int ds4_slot;
     int cache_read_tokens;
     int cache_write_tokens;
     ds4_think_mode think_mode;
@@ -994,6 +1000,21 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->sampling.min_p = DS4_DEFAULT_MIN_P;
     r->think_mode = DS4_THINK_HIGH;
     r->thinking_budget = -1;
+}
+
+/* qwen_ios S2-ds4: "ds4_slot" must be the JSON number 0 or 1 exactly
+ * (json_int would clamp -1 to 0 and truncate 1.5 to 1, silently pinning to
+ * the wrong slot). */
+#define QWEN_IOS_PINNED_SLOTS 2
+static bool ds4_slot_value_valid(double v, int *out) {
+    if (!(v >= 0) || v >= QWEN_IOS_PINNED_SLOTS || v != (double)(int)v) return false;
+    if (out) *out = (int)v;
+    return true;
+}
+
+static bool parse_ds4_slot_value(const char **p, int *out) {
+    double v = 0.0;
+    return p && json_number(p, &v) && ds4_slot_value_valid(v, out);
 }
 
 static bool parse_ignore_eos_value(const char **p, request *r) {
@@ -4409,6 +4430,16 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             if (!json_string_replace(&p, &r->thinking_budget_message)) {
                 free(key);
                 goto bad;
+            }
+        } else if (!strcmp(key, "ds4_slot")) {
+            r->ds4_slot_set = true;
+            if (!parse_ds4_slot_value(&p, &r->ds4_slot)) {
+                free(key);
+                chat_msgs_free(&msgs);
+                free(tool_schemas);
+                snprintf(err, errlen, "ds4_slot must be 0 or 1");
+                request_free(r);
+                return false;
             }
         } else if (!strcmp(key, "thinking")) {
             if (!parse_thinking_control_value(&p, &thinking_enabled)) {
@@ -11423,6 +11454,74 @@ static ds4_kvstore_trailer_hooks kv_cache_tool_map_hooks(server *s,
     };
 }
 
+/* qwen_ios S2-ds4 (--batched-session 2 on iOS: slot 0 = the main
+ * conversation, slot 1 = short sub-agent / screenshot requests).
+ *
+ * Pin: a chat request's "ds4_slot" names its slot; routing then ignores reuse
+ * scores, so a short new main conversation can never be evicted by a
+ * sub-agent's leftover (the shortest-victim rule would pick it).  Without
+ * --batched-session the field is accepted and ignored (one slot).
+ * DS4_QWEN_IOS_SLOT_PIN=0 ignores it (known-bad control).
+ *
+ * No disk: in batched mode only slot 0 reads or writes kv-disk.  Every other
+ * slot's session is never stored (evict, cold, continued, shutdown,
+ * background) and its requests never load from disk; its KV just lives in
+ * RAM until the next request there replaces it.  Slot-based rather than
+ * per-request, because a store happens when the *next* request (or shutdown)
+ * replaces a session, long after the request that built it.
+ * DS4_QWEN_IOS_SUB_SLOT_KV_DISK=1 lets them use the disk (known-bad). */
+static int qwen_ios_route_pin(bool batched, bool pin_on, int ds4_slot, int slot_count) {
+    if (!batched || !pin_on || ds4_slot < 0 || ds4_slot >= slot_count) return -1;
+    return ds4_slot;
+}
+
+/* NULL = acceptable; else the 400 message. */
+static const char *qwen_ios_pin_error(bool batched, int ds4_slot, int slot_count) {
+    if (batched && ds4_slot >= slot_count)
+        return "ds4_slot names a slot this server does not have (see --batched-session)";
+    return NULL;
+}
+
+static bool qwen_ios_slot_kv_disk(bool kv_enabled, bool batched, int slot_id,
+                                  bool sub_slot_disk_allowed) {
+    if (!kv_enabled) return false;
+    return !batched || slot_id == 0 || sub_slot_disk_allowed;
+}
+
+static bool qwen_ios_env_flag(const char *name, bool def, const char *what) {
+    const char *v = getenv(name);
+    const bool on = v && v[0] ? strcmp(v, "0") != 0 : def;
+    server_log(DS4_LOG_KVCACHE, "ds4-server: qwen_ios %s: %s (%s=%s)", what,
+               on ? "on" : "off", name, v && v[0] ? v : "unset");
+    return on;
+}
+
+static bool qwen_ios_slot_pin_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = qwen_ios_env_flag("DS4_QWEN_IOS_SLOT_PIN", true, "ds4_slot pin");
+    return cached != 0;
+}
+
+static bool qwen_ios_sub_slot_disk_allowed(void) {
+    static int cached = -1;
+    if (cached < 0) cached = qwen_ios_env_flag("DS4_QWEN_IOS_SUB_SLOT_KV_DISK", false,
+                                               "kv-disk on batched slots other than 0 (known-bad when on)");
+    return cached != 0;
+}
+
+static int request_pinned_slot(const server *s, const request *r) {
+    if (!s || !r || !r->ds4_slot_set || !s->batched_mode) return -1;
+    return qwen_ios_route_pin(s->batched_mode, qwen_ios_slot_pin_enabled(),
+                              r->ds4_slot, s->slot_count);
+}
+
+static bool slot_kv_disk(const server *s, const server_slot *slot) {
+    if (!s || !slot) return false;
+    if (!s->batched_mode) return s->kv.enabled;   /* unchanged single-slot path */
+    return qwen_ios_slot_kv_disk(s->kv.enabled, true, slot->id,
+                                 qwen_ios_sub_slot_disk_allowed());
+}
+
 static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             const ds4_tokens *tokens,
                                             int store_len, const char *reason,
@@ -11430,6 +11529,13 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             uint8_t cache_text_ext,
                                             const char *cache_text_key) {
     if (!s || !slot) return false;
+    if (!slot_kv_disk(s, slot)) {
+        if (s->kv.enabled)
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache store skipped reason=%s tokens=%d: slot %d does not use kv-disk",
+                       reason ? reason : "?", store_len, slot->id);
+        return false;
+    }
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     pthread_mutex_lock(&s->inference_mu);
@@ -11551,7 +11657,7 @@ static void kv_cache_restore_suppressed_continued(kv_disk_cache *kc,
 
 static int kv_cache_slot_continued_target(server *s, server_slot *slot,
                                           int live_tokens) {
-    if (!s || !slot) return 0;
+    if (!s || !slot || !slot_kv_disk(s, slot)) return 0;
     kv_disk_cache view = s->kv;
     view.continued_last_store_tokens = slot->continued_last_store_tokens;
     return kv_cache_continued_store_target(&view, live_tokens);
@@ -11629,6 +11735,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     if (!s || !slot) return 0;
     if (loaded_path_out) *loaded_path_out = NULL;
     if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
+    if (!slot_kv_disk(s, slot)) return 0;   /* qwen_ios S2-ds4 */
     ds4_kvstore_load_result lr = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     pthread_mutex_lock(&s->inference_mu);
@@ -13852,7 +13959,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * disk.  DS4_QWEN_IOS_MM_EVICT_SAVE=0 restores the old skip (known-bad). */
     const bool mm_evict_save = qwen_ios_mm_evict_save_enabled();
     const int evict_kind = kv_cache_evict_save_wanted(multimodal, mm_evict_save,
-                                                      s->kv.enabled, cached,
+                                                      slot_kv_disk(s, slot), cached,
                                                       old_pos, s->kv.opt.min_tokens);
     if (evict_kind) {
         /* The live Metal session is about to be replaced (a disk snapshot or
@@ -13962,7 +14069,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     int cold_store_len = 0;
     if (!multimodal && cached == 0 &&
-        s->kv.enabled &&
+        slot_kv_disk(s, slot) &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
         prompt_for_sync->len <= s->kv.opt.cold_max_tokens)
@@ -13985,7 +14092,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             kv_cache_slot_suppress_continued(s, slot, cold_store_len);
     }
 
-    if (s->kv.enabled &&
+    if (slot_kv_disk(s, slot) &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
     {
@@ -14215,6 +14322,8 @@ decode_again:
     int tbudget_forced_pos = 0;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
+    int decode_steps = 0;   /* qwen_ios S2-ds4: completion / steps = tokens per step (MTP acceptance) */
+    const double decode_steps_t0 = now_sec();
     while (!g_stop_requested && !job_cancelled(j) && !app_backgrounded() && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
@@ -14274,6 +14383,7 @@ decode_again:
 
         int toks[17];
         int ntok = 0;
+        decode_steps++;
         const int block_start = ds4_session_pos(slot->session);
         if (!forcing && !s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
@@ -14562,6 +14672,11 @@ decode_again:
         if (stop_decode) break;
     }
     server_generation_leave(s);
+    server_log(DS4_LOG_GENERATION,
+               "ds4-server: chat ctx=%s decode steps=%d tokens=%d tokens_per_step=%.3f slot=%d batched=%d %.3fs",
+               ctx_span, decode_steps, completion,
+               decode_steps > 0 ? (double)completion / decode_steps : 0.0,
+               slot->id, s->batched_mode ? 1 : 0, now_sec() - decode_steps_t0);
     ds4_tokens_free(&tbudget_forced);
     if (tbudget.forced) {
         server_log(DS4_LOG_GENERATION,
@@ -15108,6 +15223,10 @@ static bool live_state_contains_all(const live_tool_state *state,
 static int job_required_slot_locked(server *s, const job *j) {
     if (!s || !j) return -1;
     const request *r = &j->req;
+    /* qwen_ios S2-ds4: an explicit pin wins (a live continuation bound to
+     * another slot then gets the usual 409 from generate_job). */
+    const int pinned = request_pinned_slot(s, r);
+    if (pinned >= 0) return pinned;
     for (int i = 0; i < s->slot_count; i++) {
         server_slot *slot = &s->slots[i];
         if (r->responses_requires_live_tool_state &&
@@ -15920,6 +16039,16 @@ static void *client_main(void *arg) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
         request_free(&req);
         goto done;
+    }
+    {
+        const char *pin_err = qwen_ios_pin_error(s->batched_mode,
+                                                 req.ds4_slot_set ? req.ds4_slot : -1,
+                                                 s->slot_count);
+        if (pin_err) {
+            http_error(fd, s->enable_cors, 400, pin_err);
+            request_free(&req);
+            goto done;
+        }
     }
 
     set_client_socket_nonblocking(fd);
@@ -17401,6 +17530,153 @@ static void test_batched_live_continuation_slot_binding(void) {
     request_free(&j.req);
     live_tool_state_free(&slots[1].responses_live);
     live_tool_state_free(&slots[2].anthropic_live);
+}
+
+/* qwen_ios S2-ds4: the dispatch decision (dispatch_jobs_locked) for one job:
+ * the slot with the best score, or -1. */
+static int test_route_choice(server *s, const job *j, time_t now) {
+    const int required = job_required_slot_locked(s, j);
+    int best = -1, best_score = INT_MIN;
+    for (int i = 0; i < s->slot_count; i++) {
+        const int score = job_slot_score(s, &s->slots[i], j, required, now);
+        if (score > best_score) { best_score = score; best = i; }
+    }
+    return best;
+}
+
+static void test_qwen_ios_ds4_slot_parse(void) {
+    static const struct { const char *v; bool ok; int slot; } cases[] = {
+        {"0", true, 0}, {"1", true, 1}, {"1.0", true, 1},
+        {"-1", false, 0}, {"2", false, 0}, {"1.5", false, 0}, {"\"1\"", false, 0},
+        {"true", false, 0}, {"null", false, 0}, {"NaN", false, 0}, {"1e9", false, 0},
+    };
+    int checked = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *p = cases[i].v;
+        int slot = -7;
+        const bool ok = parse_ds4_slot_value(&p, &slot);
+        TEST_ASSERT(ok == cases[i].ok);
+        if (ok) TEST_ASSERT(slot == cases[i].slot);
+        if (!cases[i].ok) {
+            /* the whole request is rejected (a 400 with a ds4_slot message) */
+            char body[256];
+            snprintf(body, sizeof(body),
+                     "{\"max_tokens\":1,\"ds4_slot\":%s,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                     cases[i].v);
+            request r;
+            char err[160] = {0};
+            TEST_ASSERT(!parse_chat_request(NULL, NULL, body, 1, 100, &r, err, sizeof(err)));
+            TEST_ASSERT(strstr(err, "ds4_slot") != NULL);
+        }
+        checked++;
+    }
+    TEST_ASSERT(checked == 11);
+    request r0;
+    request_init(&r0, REQ_CHAT, 1);
+    TEST_ASSERT(!r0.ds4_slot_set);   /* absent = route by reuse */
+    request_free(&r0);
+    /* range against the server's slots: a 400 only when batched and too high */
+    TEST_ASSERT(qwen_ios_pin_error(true, 1, 2) == NULL);
+    TEST_ASSERT(qwen_ios_pin_error(true, -1, 2) == NULL);
+    TEST_ASSERT(qwen_ios_pin_error(true, 1, 1) != NULL);
+    TEST_ASSERT(qwen_ios_pin_error(false, 1, 1) == NULL);   /* single slot: accepted, ignored */
+    /* the pure routing decision */
+    TEST_ASSERT(qwen_ios_route_pin(true, true, 1, 2) == 1);
+    TEST_ASSERT(qwen_ios_route_pin(true, true, 0, 2) == 0);
+    TEST_ASSERT(qwen_ios_route_pin(true, true, -1, 2) == -1);
+    TEST_ASSERT(qwen_ios_route_pin(false, true, 1, 1) == -1);
+    TEST_ASSERT(qwen_ios_route_pin(true, false, 1, 2) == -1);   /* known-bad arm */
+}
+
+/* The misroute the pin exists for: main (slot 0) is short, the sub-agent's
+ * leftover (slot 1) is longer; a new sub-agent request reuses nothing, so the
+ * shortest-victim rule picks slot 0 and evicts main.  Pinned, it goes to slot
+ * 1.  Run with DS4_QWEN_IOS_SLOT_PIN=0 (known-bad) this test must fail. */
+static void test_qwen_ios_pinned_routing(void) {
+    server s = {0};
+    server_slot slots[2] = {0};
+    s.slots = slots;
+    s.slot_count = 2;
+    s.batched_mode = true;
+    slots[0].id = 0;
+    slots[1].id = 1;
+    const time_t now = 1000000;
+    slots[0].last_used = slots[1].last_used = now;
+    int main_tok[10], sub_tok[30], new_tok[12], cont_tok[11];
+    for (int i = 0; i < 10; i++) main_tok[i] = 1000 + i;   /* "1K" main */
+    for (int i = 0; i < 30; i++) sub_tok[i] = 2000 + i;    /* "3K" sub-agent leftover */
+    for (int i = 0; i < 12; i++) new_tok[i] = 3000 + i;    /* a new look: reuses nothing */
+    for (int i = 0; i < 10; i++) cont_tok[i] = main_tok[i];
+    cont_tok[10] = 4000;                                    /* main's next turn */
+    slots[0].session = ds4_session_new_test_checkpoint(main_tok, 10);
+    slots[1].session = ds4_session_new_test_checkpoint(sub_tok, 30);
+
+    job look = {0};
+    for (int i = 0; i < 12; i++) ds4_tokens_push(&look.req.prompt, new_tok[i]);
+    TEST_ASSERT(test_route_choice(&s, &look, now) == 0);   /* unpinned: evicts main */
+    look.req.ds4_slot_set = true;
+    look.req.ds4_slot = 1;
+    TEST_ASSERT(test_route_choice(&s, &look, now) == 1);   /* pinned: main kept */
+    look.req.ds4_slot = 0;
+    TEST_ASSERT(test_route_choice(&s, &look, now) == 0);
+
+    /* main pinned to 0 even while slot 0 is busy: it waits, never takes slot 1 */
+    job cont = {0};
+    for (int i = 0; i < 11; i++) ds4_tokens_push(&cont.req.prompt, cont_tok[i]);
+    cont.req.ds4_slot_set = true;
+    cont.req.ds4_slot = 0;
+    TEST_ASSERT(test_route_choice(&s, &cont, now) == 0);
+    slots[0].busy = true;
+    TEST_ASSERT(test_route_choice(&s, &cont, now) == -1);
+    slots[0].busy = false;
+
+    /* single-slot server: the field changes nothing */
+    s.batched_mode = false;
+    look.req.ds4_slot = 1;
+    TEST_ASSERT(job_required_slot_locked(&s, &look) == -1);
+    s.batched_mode = true;
+
+    request_free(&look.req);
+    request_free(&cont.req);
+    ds4_session_free_test_checkpoint(slots[0].session);
+    ds4_session_free_test_checkpoint(slots[1].session);
+}
+
+/* Slot 1 never reads or writes kv-disk in batched mode; slot 0 and the
+ * single-slot server are unchanged.  DS4_QWEN_IOS_SUB_SLOT_KV_DISK=1
+ * (known-bad) must make this test fail. */
+static void test_qwen_ios_sub_slot_no_kv_disk(void) {
+    TEST_ASSERT(qwen_ios_slot_kv_disk(true, false, 0, false));
+    TEST_ASSERT(qwen_ios_slot_kv_disk(true, true, 0, false));
+    TEST_ASSERT(!qwen_ios_slot_kv_disk(true, true, 1, false));
+    TEST_ASSERT(qwen_ios_slot_kv_disk(true, true, 1, true));     /* known-bad arm */
+    TEST_ASSERT(!qwen_ios_slot_kv_disk(false, true, 0, false));
+
+    server s = {0};
+    server_slot slots[2] = {0};
+    s.slots = slots;
+    s.slot_count = 2;
+    s.batched_mode = true;
+    s.kv.enabled = true;
+    slots[0].id = 0;
+    slots[1].id = 1;
+    TEST_ASSERT(slot_kv_disk(&s, &slots[0]));
+    TEST_ASSERT(!slot_kv_disk(&s, &slots[1]));
+    /* every store path (evict / cold / continued / shutdown / background) and
+     * the load path go through these; they refuse before touching the session */
+    int tok[4] = {1, 2, 3, 4};
+    ds4_tokens t = {0};
+    for (int i = 0; i < 4; i++) ds4_tokens_push(&t, tok[i]);
+    TEST_ASSERT(!kv_cache_store_live_prefix_text(&s, &slots[1], &t, 4, "evict", NULL, 0, NULL));
+    TEST_ASSERT(kv_cache_slot_continued_target(&s, &slots[1], 100000) == 0);
+    ds4_tokens eff = {0};
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slots[1], "hello", &eff, NULL, NULL, false) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &slots[1]), 0, 4096, 512) == 0);
+    TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &slots[0]), 0, 4096, 512) == 1);
+    s.batched_mode = false;   /* single slot: slot 0 path, unchanged */
+    TEST_ASSERT(slot_kv_disk(&s, &slots[0]));
+    ds4_tokens_free(&t);
+    ds4_tokens_free(&eff);
 }
 
 /* A tool-output-only continuation has no replayable history and no disk key, so
@@ -23868,6 +24144,9 @@ static void ds4_server_unit_tests_run(void) {
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
+    test_qwen_ios_ds4_slot_parse();
+    test_qwen_ios_pinned_routing();
+    test_qwen_ios_sub_slot_no_kv_disk();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_slot_probe_live_state_tiers();
