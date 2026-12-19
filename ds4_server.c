@@ -15505,12 +15505,16 @@ static helper_end_reason_t helper_end_reason(bool live, bool stopping, bool app_
     return HELPER_KEEP;
 }
 
-static _Atomic uint64_t g_app_left_gen;   /* +1 each time the app leaves the foreground (state 1 / 2) */
+static _Atomic uint64_t g_app_left_gen;   /* +1 each time the app enters the background (state 2 only:
+                                           * state 1 is also Control Center / banners / the app switcher) */
+static _Atomic int g_helper_live_flag;    /* a live on-demand helper session exists (set / cleared by its owner) */
 static uint64_t g_helper_app_gen;         /* g_app_left_gen when the live helper began */
 static double g_helper_last_used;         /* worker: when the live helper last finished a job */
 
+/* Read from the worker and from the app's background thread: the flag, not
+ * the session pointer, is the shared state. */
 static bool helper_live(const server *s) {
-    return s && s->helper && s->helper_on_demand && s->helper->session;
+    return s && s->helper && s->helper_on_demand && g_helper_live_flag;
 }
 
 static double helper_idle_timeout_s(void) {
@@ -15548,7 +15552,7 @@ static job *dequeue(server *s) {
             continue;
         } else if (helper_live(s)) {
             const helper_end_reason_t why = helper_end_reason(
-                true, false, g_app_left_gen != g_helper_app_gen, false, false, -1,
+                true, s->stopping, g_app_left_gen != g_helper_app_gen, false, false, -1,
                 now_sec() - g_helper_last_used, helper_idle_timeout_s());
             if (why != HELPER_KEEP && worker_claim()) {
                 pthread_mutex_unlock(&s->mu);
@@ -15728,7 +15732,7 @@ static bool helper_on_demand_begin(server *s) {
     }
     const double t2 = now_sec();
     pthread_mutex_unlock(&s->inference_mu);
-    if (ok) { g_helper_runs++; g_helper_app_gen = g_app_left_gen; g_helper_last_used = now_sec(); }
+    if (ok) { g_helper_runs++; g_helper_app_gen = g_app_left_gen; g_helper_last_used = now_sec(); g_helper_live_flag = 1; }
     else g_helper_fallbacks++;
     if (ok && getenv("DS4_QWEN_IOS_TEST_CAP_DURING_HELPER")) {
         pthread_t t;   /* the app's memory guard sending a cap while the helper runs */
@@ -15753,6 +15757,7 @@ static void helper_on_demand_end(server *s) {
         ds4_session_free(h->session);
         h->session = NULL;
     }
+    g_helper_live_flag = 0;
     live_tool_state_free(&h->responses_live);
     live_tool_state_free(&h->anthropic_live);
     visible_live_free(&h->thinking_live);
@@ -15821,6 +15826,13 @@ static void *worker_main(void *arg) {
             main_hash0 = ds4_session_qwen_ios_state_hash(s->slots[0].session);
             pthread_mutex_unlock(&s->inference_mu);
         }
+        if (on_demand && !helper_live(s) && app_backgrounded()) {
+            /* never begin a helper in the background (nor run it on main): stop it */
+            http_error(j->fd, s->enable_cors, 503, "app in background");
+            job_complete(j);
+            worker_release();
+            continue;
+        }
         if (on_demand && !helper_live(s) && !helper_on_demand_begin(s)) slot = &s->slots[0];
         g_resp_extra_header = !j->req.ds4_slot_set || j->req.ds4_slot != 1 ? NULL :
                               s->helper && slot == s->helper ? "X-Ds4-Helper: helper\r\n"
@@ -15844,9 +15856,13 @@ static void *worker_main(void *arg) {
         slot->last_used = time(NULL);
         if (on_demand && slot == s->helper) {
             g_helper_last_used = now_sec();
-            if (helper_end_reason(helper_live(s), false, false, helper_per_job(), true, -1, 0.0,
-                                  helper_idle_timeout_s()) != HELPER_KEEP)
-                helper_end_logged(s, HELPER_END_PER_JOB);
+            /* after a helper job (the worker still holds the engine): per-job
+             * known-bad, or the app went to the background while it ran (the
+             * app's own end in ds4_server_app_state may have timed out) */
+            const helper_end_reason_t why = helper_end_reason(
+                helper_live(s), false, g_app_left_gen != g_helper_app_gen, helper_per_job(), true, -1, 0.0,
+                helper_idle_timeout_s());
+            if (why != HELPER_KEEP) helper_end_logged(s, why);
         }
         if (slot == s->helper) {
             /* known-bad control: the main session's state changes under its
@@ -15888,6 +15904,7 @@ void ds4_gpu_qwen_ios_set_suspended(int on) __attribute__((weak));
  * (ds4_server_app_persist_kv). */
 int ds4_server_app_state(int state, int timeout_ms);
 int ds4_server_app_persist_kv(void);
+int ds4_server_app_release_helper(void);
 static volatile sig_atomic_t g_app_bg_test_signal;
 static void app_bg_test_on_signal(int sig) { (void)sig; g_app_bg_test_signal = 1; }
 static void app_bg_test_cycle(int bg_ms, int wait_ms) {
@@ -15950,7 +15967,7 @@ int ds4_server_app_state(int state, int timeout_ms) {
     /* engine first: leaving the foreground it stops parking work at once;
      * coming back it is fully resumed before a job can start */
     if (ds4_gpu_qwen_ios_set_suspended) ds4_gpu_qwen_ios_set_suspended(state != 0);
-    if (state >= 1) g_app_left_gen++;   /* a live helper ends (worker, or the background save) */
+    if (state == 2) g_app_left_gen++;   /* a live helper ends: below once idle, else by the worker after its job */
     pthread_mutex_lock(&g_app_mu);
     g_app_state = state;
     int idle = 1;
@@ -15965,8 +15982,38 @@ int ds4_server_app_state(int state, int timeout_ms) {
         idle = !g_worker_busy;
     }
     pthread_mutex_unlock(&g_app_mu);
-    qwen_ios_cap_notify();   /* wake the worker: queued jobs (0) / end a live helper (1) */
+    qwen_ios_cap_notify();   /* wake the worker for queued jobs (0) */
+    /* the app's waiting call (off the main thread): release a live helper now,
+     * independent of whether the app then has time for the KV save */
+    if (state == 2 && timeout_ms > 0 && idle) (void)ds4_server_app_release_helper();
     return idle;
+}
+
+/* qwen_ios: end a live on-demand helper while the app is in the background
+ * and the worker is idle (no job can start: the worker may not claim the
+ * engine in the background, and g_app_saving keeps it so meanwhile).  Frees
+ * its ~0.4 GiB and restores the expert cache cap.  Returns 1 if it ended one,
+ * 0 if none was live, -1 if not allowed now (not backgrounded, worker busy,
+ * or a save is running). */
+int ds4_server_app_release_helper(void) {
+    pthread_mutex_lock(&g_app_mu);
+    server *s = g_app_server;
+    if (!s || !app_backgrounded() || g_worker_busy || g_app_saving) {
+        pthread_mutex_unlock(&g_app_mu);
+        return -1;
+    }
+    if (!helper_live(s)) {
+        pthread_mutex_unlock(&g_app_mu);
+        return 0;
+    }
+    g_app_saving = 1;   /* hold the engine */
+    pthread_mutex_unlock(&g_app_mu);
+    helper_end_logged(s, HELPER_END_APP);
+    pthread_mutex_lock(&g_app_mu);
+    g_app_saving = 0;
+    pthread_cond_broadcast(&g_app_cv);
+    pthread_mutex_unlock(&g_app_mu);
+    return 1;
 }
 
 /* qwen_ios (app lifecycle).  Called by the app, off the main thread, after
@@ -18267,6 +18314,55 @@ static void test_qwen_ios_helper_end_reason(void) {
     TEST_ASSERT(helper_end_reason(true, false, false, true, true, -1, 0, T) == HELPER_END_PER_JOB);
     TEST_ASSERT(helper_end_reason(true, false, false, true, false, 1, 0, T) == HELPER_KEEP);
     TEST_ASSERT(helper_end_reason(true, false, false, helper_per_job(), true, -1, 0, T) == HELPER_KEEP);   /* env off */
+}
+
+/* qwen_ios dual2: ending a helper is idempotent (a second end, e.g. the app's
+ * background release racing the worker's after-job end, does nothing), and
+ * the background release refuses when it may not hold the engine.  A helper
+ * job queued while the worker is ending an idle helper is simply dequeued
+ * after it (both run on the worker, which holds the engine): the idle reason
+ * only fires with nothing queued (helper_end_reason next_job -1). */
+static void test_qwen_ios_helper_end_idempotent(void) {
+    server s = {0};
+    server_slot main_slot = {0}, helper = {0};
+    s.slots = &main_slot;
+    s.slot_count = 1;
+    s.helper = &helper;
+    s.helper_on_demand = true;
+    helper.id = 1;
+    pthread_mutex_init(&s.inference_mu, NULL);
+    TEST_ASSERT(!helper_live(&s));
+    helper_on_demand_end(&s);   /* nothing live: no-op */
+    helper_on_demand_end(&s);
+    TEST_ASSERT(!helper_live(&s) && helper.session == NULL);
+    g_helper_live_flag = 1;     /* as after a successful begin (no real session in tests) */
+    TEST_ASSERT(helper_live(&s));
+    helper_on_demand_end(&s);
+    TEST_ASSERT(!helper_live(&s));
+    helper_on_demand_end(&s);   /* second end: still fine */
+    TEST_ASSERT(!helper_live(&s));
+    /* a queued helper job keeps it; the idle end needs an empty queue */
+    TEST_ASSERT(helper_end_reason(true, false, false, false, false, 1, 999, 20) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, false, -1, 999, 20) == HELPER_END_IDLE);
+    /* the background release: only in the background, with the worker idle */
+    pthread_mutex_lock(&g_app_mu);
+    server *saved = g_app_server;
+    g_app_server = &s;
+    pthread_mutex_unlock(&g_app_mu);
+    TEST_ASSERT(ds4_server_app_release_helper() == -1);   /* foreground */
+    g_app_state = 2;
+    TEST_ASSERT(ds4_server_app_release_helper() == 0);    /* nothing live */
+    g_worker_busy = 1;
+    g_helper_live_flag = 1;
+    TEST_ASSERT(ds4_server_app_release_helper() == -1);   /* worker busy */
+    g_worker_busy = 0;
+    TEST_ASSERT(ds4_server_app_release_helper() == 1);
+    TEST_ASSERT(!helper_live(&s));
+    g_app_state = 0;
+    pthread_mutex_lock(&g_app_mu);
+    g_app_server = saved;
+    pthread_mutex_unlock(&g_app_mu);
+    pthread_mutex_destroy(&s.inference_mu);
 }
 
 /* A tool-output-only continuation has no replayable history and no disk key, so
@@ -24740,6 +24836,7 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_helper_session();
     test_qwen_ios_helper_decisions();
     test_qwen_ios_helper_end_reason();
+    test_qwen_ios_helper_end_idempotent();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_slot_probe_live_state_tiers();
