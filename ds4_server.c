@@ -13761,6 +13761,8 @@ static void *decode_worker_main(void *arg) {
  * shorter than the full prompt, we prefill to that boundary, store it, and
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
+void ds4_gpu_qwen_ios_cache_counters(uint64_t *hits, uint64_t *misses) __attribute__((weak));
+
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -14337,6 +14339,8 @@ decode_again:
     server_generation_enter(s);
     int decode_steps = 0;   /* qwen_ios S2-ds4: completion / steps = tokens per step (MTP acceptance) */
     const double decode_steps_t0 = now_sec();
+    uint64_t dec_hits0 = 0, dec_miss0 = 0;   /* qwen_ios dual: expert cache traffic of this decode */
+    if (ds4_gpu_qwen_ios_cache_counters) ds4_gpu_qwen_ios_cache_counters(&dec_hits0, &dec_miss0);
     while (!g_stop_requested && !job_cancelled(j) && !app_backgrounded() && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
@@ -14685,11 +14689,15 @@ decode_again:
         if (stop_decode) break;
     }
     server_generation_leave(s);
+    uint64_t dec_hits1 = 0, dec_miss1 = 0;
+    if (ds4_gpu_qwen_ios_cache_counters) ds4_gpu_qwen_ios_cache_counters(&dec_hits1, &dec_miss1);
     server_log(DS4_LOG_GENERATION,
-               "ds4-server: chat ctx=%s decode steps=%d tokens=%d tokens_per_step=%.3f slot=%d batched=%d %.3fs",
+               "ds4-server: chat ctx=%s decode steps=%d tokens=%d tokens_per_step=%.3f slot=%d batched=%d %.3fs "
+               "expert_hits=%llu expert_misses=%llu",
                ctx_span, decode_steps, completion,
                decode_steps > 0 ? (double)completion / decode_steps : 0.0,
-               slot->id, s->batched_mode ? 1 : 0, now_sec() - decode_steps_t0);
+               slot->id, s->batched_mode ? 1 : 0, now_sec() - decode_steps_t0,
+               (unsigned long long)(dec_hits1 - dec_hits0), (unsigned long long)(dec_miss1 - dec_miss0));
     ds4_tokens_free(&tbudget_forced);
     if (tbudget.forced) {
         server_log(DS4_LOG_GENERATION,
@@ -15211,9 +15219,18 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     slot->running = j;
     pthread_mutex_unlock(&s->model_mu);
 
+    uint64_t h0 = 0, m0 = 0, h1 = 0, m1 = 0;
+    if (ds4_gpu_qwen_ios_cache_counters) ds4_gpu_qwen_ios_cache_counters(&h0, &m0);
+    const double tj0 = now_sec();
     ds4_session_set_cancel(slot->session, job_cancelled_or_backgrounded, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_session_set_cancel(slot->session, NULL, NULL);
+    if (ds4_gpu_qwen_ios_cache_counters) {
+        ds4_gpu_qwen_ios_cache_counters(&h1, &m1);
+        server_log(DS4_LOG_GENERATION, "ds4-server: job done slot=%d%s %.3fs expert_hits=%llu expert_misses=%llu",
+                   slot->id, slot == s->helper ? " (helper)" : "", now_sec() - tj0,
+                   (unsigned long long)(h1 - h0), (unsigned long long)(m1 - m0));
+    }
 
     pthread_mutex_lock(&s->model_mu);
     if (slot->running == j) slot->running = NULL;
@@ -15617,6 +15634,19 @@ static void *worker_main(void *arg) {
         slot_refresh_live_text(s, slot);
         slot->last_used = time(NULL);
         if (on_demand && slot == s->helper) helper_on_demand_end(s);
+        if (slot == s->helper) {
+            /* known-bad control: the main session's state changes under its
+             * checkpoint (what a helper writing into it would do); main's next
+             * turn must then differ from the run without it */
+            const char *pol = getenv("DS4_QWEN_IOS_TEST_POLLUTE_MAIN");
+            if (pol && !strcmp(pol, "1")) {
+                pthread_mutex_lock(&s->inference_mu);
+                const int changed = ds4_session_qwen_ios_test_perturb(s->slots[0].session);
+                pthread_mutex_unlock(&s->inference_mu);
+                server_log(DS4_LOG_DEFAULT, "ds4-server: TEST known-bad: main session recurrent state %s after the helper job",
+                           changed ? "zeroed (layer 0)" : "unchanged (no Qwen graph)");
+            }
+        }
         worker_release();
     }
     return NULL;

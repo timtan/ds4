@@ -56326,6 +56326,12 @@ uint32_t ds4_gpu_qwen_ios_cache_slots(void) {
 
 /* The cap the engine last applied (UINT32_MAX = none); the app compares it
  * with what it requested and re-sends when an apply failed. */
+/* qwen_ios (measurement): cumulative streaming expert cache hits / misses. */
+void ds4_gpu_qwen_ios_cache_counters(uint64_t *hits, uint64_t *misses) {
+    if (hits) *hits = g_stream_expert_cache_hits;
+    if (misses) *misses = g_stream_expert_cache_misses;
+}
+
 uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void) {
     return g_qwen_ios_cache_cap_applied;
 }

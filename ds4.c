@@ -66826,6 +66826,22 @@ bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
     return e && e->dspark_exact_sampling;
 }
 
+int ds4_session_qwen_ios_test_perturb(ds4_session *s) {
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+    if (!s || !s->qwen4_graph_ready) return 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        ds4_gpu_tensor *t = s->qwen4_graph.layer_lin_state[il];
+        if (!t) continue;
+        (void)ds4_gpu_synchronize();
+        const uint64_t n = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM;
+        return ds4_gpu_tensor_fill_f32(t, 0.0f, n) ? 1 : 0;
+    }
+#else
+    (void)s;
+#endif
+    return 0;
+}
+
 uint64_t ds4_engine_qwen_ios_helper_bytes(const ds4_engine *e, uint32_t *experts_out) {
     if (experts_out) *experts_out = e ? e->qwen_ios_helper_experts : 0;
     return e ? e->qwen_ios_helper_bytes : 0;
