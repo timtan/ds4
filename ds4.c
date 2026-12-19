@@ -61188,6 +61188,32 @@ static uint64_t qwen4_graph_scratch_bytes(const ds4_qwen4_gpu_graph *g) {
     return total;
 }
 
+/* Bytes this graph allocated for itself (everything but borrowed transients),
+ * counting lazy snapshot sets only once they exist. */
+static uint64_t qwen4_graph_private_bytes(const ds4_qwen4_gpu_graph *g) {
+    uint64_t t = g->owns_scratch ? qwen4_graph_scratch_bytes(g) : 0;
+    const ds4_gpu_tensor *one[] = {
+        g->ple_hist, g->logits, g->mtp_e, g->mtp_cat, g->mtp_proj, g->mtp_R, g->mtp_argmax, g->mtp_argmax_tmp,
+        g->mtp_tail_R, g->snap_ple_hist, g->snap2_ple_hist, g->snap0_ple_hist, g->snap_tail_R, g->snap2_tail_R,
+        g->snap0_tail_R, g->pos3, g->draft_head, g->steer_dirs,
+    };
+    for (size_t i = 0; i < sizeof(one) / sizeof(one[0]); i++) if (one[i]) t += ds4_gpu_tensor_bytes(one[i]);
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_gpu_tensor *per[] = {
+            g->layer_lin_state[il], g->layer_lin_hist[il], g->snap_lin_state[il], g->snap_lin_hist[il],
+            g->snap2_lin_state[il], g->snap2_lin_hist[il], g->snap0_lin_state[il], g->snap0_lin_hist[il],
+            g->layer_ik_cache[il], g->layer_block_key[il], g->kv_tab[il],
+        };
+        for (size_t i = 0; i < sizeof(per) / sizeof(per[0]); i++) if (per[i]) t += ds4_gpu_tensor_bytes(per[i]);
+        if (g->kv_pool_t[il]) t += ds4_gpu_tensor_bytes(g->kv_pool_t[il]);
+        else {
+            if (g->layer_k_cache[il]) t += ds4_gpu_tensor_bytes(g->layer_k_cache[il]);
+            if (g->layer_v_cache[il]) t += ds4_gpu_tensor_bytes(g->layer_v_cache[il]);
+        }
+    }
+    return t;
+}
+
 static ds4_gpu_tensor *qwen4_graph_alloc_f32(uint64_t n) {
     ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(n * sizeof(float));
     if (t) ds4_gpu_tensor_fill_f32(t, 0.0f, n);
@@ -78760,6 +78786,10 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         }
         s->qwen4_graph_ready = true;
         s->qwen4_reserved_graph_bytes = memory.total_bytes;
+        if (e->qwen_ios_helper_ctx)
+            fprintf(stderr, "ds4: Qwen session ctx %d: %.1f MiB allocated%s (%.1f MiB reserved)\n", ctx_size,
+                    qwen4_graph_private_bytes(&s->qwen4_graph) / 1048576.0,
+                    s->qwen4_graph.owns_scratch ? "" : " + shared transients", memory.total_bytes / 1048576.0);
         e->qwen4_session_bytes += memory.total_bytes;
         if (!s->qwen4_graph.owns_scratch) e->qwen4_arena_users++;
         s->prefill_cap = (uint32_t)ctx_size;
@@ -79162,6 +79192,9 @@ void ds4_session_free(ds4_session *s) {
             if (s->qwen4_slot >= 0 && s->engine) {
                 s->engine->qwen4_pool_used &= ~(UINT64_C(1) << s->qwen4_slot);
             }
+            if (s->qwen4_graph_ready && s->engine && s->engine->qwen_ios_helper_ctx)
+                fprintf(stderr, "ds4: Qwen session ctx %d freed: %.1f MiB allocated at the end\n", s->ctx_size,
+                        qwen4_graph_private_bytes(&s->qwen4_graph) / 1048576.0);
             if (s->qwen4_graph_ready && !s->qwen4_graph.owns_scratch && s->engine) s->engine->qwen4_arena_users--;
             qwen4_graph_free(&s->qwen4_graph);
         } else
