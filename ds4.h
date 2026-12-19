@@ -657,6 +657,10 @@ void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts);
  * recurrent state without touching the checkpoint, as a helper that wrote into
  * the main session would.  Returns 1 when something was changed. */
 int ds4_session_qwen_ios_test_perturb(ds4_session *s);
+/* qwen_ios test hook: a hash of the session's live Qwen state (position,
+ * recurrent state and history, KV rows in use, block tables, PLE history, MTP
+ * tail).  Equal before and after another session's job = untouched. */
+uint64_t ds4_session_qwen_ios_state_hash(ds4_session *s);
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e);
 const ds4_tokens *ds4_session_tokens(ds4_session *s);
 

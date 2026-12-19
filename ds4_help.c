@@ -354,7 +354,9 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
-    opt(fp, c, "--helper-session N", "qwen_ios: keep a second resident session of context N on the same worker; \"ds4_slot\": 1 runs there (no kv-disk).");
+    opt(fp, c, "--helper-session N", "qwen_ios: keep a second resident session of context N on the same worker; \"ds4_slot\": 1 runs there (no kv-disk). Needs Qwen4, Metal and --ssd-streaming; without a helper \"ds4_slot\": 1 runs on the main session (evict path).");
+    opt(fp, c, "--helper-on-demand", "qwen_ios: with --helper-session, create the helper per request after capping the expert cache by its size; free it and restore the cap after.");
+    opt(fp, c, "--slot0-kv-disk-only", "With --batched-session: only slot 0 reads or writes --kv-disk-dir.");
     opt(fp, c, "--mixed-prefill-quantum N", "Prefill chunk while generations are active. Default: 128; GLM-5.3 minimum: 1024");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
     para(fp, c, "Model endpoint aliases include deepseek-v4-flash and deepseek-v4-pro; both serve the loaded GGUF.");

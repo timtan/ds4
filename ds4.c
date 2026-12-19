@@ -61190,7 +61190,12 @@ static uint64_t qwen4_graph_scratch_bytes(const ds4_qwen4_gpu_graph *g) {
 }
 
 /* Bytes this graph allocated for itself (everything but borrowed transients),
- * counting lazy snapshot sets only once they exist. */
+ * counting lazy snapshot sets only once they exist.  Not counted: the
+ * prefetch scratch (pf_*, DS4_QWEN4_PREFETCH only) and the paged-KV host
+ * arrays; draft_head is counted.  The estimate in
+ * qwen4_graph_memory_estimate_split counts attn_part / moe_counts as private
+ * although a borrowing graph shares them (a few KiB, conservative) and does
+ * not count draft_head (DS4_QWEN4_MTP_DRAFT_VOCAB only). */
 static uint64_t qwen4_graph_private_bytes(const ds4_qwen4_gpu_graph *g) {
     uint64_t t = g->owns_scratch ? qwen4_graph_scratch_bytes(g) : 0;
     const ds4_gpu_tensor *one[] = {
@@ -66851,6 +66856,52 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
 
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
     return e && e->dspark_exact_sampling;
+}
+
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+static uint64_t qwen_ios_hash_bytes(uint64_t h, const void *p, uint64_t n) {
+    const uint8_t *b = p;
+    for (uint64_t i = 0; i < n; i++) { h ^= b[i]; h *= UINT64_C(1099511628211); }
+    return h;
+}
+static uint64_t qwen_ios_hash_tensor(uint64_t h, const ds4_gpu_tensor *t, uint64_t bytes) {
+    if (!t) return h;
+    const uint64_t have = ds4_gpu_tensor_bytes(t);
+    if (!bytes || bytes > have) bytes = have;
+    void *buf = malloc((size_t)bytes);
+    if (!buf) return h ^ UINT64_C(0xdead);
+    if (ds4_gpu_tensor_read(t, 0, buf, bytes)) h = qwen_ios_hash_bytes(h, buf, bytes);
+    else h ^= UINT64_C(0xbad);
+    free(buf);
+    return h;
+}
+#endif
+
+uint64_t ds4_session_qwen_ios_state_hash(ds4_session *s) {
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+    if (!s || !s->qwen4_graph_ready) return 0;
+    (void)ds4_gpu_synchronize();
+    const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    uint64_t h = UINT64_C(1469598103934665603);
+    h = qwen_ios_hash_bytes(h, &g->pos, sizeof(g->pos));
+    const uint64_t kv_row = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        h = qwen_ios_hash_tensor(h, g->layer_lin_state[il], 0);
+        h = qwen_ios_hash_tensor(h, g->layer_lin_hist[il], 0);
+        h = qwen_ios_hash_tensor(h, g->kv_tab[il], 0);
+        if (!g->kv_pool_t[il]) {   /* unpaged: the rows in use */
+            h = qwen_ios_hash_tensor(h, g->layer_k_cache[il], (uint64_t)g->pos * kv_row);
+            h = qwen_ios_hash_tensor(h, g->layer_v_cache[il], (uint64_t)g->pos * kv_row);
+        }
+    }
+    h = qwen_ios_hash_tensor(h, g->ple_hist, 0);
+    h = qwen_ios_hash_tensor(h, g->mtp_tail_R, 0);
+    (void)glm_graph_begin_commands_if_needed();
+    return h ? h : 1;
+#else
+    (void)s;
+    return 0;
+#endif
 }
 
 int ds4_session_qwen_ios_test_perturb(ds4_session *s) {

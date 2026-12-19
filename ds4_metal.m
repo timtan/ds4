@@ -13863,6 +13863,12 @@ typedef struct { _Atomic uint32_t failures; _Atomic uint64_t retry_us; } qwen_io
 static qwen_ios_backoff g_qwen_ios_cap_bo, g_qwen_ios_borrow_bo;
 static _Atomic int g_qwen_ios_borrow_rel_dropped;   /* gave up releasing for this pause */
 static _Atomic int g_qwen_ios_caps_disabled;        /* batched server: caps refused */
+/* qwen_ios helper session (ds4_gpu_qwen_ios_helper_hold): while non-zero, no
+ * applied cap may exceed it (a lift or a larger cap is clamped to it), so the
+ * helper's memory stays given back.  g_qwen_ios_hold_seen: the last request
+ * applied (clamped) during the hold, UINT32_MAX = a lift, 0 = none. */
+static _Atomic uint32_t g_qwen_ios_helper_hold_cap;
+static _Atomic uint32_t g_qwen_ios_hold_seen;
 static int g_qwen_ios_apply_idle;
 
 static uint32_t ds4_gpu_stream_expert_cache_configured_budget(void) {
@@ -56117,6 +56123,8 @@ static void qwen_ios_reset_engine_state(void) {
     g_qwen_ios_borrow_rel_dropped = 0;
     g_qwen_ios_caps_disabled = 0;
     g_qwen_ios_apply_idle = 0;
+    g_qwen_ios_helper_hold_cap = 0;
+    g_qwen_ios_hold_seen = 0;
     g_qwen_ios_suspended = 0;
     g_qwen4_hs_reset_failed = 0;
     g_qwen4_hs_failed = 0;
@@ -56327,6 +56335,37 @@ uint32_t ds4_gpu_qwen_ios_cache_slots(void) {
 /* The cap the engine last applied (UINT32_MAX = none); the app compares it
  * with what it requested and re-sends when an apply failed. */
 /* qwen_ios (measurement): cumulative streaming expert cache hits / misses. */
+/* qwen_ios helper session.  hold(cap): from now on clamp every cap to <= cap
+ * (cap 0 ends the hold).  Returns the last other request applied while the
+ * hold was on (UINT32_MAX = a lift, 0 = none), which the caller restores to
+ * instead of its own saved value when ending the hold. */
+uint32_t ds4_gpu_qwen_ios_helper_hold(uint32_t cap) {
+    const uint32_t seen = __c11_atomic_exchange(&g_qwen_ios_hold_seen, 0u, __ATOMIC_SEQ_CST);
+    g_qwen_ios_helper_hold_cap = cap;
+    return seen;
+}
+
+/* A cap request is queued (borrow releases are not counted, unlike
+ * ds4_gpu_qwen_ios_cap_pending). */
+int ds4_gpu_qwen_ios_cap_request_pending(void) {
+    return g_qwen_ios_cache_cap_request != 0;
+}
+
+/* Withdraw a queued request if it is still `req` (a newer one is kept).
+ * Returns 1 if withdrawn. */
+int ds4_gpu_qwen_ios_cancel_cap_request(uint32_t req) {
+    uint32_t want = req ? req : UINT32_MAX;
+    return __c11_atomic_compare_exchange_strong(&g_qwen_ios_cache_cap_request, &want, 0u,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+}
+
+/* Debug (DS4_QWEN_IOS_DEBUG_JOB_BOUNDARY): a command batch is open. */
+int ds4_gpu_qwen_ios_batch_open(void) {
+    return g_batch_cb != nil;
+}
+
+/* The counters are plain (inference thread writes them); a reader on another
+ * thread may see a torn / stale value.  Only used for logs. */
 void ds4_gpu_qwen_ios_cache_counters(uint64_t *hits, uint64_t *misses) {
     if (hits) *hits = g_stream_expert_cache_hits;
     if (misses) *misses = g_stream_expert_cache_misses;
@@ -56348,6 +56387,16 @@ uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void) {
  * original slab sizes.  Output is unchanged: only residency changes. */
 static int qwen_ios_apply_cache_cap_req(uint32_t req) {
     const double t0 = ds4_gpu_now_ms();
+    {
+        const uint32_t hold = g_qwen_ios_helper_hold_cap;
+        const uint32_t helper_req = req;
+        if (hold && (req == UINT32_MAX || req > hold)) {
+            fprintf(stderr, "ds4: qwen_ios cache cap %u clamped to the helper hold %u\n", req, hold);
+            req = hold;
+        }
+        /* the helper's own request equals the hold; anything else came from the app */
+        if (hold && helper_req != hold) g_qwen_ios_hold_seen = helper_req;
+    }
     if (!qwen_ios_borrow_release()) return 0;   /* no-op unless lending */
     if (!ds4_gpu_qwen4_hs_drain()) return 0;
     const int had_batch = g_batch_cb != nil;
