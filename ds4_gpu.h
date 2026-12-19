@@ -258,6 +258,20 @@ uint32_t ds4_gpu_qwen_ios_cache_budget(void);
 uint64_t ds4_gpu_qwen_ios_cache_slot_bytes(void);
 /* Last cap the engine applied (UINT32_MAX = none); compare with the request. */
 uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void);
+/* qwen_ios helper session (ds4_server.c --helper-on-demand).  hold(cap): clamp
+ * every cap to <= cap until hold(0), which returns the last other request
+ * seen during the hold (UINT32_MAX = lift, 0 = none).  helper_active: a hold
+ * is on (the app's memory guard then does not re-send).  request_if_idle:
+ * queue a cap only into an empty request slot.  cancel: withdraw a queued
+ * request if it is still req.  cap_floor: the smallest cap applied. */
+uint32_t ds4_gpu_qwen_ios_helper_hold(uint32_t cap);
+int ds4_gpu_qwen_ios_helper_active(void);
+int ds4_gpu_qwen_ios_cap_request_pending(void);
+int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap_experts);
+int ds4_gpu_qwen_ios_cancel_cap_request(uint32_t req);
+uint32_t ds4_gpu_qwen_ios_cap_floor(void);
+int ds4_gpu_qwen_ios_batch_open(void);
+void ds4_gpu_qwen_ios_cache_counters(uint64_t *hits, uint64_t *misses);
 /* Idle path: is a cap / borrow release pending, and apply it now.  Call only
  * while holding the lock that serializes inference (no forward running). */
 int ds4_gpu_qwen_ios_cap_pending(void);
