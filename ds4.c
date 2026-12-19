@@ -1125,16 +1125,17 @@ static uint32_t qwen4_prefill_chunk_resolve(uint32_t ctx, uint32_t requested) {
 
 static uint32_t qwen4_kv_pool_blocks(uint32_t ctx_cap);
 static uint32_t qwen4_kv_ik_ring_rows(uint32_t cap_tokens);
-/* shared_out (optional): the transient part an arena-borrowing session does
- * not allocate itself (qwen_ios helper session). */
+/* shared_out (optional): what an arena-borrowing session (the qwen_ios
+ * helper) does not allocate itself: the transients, and without exact
+ * sampling the pre-verify snapshot set (allocated only by exact sampling). */
 static ds4_context_memory qwen4_graph_memory_estimate_split(uint32_t ctx, uint32_t prefill_chunk,
-                                                           uint64_t *shared_out);
+                                                           bool exact_sampling, uint64_t *shared_out);
 static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t prefill_chunk) {
-    return qwen4_graph_memory_estimate_split(ctx, prefill_chunk, NULL);
+    return qwen4_graph_memory_estimate_split(ctx, prefill_chunk, true, NULL);
 }
 
 static ds4_context_memory qwen4_graph_memory_estimate_split(uint32_t ctx, uint32_t prefill_chunk,
-                                                           uint64_t *shared_out) {
+                                                           bool exact_sampling, uint64_t *shared_out) {
     ds4_context_memory m = {0};
     /* Match the bounded graph workspace, including CPU staging. This API
      * has no MTP flag, so an embedded predictor reserves its primary and
@@ -1196,7 +1197,7 @@ static ds4_context_memory qwen4_graph_memory_estimate_split(uint32_t ctx, uint32
     const uint64_t gpu_reserved_row = gpu_row + (E + used * F + 1u) / 2u;
     m.scratch_bytes = (T * ((gpu_reserved_row > old_row ? gpu_reserved_row : old_row) + hc_dim + 4u) + fixed) * 4u;
     m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
-    if (shared_out) *shared_out = m.scratch_bytes - fixed * 4u;
+    if (shared_out) *shared_out = m.scratch_bytes - fixed * 4u + (mtp && !exact_sampling ? state * 4u : 0u);
     return m;
 }
 
@@ -66855,13 +66856,14 @@ bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
 int ds4_session_qwen_ios_test_perturb(ds4_session *s) {
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (!s || !s->qwen4_graph_ready) return 0;
+    (void)ds4_gpu_synchronize();
+    const uint64_t n = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM;
+    int changed = 0;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         ds4_gpu_tensor *t = s->qwen4_graph.layer_lin_state[il];
-        if (!t) continue;
-        (void)ds4_gpu_synchronize();
-        const uint64_t n = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM;
-        return ds4_gpu_tensor_fill_f32(t, 0.0f, n) ? 1 : 0;
+        if (t && ds4_gpu_tensor_fill_f32(t, 0.0f, n)) changed = 1;
     }
+    return changed;
 #else
     (void)s;
 #endif
@@ -76877,7 +76879,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 if (e->qwen_ios_helper_ctx > main_ctx) e->qwen_ios_helper_ctx = main_ctx;
                 uint64_t shared = 0;
                 const ds4_context_memory hm = qwen4_graph_memory_estimate_split(
-                    e->qwen_ios_helper_ctx, e->prefill_chunk, &shared);
+                    e->qwen_ios_helper_ctx, e->prefill_chunk, e->dspark_exact_sampling, &shared);
                 e->qwen_ios_helper_bytes = hm.total_bytes - shared;
                 uint64_t xb = 0;
                 if (ds4_streaming_routed_expert_bytes(&e->weights, &xb) && xb)
@@ -78717,7 +78719,8 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                 e->qwen4_shared_workspace->cap_tokens >= cap_tokens &&
                 e->qwen4_shared_workspace->n_block_cap >= bc) {
                 uint64_t shared_bytes = 0;
-                (void)qwen4_graph_memory_estimate_split((uint32_t)ctx_size, e->prefill_chunk, &shared_bytes);
+                (void)qwen4_graph_memory_estimate_split((uint32_t)ctx_size, e->prefill_chunk,
+                                                        e->dspark_exact_sampling, &shared_bytes);
                 memory.total_bytes -= shared_bytes;
             }
         }

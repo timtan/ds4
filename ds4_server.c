@@ -15644,7 +15644,7 @@ static void *worker_main(void *arg) {
                 const int changed = ds4_session_qwen_ios_test_perturb(s->slots[0].session);
                 pthread_mutex_unlock(&s->inference_mu);
                 server_log(DS4_LOG_DEFAULT, "ds4-server: TEST known-bad: main session recurrent state %s after the helper job",
-                           changed ? "zeroed (layer 0)" : "unchanged (no Qwen graph)");
+                           changed ? "zeroed (all linear layers)" : "unchanged (no Qwen graph)");
             }
         }
         worker_release();

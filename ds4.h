@@ -653,7 +653,7 @@ uint64_t ds4_engine_qwen_ios_helper_bytes(const ds4_engine *e, uint32_t *experts
 /* qwen_ios on-demand helper: experts the capped cache gave up for it; session
  * admission counts the cache as that much smaller while set. */
 void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts);
-/* qwen_ios test hook (known-bad control only): scale the first linear layer's
+/* qwen_ios test hook (known-bad control only): zero every linear layer's
  * recurrent state without touching the checkpoint, as a helper that wrote into
  * the main session would.  Returns 1 when something was changed. */
 int ds4_session_qwen_ios_test_perturb(ds4_session *s);
