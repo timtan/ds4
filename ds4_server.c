@@ -10369,12 +10369,15 @@ static void server_inference_unlock(server *s) {
 
 /* qwen_ios on-demand vision encoder (--vision-on-demand; plan §5.3c "用到才佔").
  * The encoder is not in the Qwen SSD plan, so the expert cache gets its size
- * back.  Around each image encode (worker, under inference_mu, between
- * forwards):
+ * back.  Around each image encode (the request's thread at parse time,
+ * holding inference_mu; the cap is only touched while no job is in flight,
+ * because a job's decode runs without inference_mu):
  *   begin: settle a queued app cap first (if it cannot be applied now, do not
  *          shrink: a request we did not make is never overwritten); cap the
- *          expert cache by the encoder's size from the cap in force (on the
- *          helper session that is the helper's cap, so the two stack); move the
+ *          expert cache by the encoder's size from the cap in force (while an
+ *          on-demand helper is live from an earlier "ds4_slot": 1 job that is
+ *          the helper's cap, so the two stack; a first look's helper is only
+ *          created by the worker after the encode); move the
  *          engine hold down to it (an app lift / larger cap meanwhile is
  *          clamped; the request is remembered); queue it only into an empty
  *          request slot and apply it NOW; check it is applied.  Anything else
@@ -10434,6 +10437,9 @@ typedef struct {
     int (*cancel)(uint32_t cap);
     uint32_t (*hold)(uint32_t cap);
     uint32_t (*hold_retarget)(uint32_t cap, uint32_t *seen);
+    /* no job is in flight: the caller holds inference_mu, so none can reach
+     * a forward until it is released (decode runs without inference_mu) */
+    int (*engine_idle)(void);
     int (*release)(void *ctx, uint64_t *before, uint64_t *after);
     double (*footprint)(void);
     void *ctx;
@@ -10468,6 +10474,10 @@ static bool vision_reserve_begin(const vision_cap_ops *o, uint64_t enc_bytes, vi
     r->slots0 = o->slots ? o->slots() : 0;
     if (vision_no_shrink()) { r->why = "DS4_QWEN_IOS_VISION_NO_SHRINK=1 (known-bad)"; goto out; }
     if (!o->cap_pending || !o->request_if_idle) { r->why = "no cap API"; goto out; }
+    /* the encode runs on the request's thread (at parse time); a job's decode
+     * does not hold inference_mu, so a cap may only be applied while no job
+     * is in flight (the helper / idle-cap paths have the same rule) */
+    if (o->engine_idle && !o->engine_idle()) { r->why = "a job is running"; goto out; }
     if (o->cap_pending()) (void)o->apply_pending();
     if (o->cap_pending()) { r->why = "an app cap request is still pending"; goto out; }
     const uint64_t slot = o->slot_bytes();
@@ -10535,6 +10545,9 @@ int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap) __attribute__((weak
 int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
 uint32_t ds4_gpu_qwen_ios_cap_floor(void) __attribute__((weak));
 
+static bool vision_engine_idle_locked(void);
+static int vision_engine_idle(void) { return vision_engine_idle_locked() ? 1 : 0; }
+
 static int vision_release_engine(void *ctx, uint64_t *before, uint64_t *after) {
     return ds4_engine_qwen_ios_vision_release((ds4_engine *)ctx, before, after);
 }
@@ -10562,6 +10575,7 @@ static bool vision_cap_ops_real(vision_cap_ops *o, ds4_engine *e) {
     o->cancel = ds4_gpu_qwen_ios_cancel_cap_request;
     o->hold = ds4_gpu_qwen_ios_helper_hold;
     o->hold_retarget = ds4_gpu_qwen_ios_hold_retarget;
+    o->engine_idle = vision_engine_idle;
     o->release = vision_release_engine;
     o->footprint = ds4_gpu_qwen_ios_footprint_mib;
     o->ctx = e;
@@ -10682,6 +10696,15 @@ static bool worker_claim(void) {
     if (ok) g_worker_busy = 1;
     pthread_mutex_unlock(&g_app_mu);
     return ok;
+}
+
+/* qwen_ios vision on demand: no job in flight and the engine not held by the
+ * app's background save (the caller holds inference_mu). */
+static bool vision_engine_idle_locked(void) {
+    pthread_mutex_lock(&g_app_mu);
+    const bool idle = !g_worker_busy && !g_app_saving;
+    pthread_mutex_unlock(&g_app_mu);
+    return idle;
 }
 
 static void worker_release(void) {
@@ -18646,7 +18669,7 @@ static void test_qwen_ios_helper_end_idempotent(void) {
 static struct {
     uint32_t applied, request, hold, seen, budget, floor, slots;
     uint64_t slot_bytes;
-    int fail_apply, releases;
+    int fail_apply, releases, busy;
     uint32_t hold_at_encode;
 } g_fk;
 
@@ -18700,6 +18723,7 @@ static uint32_t fk_retarget(uint32_t cap, uint32_t *seen) {
     if (seen) *seen = g_fk.seen;
     return p0;
 }
+static int fk_engine_idle(void) { return !g_fk.busy; }
 static int fk_release(void *ctx, uint64_t *b, uint64_t *a) {
     (void)ctx;
     g_fk.releases++;
@@ -18709,7 +18733,7 @@ static int fk_release(void *ctx, uint64_t *b, uint64_t *a) {
 }
 static const vision_cap_ops g_fk_ops = {
     fk_pending, fk_apply, fk_applied, fk_budget, fk_slot_bytes, fk_slots, fk_floor,
-    fk_if_idle, fk_cancel, fk_hold, fk_retarget, fk_release, NULL, NULL,
+    fk_if_idle, fk_cancel, fk_hold, fk_retarget, fk_engine_idle, fk_release, NULL, NULL,
 };
 /* the helper's begin / end as helper_on_demand_begin / _end do them */
 static void fk_helper_begin(uint32_t units) {
@@ -18826,6 +18850,10 @@ static void test_qwen_ios_vision_on_demand(void) {
     g_fk.fail_apply = 1;   /* the app's queued cap cannot be applied now: do not shrink, keep it queued */
     TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "an app cap request is still pending"));
     TEST_ASSERT(g_fk.request == 1800 && g_fk.hold == 0 && g_fk.releases == 1);
+    fk_reset(2776);
+    g_fk.busy = 1;         /* a job is decoding (without inference_mu): never touch the cap */
+    TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "a job is running"));
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.request == 0 && g_fk.hold == 0 && g_fk.releases == 1);
     fk_reset(1000);        /* 1000 - 600 < the 480 floor */
     TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "cache too small for the encoder"));
     TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0 && g_fk.releases == 1);
