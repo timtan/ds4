@@ -109,7 +109,8 @@ typedef struct {
 static uint64_t arena_alloc(arena_t *a, uint64_t bytes) {
     const uint64_t off = (a->used + 63u) & ~63ull;
     if (off + bytes > a->size) {
-        fprintf(stderr, "arena exhausted\n");
+        fprintf(stderr, "arena exhausted (used %llu + %llu > %llu)\n", (unsigned long long)a->used,
+                (unsigned long long)bytes, (unsigned long long)a->size);
         exit(1);
     }
     a->used = off + bytes;
@@ -1896,9 +1897,14 @@ static const struct {
     {"iq2_xs-sign", 17, 3, 0xfe}, {"iq2_xs-grid", 17, 2, 0xff},
     {"iq2_s-sign", 22, 34, 0xff}, {"iq2_s-qh", 22, 66, 0xff},
     {"iq3_s-scale", 21, 106, 0x0f}, {"iq3_s-qh", 21, 66, 0xff},
+    /* qwen_ios CUDA parity: IQ3_XXS (98-byte blocks) d mantissa, one grid
+     * index, the first 7 sign bits and the 4-bit scale of sub-block 0 */
+    {"iq3_xxs-d", 18, 0, 0x08}, {"iq3_xxs-grid", 18, 2, 0xff},
+    {"iq3_xxs-sign", 18, 66, 0x7f}, {"iq3_xxs-scale", 18, 69, 0xf0},
 };
 static int iq_fault = -1;
 static unsigned iq_role;
+static uint32_t test_shared_type = 8u;   /* Q8_0 unless a suite sets another shared-expert format */
 
 static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F,
                            uint32_t T, uint32_t wtype, uint32_t dtype) {
@@ -1917,9 +1923,17 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
             const uint64_t offsets[] = {gate_off, up_off, down_off};
             a->base[offsets[iq_role] + iq_faults[iq_fault].offset] ^= iq_faults[iq_fault].mask;
         }
-        sg_off = arena_q8_0(a, F, E, &sg_w, 0.05f);
-        su_off = arena_q8_0(a, F, E, &su_w, 0.05f);
-        sd_off = arena_q8_0(a, E, F, &sd_w, 0.05f);
+        if (test_shared_type != 8u) {
+            /* qwen_ios CUDA parity: the shared expert in another format (the
+             * MTP layer of the qwen_ios GGUFs keeps a Q4_K shared expert) */
+            sg_off = arena_tier(a, test_shared_type, F, E, &sg_w);
+            su_off = arena_tier(a, test_shared_type, F, E, &su_w);
+            sd_off = arena_tier(a, test_shared_type, E, F, &sd_w);
+        } else {
+            sg_off = arena_q8_0(a, F, E, &sg_w, 0.05f);
+            su_off = arena_q8_0(a, F, E, &su_w, 0.05f);
+            sd_off = arena_q8_0(a, E, F, &sd_w, 0.05f);
+        }
     } else {
         gate_off = arena_f32(a, (uint64_t)NE * F * E, &gate_w, -0.05f, 0.05f);
         up_off = arena_f32(a, (uint64_t)NE * F * E, &up_w, -0.05f, 0.05f);
@@ -1976,7 +1990,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gpart = upload(NULL, (uint64_t)T * n_out * E);
     ds4_gpu_tensor *gsg = upload(sgate, T);
     ds4_gpu_tensor *gout = upload(NULL, (uint64_t)T * E);
-    const uint32_t shared_type = q8 ? 8u : 0u;
+    const uint32_t shared_type = q8 ? test_shared_type : 0u;
     require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, a->base, a->size, gate_off, up_off, wtype, NE, T, slots, E, F,
                                             sg_off, su_off, shared_type), "moe mid");
     require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off, dtype, NE, T, slots, F, E,
@@ -4723,6 +4737,7 @@ int main(void) {
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
 #endif
+    if (getenv("DS4_TEST_QWEN4_IQ3_ONLY")) arena.size = 8ull << 30;   /* NE=256 product shapes (lazily backed) */
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
     if (arena.base == MAP_FAILED) { perror("mmap"); return 1; }
@@ -4831,6 +4846,31 @@ int main(void) {
         puts("all Qwen IQ2_XS, IQ2_S and IQ3_S routed expert tests passed");
         return 0;
     }
+    if (getenv("DS4_TEST_QWEN4_IQ3_ONLY") && getenv("DS4_TEST_QWEN4_IQ3_CORRUPT")) {
+        /* Known-bad per field and role: corrupt one field of expert 0's first
+         * block after the reference shadow is taken; the decode rows and the
+         * tiled path must both notice (exit 1).  Escaping = exit 2.  Gate/up
+         * faults sit beside Q4_K down (h2l24), down faults beside IQ2_XXS. */
+        const char *bad = getenv("DS4_TEST_QWEN4_IQ3_CORRUPT");
+        const char *te = getenv("DS4_TEST_QWEN4_IQ3_CORRUPT_T");
+        const uint32_t T = te ? (uint32_t)atoi(te) : 3u;
+        const char *roles[] = {"gate", "up", "down"};
+        for (unsigned f = 0; f < sizeof(iq_faults)/sizeof(iq_faults[0]); f++) {
+            if (iq_faults[f].type != 18u) continue;
+            for (unsigned r = 0; r < 3; r++) {
+                char name[48];
+                snprintf(name, sizeof(name), "%s:%s", iq_faults[f].field, roles[r]);
+                if (strcmp(name, bad)) continue;
+                iq_fault = (int)f;
+                iq_role = r;
+                test_moe_types(&arena, 16, 8, 2048, 512, T, r == 2 ? 16u : 18u, r == 2 ? 18u : 12u);
+                fprintf(stderr, "corruption %s at T=%u escaped parity checks\n", bad, T);
+                return 2;
+            }
+        }
+        fprintf(stderr, "unknown IQ3_XXS corruption: %s\n", bad);
+        return 2;
+    }
     if (getenv("DS4_TEST_QWEN4_IQ3_ONLY")) {
         /* qwen_ios patch: IQ3_XXS routed experts (Qwen4-35B-A3B shape E=2048 F=512),
          * as down beside IQ2_XXS gate/up and as gate/up beside Q2_K / IQ3_XXS down;
@@ -4845,10 +4885,29 @@ int main(void) {
         /* qwen_ios CUDA parity: the shipped layouts. h2l24 24-40 and both MTP
          * layers are IQ3_XXS gate/up + Q4_K down; h2 24-31 IQ2_XXS gate/up +
          * IQ3_XXS down. T=2048 reaches the 64-token half tiles on CUDA. */
-        const uint32_t Tp[] = {1u, 2u, 3u, 37u, 100u, 600u, 2048u};
-        for (uint32_t i = 0; i < 7u; i++) {
+        const uint32_t Tp[] = {1u, 2u, 3u, 8u, 9u, 37u, 64u, 65u, 100u, 600u, 2048u};
+        for (uint32_t i = 0; i < 11u; i++) {
             test_moe_types(&arena, 16, 8, 2048, 512, Tp[i], 18u, 12u);
             if (Tp[i] >= 600u) test_moe_types(&arena, 16, 8, 2048, 512, Tp[i], 16u, 18u);
+        }
+        /* The MTP layer: IQ3_XXS gate/up, Q4_K down and a Q4_K shared expert */
+        test_shared_type = 12u;
+        for (uint32_t i = 0; i < 11u; i++) test_moe_types(&arena, 16, 8, 2048, 512, Tp[i], 18u, 12u);
+        test_shared_type = 8u;
+        if (getenv("DS4_TEST_QWEN4_IQ3_SHARED_ONLY")) {
+            ds4_gpu_cleanup();
+            munmap(arena.base, arena.size);
+            printf("all Qwen IQ3_XXS + Q4_K shared expert tests passed\n");
+            return 0;
+        }
+        /* The product dispatch: 256 experts x 8 slots (Q4_K down takes the
+         * 35B register tiles, 32 tokens below 1536 and 64 above). */
+        if (!getenv("DS4_TEST_QWEN4_IQ3_NO_NE256")) {
+            const uint32_t Tn[] = {1u, 9u, 65u, 600u, 2048u};
+            for (uint32_t i = 0; i < 5u; i++) {
+                test_moe_types(&arena, 256, 8, 2048, 512, Tn[i], 18u, 12u);
+                if (Tn[i] >= 600u) test_moe_types(&arena, 256, 8, 2048, 512, Tn[i], 16u, 18u);
+            }
         }
         ds4_gpu_cleanup();
         munmap(arena.base, arena.size);

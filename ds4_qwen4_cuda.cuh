@@ -459,6 +459,13 @@ __device__ __forceinline__ float scalar(const char *row, unsigned i, unsigned ty
     case 8: return value<8>(row, i);
     case 30: return value<30>(row, i);
     case 39: return value<39>(row, i);
+    /* qwen_ios CUDA parity: the shared-expert slot of moe_mv reads its rows
+     * here; a Q4_K shared expert (Qwen4 MTP layer of the qwen_ios GGUFs) used
+     * to fall to the default and contribute zero. */
+    case 10: return value<10>(row, i);
+    case 12: return value<12>(row, i);
+    case 16: return value<16>(row, i);
+    case 18: return value<18>(row, i);
     default: return 0;
     }
 }
