@@ -270,6 +270,8 @@ int ds4_gpu_qwen_ios_helper_active(void);
  * request seen during it (returns the previous hold); phys_footprint MiB. */
 uint32_t ds4_gpu_qwen_ios_hold_retarget(uint32_t cap, uint32_t *seen_out);
 double ds4_gpu_qwen_ios_footprint_mib(void);
+/* qwen_ios on-demand vision encoder: drop a mapping's no-copy views (GPU idle). */
+int ds4_gpu_qwen_ios_drop_map_views(const void *map);
 int ds4_gpu_qwen_ios_cap_request_pending(void);
 int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap_experts);
 int ds4_gpu_qwen_ios_cancel_cap_request(uint32_t req);

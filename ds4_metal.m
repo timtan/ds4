@@ -56362,6 +56362,31 @@ uint32_t ds4_gpu_qwen_ios_hold_retarget(uint32_t cap, uint32_t *seen_out) {
     return prev;
 }
 
+/* qwen_ios on-demand vision encoder: drop every Metal no-copy view of this
+ * mapping so its file pages can leave memory (measured: while the views
+ * live, msync(MS_INVALIDATE) succeeds but the pages stay resident).  Waits
+ * for the GPU first; the next ds4_gpu_set_model_map_range of the mapping
+ * creates the views again.  Returns the number of views dropped, -1 if the
+ * GPU could not be synchronized (nothing dropped). */
+int ds4_gpu_qwen_ios_drop_map_views(const void *map) {
+    if (!map || !g_initialized) return 0;
+    if (ds4_gpu_commands_active() || !ds4_gpu_synchronize()) return -1;
+    int dropped = 0;
+    @autoreleasepool {
+        const uint32_t before = g_model_view_count;
+        ds4_gpu_model_views_remove_map(map);
+        dropped = (int)(before - g_model_view_count);
+        if (g_model_map_ptr == map) {   /* else set_model_map_range would skip the remap */
+            g_model_map_ptr = NULL;
+            g_model_map_size = 0;
+            g_model_mapped_offset = 0;
+            g_model_mapped_size = 0;
+            g_model_mapped_max_tensor_bytes = 0;
+        }
+    }
+    return dropped;
+}
+
 /* qwen_ios (logs): this process's phys_footprint in MiB (-1 = unknown). */
 double ds4_gpu_qwen_ios_footprint_mib(void) {
     double f = -1.0;

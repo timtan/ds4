@@ -67019,10 +67019,25 @@ uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e) {
 /* The encoder's whole mapping (Metal wraps it as no-copy views, so this is
  * the memory the GPU read; nothing else holds a copy).  Only between
  * forwards / encodes: the encoder's GPU work has completed. */
+int ds4_gpu_qwen_ios_drop_map_views(const void *map) __attribute__((weak));
+
 int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t *after) {
     const uint64_t n = ds4_engine_qwen_ios_vision_bytes(e);
     if (!n) { if (before) *before = 0; if (after) *after = 0; return 0; }
-    return ds4_qwen_ios_release_file_pages(e->vision_model.map, n, before, after);
+    /* Metal's no-copy views keep the pages resident (Mac, measured): drop
+     * them first; the next encode maps the encoder again (vision_map_ready).
+     * DS4_QWEN_IOS_VISION_KEEP_VIEWS=1 keeps them (control: the pages stay). */
+    const char *kv = getenv("DS4_QWEN_IOS_VISION_KEEP_VIEWS");
+    int dropped = 0;
+    if (!(kv && !strcmp(kv, "1")) && ds4_gpu_qwen_ios_drop_map_views) {
+        dropped = ds4_gpu_qwen_ios_drop_map_views(e->vision_model.map);
+        if (dropped > 0) e->vision_map_ready = false;
+    }
+    const int ok = ds4_qwen_ios_release_file_pages(e->vision_model.map, n, before, after);
+    if (getenv("DS4_QWEN_IOS_VISION_LOG"))
+        fprintf(stderr, "ds4: qwen_ios vision release: %d Metal view(s) dropped%s\n", dropped,
+                kv && !strcmp(kv, "1") ? " (DS4_QWEN_IOS_VISION_KEEP_VIEWS=1)" : "");
+    return ok && dropped >= 0;
 }
 
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
