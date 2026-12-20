@@ -18810,7 +18810,7 @@ static int fk_release(void *ctx, uint64_t *b, uint64_t *a) {
 }
 static const vision_cap_ops g_fk_ops = {
     fk_pending, fk_apply, fk_applied, fk_budget, fk_slot_bytes, fk_slots, fk_floor,
-    fk_if_idle, fk_cancel, fk_hold, fk_retarget, fk_engine_idle, fk_release, NULL, NULL,
+    fk_if_idle, fk_cancel, fk_hold, fk_retarget, fk_engine_idle, fk_release, NULL, NULL, NULL,
 };
 /* the helper's begin / end as helper_on_demand_begin / _end do them */
 static void fk_helper_begin(uint32_t units) {
