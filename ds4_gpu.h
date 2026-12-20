@@ -266,6 +266,10 @@ uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void);
  * request if it is still req.  cap_floor: the smallest cap applied. */
 uint32_t ds4_gpu_qwen_ios_helper_hold(uint32_t cap);
 int ds4_gpu_qwen_ios_helper_active(void);
+/* qwen_ios on-demand vision encoder: move the hold without consuming the
+ * request seen during it (returns the previous hold); phys_footprint MiB. */
+uint32_t ds4_gpu_qwen_ios_hold_retarget(uint32_t cap, uint32_t *seen_out);
+double ds4_gpu_qwen_ios_footprint_mib(void);
 int ds4_gpu_qwen_ios_cap_request_pending(void);
 int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap_experts);
 int ds4_gpu_qwen_ios_cancel_cap_request(uint32_t req);

@@ -56351,6 +56351,24 @@ uint32_t ds4_gpu_qwen_ios_helper_hold(uint32_t cap) {
     return seen;
 }
 
+/* qwen_ios on-demand vision encoder: move the hold to cap (0 ends it)
+ * WITHOUT consuming the last request seen during it, so a hold that stacks on
+ * the helper's (the encoder's, lower) can be put back and the helper still
+ * restores to the app's request.  Returns the previous hold; *seen_out
+ * (optional) = the request seen so far (UINT32_MAX = a lift, 0 = none). */
+uint32_t ds4_gpu_qwen_ios_hold_retarget(uint32_t cap, uint32_t *seen_out) {
+    const uint32_t prev = __c11_atomic_exchange(&g_qwen_ios_helper_hold_cap, cap, __ATOMIC_SEQ_CST);
+    if (seen_out) *seen_out = g_qwen_ios_hold_seen;
+    return prev;
+}
+
+/* qwen_ios (logs): this process's phys_footprint in MiB (-1 = unknown). */
+double ds4_gpu_qwen_ios_footprint_mib(void) {
+    double f = -1.0;
+    qwen_ios_footprint_mib(&f);
+    return f;
+}
+
 /* A helper hold is on (the app's memory guard then does not re-send a cap
  * the engine clamped). */
 int ds4_gpu_qwen_ios_helper_active(void) {
