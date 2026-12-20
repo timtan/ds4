@@ -192,6 +192,12 @@ typedef struct {
      * ds4_engine_qwen_ios_helper_bytes and lends those experts with
      * ds4_engine_qwen_ios_lend_experts while it exists. */
     bool qwen_ios_helper_on_demand;
+    /* qwen_ios: leave the vision encoder out of the Qwen SSD plan (the expert
+     * cache gets its size back); the server caps the cache by the encoder's
+     * size around each image encode and releases the encoder's pages after
+     * (ds4_engine_qwen_ios_vision_release).  Only with Qwen4 + Metal SSD
+     * streaming and a loaded encoder (ds4_engine_qwen_ios_vision_on_demand). */
+    bool qwen_ios_vision_on_demand;
     bool first_token_test;
     bool metal_graph_test;
     bool load_slice;
@@ -657,6 +663,22 @@ uint64_t ds4_engine_qwen_ios_helper_bytes(const ds4_engine *e, uint32_t *experts
 /* qwen_ios on-demand helper: experts the capped cache gave up for it; session
  * admission counts the cache as that much smaller while set. */
 void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts);
+/* qwen_ios on-demand vision encoder: in effect (after open); the encoder's
+ * mapped bytes (0 = none); its resident bytes (mincore; UINT64_MAX =
+ * unknown); release its pages (MADV_DONTNEED + msync MS_INVALIDATE on the
+ * file-backed MAP_SHARED mapping that Metal wraps without copying; the
+ * mapping stays valid and refaults from the file).  Release only between
+ * encodes / forwards.  Returns 1 when the release calls succeeded. */
+bool ds4_engine_qwen_ios_vision_on_demand(const ds4_engine *e);
+uint64_t ds4_engine_qwen_ios_vision_bytes(const ds4_engine *e);
+uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e);
+int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t *after);
+/* The same on any page-aligned read-only file mapping (tests use a temp file). */
+uint64_t ds4_qwen_ios_mapping_resident_bytes(const void *map, uint64_t size);
+int ds4_qwen_ios_release_file_pages(const void *map, uint64_t size, uint64_t *before, uint64_t *after);
+/* test hook: the Qwen SSD plan's fixed bytes (vision left out when on demand) */
+uint64_t ds4_test_qwen4_ssd_fixed_bytes(uint64_t statics, uint64_t vision, uint64_t graph,
+                                        uint64_t staging, bool vision_on_demand);
 /* qwen_ios test hook (known-bad control only): zero every linear layer's
  * recurrent state without touching the checkpoint, as a helper that wrote into
  * the main session would.  Returns 1 when something was changed. */

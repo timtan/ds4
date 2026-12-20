@@ -45292,6 +45292,11 @@ struct ds4_engine {
     uint32_t qwen_ios_helper_experts; /* the same in expert units (rounded up) */
     bool qwen_ios_helper_on_demand;
     uint32_t qwen_ios_lent_experts;
+    /* qwen_ios: the vision encoder is not in the Qwen SSD plan; the server
+     * caps the expert cache by its size around each encode and gives its
+     * pages back after (see ds4_engine_options).  Set only when it applies:
+     * Qwen4 + Metal SSD streaming with a loaded encoder. */
+    bool qwen_ios_vision_on_demand;
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
     ds4_gpu_graph shared_prefill_workspace;
@@ -66941,6 +66946,74 @@ void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts) {
     if (e) e->qwen_ios_lent_experts = experts;
 }
 
+/* qwen_ios on-demand vision encoder (see ds4.h). */
+bool ds4_engine_qwen_ios_vision_on_demand(const ds4_engine *e) {
+    return e && e->vision_ready && e->qwen_ios_vision_on_demand;
+}
+
+uint64_t ds4_engine_qwen_ios_vision_bytes(const ds4_engine *e) {
+    return e && e->vision_ready && e->vision_model.map ? e->vision_model.size : 0;
+}
+
+/* Resident bytes of a page-aligned mapping (mincore); UINT64_MAX = unknown. */
+uint64_t ds4_qwen_ios_mapping_resident_bytes(const void *map, uint64_t size) {
+    if (!map || !size) return 0;
+    const uint64_t page = (uint64_t)getpagesize();
+    if (((uintptr_t)map & (page - 1)) != 0 || size > (uint64_t)SIZE_MAX) return UINT64_MAX;
+    const uint64_t pages = (size + page - 1) / page;
+    unsigned char *vec = malloc((size_t)pages);
+    if (!vec) return UINT64_MAX;
+    uint64_t resident = UINT64_MAX;
+#if defined(__APPLE__)
+    if (mincore((void *)map, (size_t)size, (char *)vec) == 0) {
+#else
+    if (mincore((void *)map, (size_t)size, vec) == 0) {
+#endif
+        resident = 0;
+        for (uint64_t i = 0; i < pages; i++) if (vec[i] & 1) resident += page;
+    }
+    free(vec);
+    return resident;
+}
+
+/* Give a read-only, file-backed shared mapping's pages back: MADV_DONTNEED
+ * (on Darwin only a hint: measured, the pages stay resident) then
+ * msync(MS_SYNC | MS_INVALIDATE), which drops the clean pages of a MAP_SHARED
+ * file mapping from memory (the method the qwen_ios benches use to evict
+ * expert pages; MS_SYNC first writes back a dirty page, never the case for a
+ * read-only model file).  The mapping stays valid: a later access faults
+ * the pages back in from the file.  The caller makes sure no GPU work reads
+ * the range meanwhile.  Returns 1 if both calls succeeded; *before / *after
+ * (optional) get the resident bytes around it (UINT64_MAX = unknown). */
+int ds4_qwen_ios_release_file_pages(const void *map, uint64_t size, uint64_t *before, uint64_t *after) {
+    if (before) *before = ds4_qwen_ios_mapping_resident_bytes(map, size);
+    int ok = 0;
+    if (map && size && size <= (uint64_t)SIZE_MAX &&
+        ((uintptr_t)map & ((uintptr_t)getpagesize() - 1)) == 0) {
+        const int a = madvise((void *)map, (size_t)size, MADV_DONTNEED);
+        const int m = msync((void *)map, (size_t)size, MS_SYNC | MS_INVALIDATE);
+        ok = a == 0 && m == 0;
+        if (!ok) fprintf(stderr, "ds4: qwen_ios release file pages: madvise %s, msync %s\n",
+                         a == 0 ? "ok" : strerror(errno), m == 0 ? "ok" : strerror(errno));
+    }
+    if (after) *after = ds4_qwen_ios_mapping_resident_bytes(map, size);
+    return ok;
+}
+
+uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e) {
+    const uint64_t n = ds4_engine_qwen_ios_vision_bytes(e);
+    return n ? ds4_qwen_ios_mapping_resident_bytes(e->vision_model.map, n) : 0;
+}
+
+/* The encoder's whole mapping (Metal wraps it as no-copy views, so this is
+ * the memory the GPU read; nothing else holds a copy).  Only between
+ * forwards / encodes: the encoder's GPU work has completed. */
+int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t *after) {
+    const uint64_t n = ds4_engine_qwen_ios_vision_bytes(e);
+    if (!n) { if (before) *before = 0; if (after) *after = 0; return 0; }
+    return ds4_qwen_ios_release_file_pages(e->vision_model.map, n, before, after);
+}
+
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
     if (e && ds4_model_is_qwen4()) {
         return e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && e->backend != DS4_BACKEND_CPU ? 2 : 0;
@@ -75821,12 +75894,25 @@ static DS4_MAYBE_UNUSED uint64_t qwen4_streaming_memory_budget(
     return host_budget < recommended ? host_budget : recommended;
 }
 
+/* The Qwen SSD plan's fixed part: static weights, the vision encoder (unless
+ * qwen_ios reserves it on demand), graphs, prefill staging and 2 GiB runtime. */
+static uint64_t qwen4_streaming_fixed_bytes(uint64_t statics, uint64_t vision, uint64_t graph,
+                                            uint64_t staging, bool vision_on_demand) {
+    const uint64_t gib = UINT64_C(1073741824);
+    return ds4_add_sat_u64(ds4_add_sat_u64(statics, vision_on_demand ? 0u : vision),
+        ds4_add_sat_u64(graph, ds4_add_sat_u64(staging, 2u * gib)));
+}
+
+uint64_t ds4_test_qwen4_ssd_fixed_bytes(uint64_t statics, uint64_t vision, uint64_t graph,
+                                        uint64_t staging, bool vision_on_demand) {
+    return qwen4_streaming_fixed_bytes(statics, vision, graph, staging, vision_on_demand);
+}
+
 #ifdef DS4_HAS_QWEN4_METAL
 /* Dense/GDN/HC weights stay mapped; bound routed staging before assigning the
  * remaining working set to the persistent expert cache. */
 static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cache) {
     if (!e->ssd_streaming) return true;
-    const uint64_t gib = UINT64_C(1073741824);
     const uint64_t host = glm_graph_host_memory_bytes();
     const uint64_t recommended = ds4_gpu_recommended_working_set_size();
     if (!host || !recommended) {
@@ -75839,8 +75925,8 @@ static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bo
         !ds4_streaming_routed_expert_bytes(&e->weights, &expert_bytes) ||
         !ds4_streaming_cacheable_expert_count(&e->weights, &max_experts, NULL) ||
         !qwen4_streaming_staging_bytes(&e->weights, e->glm_mtp, &staging)) return false;
-    const uint64_t fixed = ds4_add_sat_u64(ds4_add_sat_u64(statics, e->vision_model.size),
-        ds4_add_sat_u64(graph_bytes, ds4_add_sat_u64(staging, 2u * gib)));
+    const uint64_t fixed = qwen4_streaming_fixed_bytes(statics, e->vision_model.size, graph_bytes, staging,
+                                                       e->qwen_ios_vision_on_demand);
     if (fixed >= budget || budget - fixed < expert_bytes) {
         fprintf(stderr, "ds4: Qwen SSD needs %.2f GiB before the expert cache; safe budget %.2f GiB. "
                         "Reduce context or prefill chunk.\n",
@@ -76109,6 +76195,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         opt->tp.role == DS4_TP_WORKER;
     if (opt->qwen_ios_helper_ctx > 0) e->qwen_ios_helper_ctx = (uint32_t)opt->qwen_ios_helper_ctx;
     e->qwen_ios_helper_on_demand = opt->qwen_ios_helper_on_demand;
+    e->qwen_ios_vision_on_demand = opt->qwen_ios_vision_on_demand;   /* confirmed at admission */
     ds4_acquire_instance_lock();
 
     if (opt->simulate_used_memory_bytes != 0 &&
@@ -76273,8 +76360,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 fprintf(stderr, "ds4: Qwen4 built-in vision encoder (%.2f GiB)\n",
                         ds4_bytes_to_gib(e->vision_model.size));
                 /* Metal and integrated CUDA can use a no-copy view. Fault
-                 * in the pages now so the first image doesn't wait for disk. */
-                model_warm_weights(&e->vision_model);
+                 * in the pages now so the first image doesn't wait for disk
+                 * (not when the encoder is reserved on demand: its pages are
+                 * only resident around an encode). */
+                if (!e->qwen_ios_vision_on_demand) model_warm_weights(&e->vision_model);
             }
             e->vision_kind = DS4_VISION_QWEN4;
         } else {
@@ -76616,6 +76705,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
 #else
     const bool qwen4_ssd = false;
 #endif
+    /* qwen_ios: the on-demand encoder needs the G4 cap (Qwen4 + Metal SSD)
+     * and a loaded encoder; otherwise the encoder stays in the plan. */
+    if (e->qwen_ios_vision_on_demand && !(qwen4_ssd && e->vision_ready)) {
+        fprintf(stderr, "ds4: qwen_ios vision on demand off: %s; the encoder stays in the plan\n",
+                !e->vision_ready ? "no vision encoder loaded" : "needs Qwen4 + Metal SSD streaming");
+        e->qwen_ios_vision_on_demand = false;
+    }
+    if (e->qwen_ios_vision_on_demand)
+        fprintf(stderr, "ds4: qwen_ios vision encoder (%.0f MiB) not in the plan: the expert cache is capped "
+                        "by its size around each encode and its pages are released after\n",
+                e->vision_model.size / 1048576.0);
     /* Qwen admission below fits explicit and automatic cache requests against
      * one complete budget, including static weights and every session graph. */
     if (!qwen4_ssd && e->ssd_streaming && e->ssd_streaming_cache_bytes != 0) {
