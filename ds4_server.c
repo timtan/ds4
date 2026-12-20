@@ -16215,6 +16215,33 @@ static void debug_job_boundary(const char *where) {
     }
 }
 
+/* DS4_QWEN_IOS_HELPER_BG_NO_REFUSE=1: known-bad, a helper job dequeued just
+ * before the app went to the background is not refused (it begins a helper,
+ * or falls back to main, in the background); ds4_test --server then fails. */
+static bool helper_bg_no_refuse(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN_IOS_HELPER_BG_NO_REFUSE"); on = e && !strcmp(e, "1"); }
+    return on != 0;
+}
+
+/* The slot an on-demand helper job runs on (worker, engine claimed): a live
+ * helper; else a new one (begun here); else main (X-Ds4-Helper: fallback).
+ * A helper job dequeued just before the app entered the background (claimed
+ * in the foreground, the state changed before this point) never begins a
+ * helper there, nor runs on main: it is answered 503 "app in background", the
+ * job completed and the engine released; NULL is returned.  A live helper
+ * keeps its job (the prefill stops on the background state itself). */
+static server_slot *helper_job_slot(server *s, job *j, server_slot *slot, bool on_demand) {
+    if (!on_demand || helper_live(s)) return slot;
+    if (app_backgrounded() && !helper_bg_no_refuse()) {
+        http_error(j->fd, s->enable_cors, 503, "app in background");
+        job_complete(j);
+        worker_release();
+        return NULL;
+    }
+    return helper_on_demand_begin(s) ? slot : &s->slots[0];
+}
+
 static void *worker_main(void *arg) {
     server *s = arg;
     for (;;) {
@@ -16238,14 +16265,8 @@ static void *worker_main(void *arg) {
             main_hash0 = ds4_session_qwen_ios_state_hash(s->slots[0].session);
             pthread_mutex_unlock(&s->inference_mu);
         }
-        if (on_demand && !helper_live(s) && app_backgrounded()) {
-            /* never begin a helper in the background (nor run it on main): stop it */
-            http_error(j->fd, s->enable_cors, 503, "app in background");
-            job_complete(j);
-            worker_release();
-            continue;
-        }
-        if (on_demand && !helper_live(s) && !helper_on_demand_begin(s)) slot = &s->slots[0];
+        slot = helper_job_slot(s, j, slot, on_demand);
+        if (!slot) continue;   /* answered 503 "app in background" */
         g_resp_extra_header = !j->req.ds4_slot_set || j->req.ds4_slot != 1 ? NULL :
                               s->helper && slot == s->helper ? "X-Ds4-Helper: helper\r\n"
                                                              : "X-Ds4-Helper: fallback\r\n";
@@ -18794,6 +18815,80 @@ static void test_qwen_ios_helper_end_idempotent(void) {
     pthread_mutex_lock(&g_app_mu);
     g_app_server = saved;
     pthread_mutex_unlock(&g_app_mu);
+    pthread_mutex_destroy(&s.inference_mu);
+}
+
+static char *read_socket_text(int fd);
+
+/* qwen_ios dual2: a helper job dequeued just before the app went to the
+ * background (worker_claim saw the foreground) is answered 503 "app in
+ * background" by helper_job_slot (the worker's path) instead of beginning a
+ * helper or running on main; a live helper, or a main job, keeps its slot.
+ * Known-bad: DS4_QWEN_IOS_HELPER_BG_NO_REFUSE=1 (no refusal: the begin falls
+ * back to main here, as DS4_QWEN_IOS_HELPER_NO_CAP=1 is set) fails this. */
+static void test_qwen_ios_helper_background_503(void) {
+    server s = {0};
+    server_slot main_slot = {0}, helper = {0};
+    s.slots = &main_slot;
+    s.slot_count = 1;
+    s.helper = &helper;
+    s.helper_on_demand = true;
+    helper.id = 1;
+    pthread_mutex_init(&s.inference_mu, NULL);
+    const char *nocap0 = getenv("DS4_QWEN_IOS_HELPER_NO_CAP");
+    char *nocap_saved = nocap0 ? strdup(nocap0) : NULL;
+    setenv("DS4_QWEN_IOS_HELPER_NO_CAP", "1", 1);   /* a begin here never reaches the engine */
+    g_helper_live_flag = 0;
+
+    for (int c = 0; c < 4; c++) {
+        /* 0: background, no live helper, helper job -> 503
+         * 1: background, live helper -> keeps the helper slot
+         * 2: background, main job -> keeps main (not a helper job)
+         * 3: foreground, live helper -> keeps the helper slot */
+        const bool bg = c < 3, live = c == 1 || c == 3, on_demand = c != 2;
+        server_slot *in = on_demand ? &helper : &main_slot;
+        job j = {0};
+        pthread_mutex_init(&j.mu, NULL);
+        pthread_cond_init(&j.cv, NULL);
+        int sv[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        if (sv[0] < 0 || sv[1] < 0) break;
+        j.fd = sv[0];
+        g_app_state = bg ? 2 : 0;
+        g_helper_live_flag = live ? 1 : 0;
+        pthread_mutex_lock(&g_app_mu);
+        g_worker_busy = 1;   /* claimed by dequeue */
+        pthread_mutex_unlock(&g_app_mu);
+        server_slot *out = helper_job_slot(&s, &j, in, on_demand);
+        shutdown(sv[0], SHUT_WR);
+        char *text = read_socket_text(sv[1]);
+        if (c == 0) {
+            TEST_ASSERT(out == NULL);
+            TEST_ASSERT(text && strstr(text, "HTTP/1.1 503") != NULL);
+            TEST_ASSERT(text && strstr(text, "{\"error\":{\"message\":\"app in background\"") != NULL);
+            TEST_ASSERT(j.done);
+            TEST_ASSERT(g_worker_busy == 0);   /* the engine is released */
+            TEST_ASSERT(!helper_live(&s));     /* no helper began */
+        } else {
+            TEST_ASSERT(out == in);
+            TEST_ASSERT(text && text[0] == '\0');   /* nothing answered */
+            TEST_ASSERT(!j.done);
+            TEST_ASSERT(g_worker_busy == 1);
+        }
+        free(text);
+        close(sv[0]);
+        close(sv[1]);
+        pthread_cond_destroy(&j.cv);
+        pthread_mutex_destroy(&j.mu);
+    }
+
+    g_app_state = 0;
+    g_helper_live_flag = 0;
+    pthread_mutex_lock(&g_app_mu);
+    g_worker_busy = 0;
+    pthread_mutex_unlock(&g_app_mu);
+    if (nocap_saved) { setenv("DS4_QWEN_IOS_HELPER_NO_CAP", nocap_saved, 1); free(nocap_saved); }
+    else unsetenv("DS4_QWEN_IOS_HELPER_NO_CAP");
     pthread_mutex_destroy(&s.inference_mu);
 }
 
@@ -25604,6 +25699,7 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_helper_decisions();
     test_qwen_ios_helper_end_reason();
     test_qwen_ios_helper_end_idempotent();
+    test_qwen_ios_helper_background_503();
     test_qwen_ios_vision_on_demand();
     test_qwen_ios_vision_scope();
     test_qwen_ios_vision_release_pages();
