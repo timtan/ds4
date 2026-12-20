@@ -10460,6 +10460,7 @@ typedef struct {
     int (*release)(void *ctx, uint64_t *before, uint64_t *after);
     double (*footprint)(void);
     void *ctx;
+    uint64_t (*resident)(void *ctx);   /* logs only (known-bad NO_RELEASE) */
 } vision_cap_ops;
 
 typedef struct {
@@ -10529,7 +10530,10 @@ out:
 static void vision_reserve_end(const vision_cap_ops *o, vision_resv *r) {
     double t0 = now_sec();
     r->fp_encoded = vision_fp(o);
-    if (vision_no_release()) r->release_skipped = true;
+    if (vision_no_release()) {
+        r->release_skipped = true;
+        r->res_before = r->res_after = o->resident ? o->resident(o->ctx) : UINT64_MAX;
+    }
     else if (o->release) r->released = o->release(o->ctx, &r->res_before, &r->res_after) != 0;
     r->fp_released = vision_fp(o);
     r->ms_release = (now_sec() - t0) * 1e3;
@@ -10572,6 +10576,10 @@ uint32_t ds4_gpu_qwen_ios_cap_floor(void) __attribute__((weak));
 static bool vision_engine_idle_locked(void);
 static int vision_engine_idle(void) { return vision_engine_idle_locked() ? 1 : 0; }
 
+static uint64_t vision_resident_engine(void *ctx) {
+    return ds4_engine_qwen_ios_vision_resident((const ds4_engine *)ctx);
+}
+
 static int vision_release_engine(void *ctx, uint64_t *before, uint64_t *after) {
     return ds4_engine_qwen_ios_vision_release((ds4_engine *)ctx, before, after);
 }
@@ -10602,6 +10610,7 @@ static bool vision_cap_ops_real(vision_cap_ops *o, ds4_engine *e) {
     o->engine_idle = vision_engine_idle;
     o->release = vision_release_engine;
     o->footprint = ds4_gpu_qwen_ios_footprint_mib;
+    o->resident = vision_resident_engine;
     o->ctx = e;
     return true;
 }
