@@ -714,6 +714,8 @@ static void random_tool_id(char *dst, size_t dstlen, api_style api) {
 typedef struct server server;
 static void server_inference_lock(server *s);
 static void server_inference_unlock(server *s);
+static void vision_wait_worker_idle(double max_s);
+static bool server_vision_on_demand(const server *s);
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
                                 char *err, size_t errlen);
@@ -3876,6 +3878,11 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     }
 
     bool ok = true;
+    /* qwen_ios vision on demand: the cache may only be capped while no job is
+     * in flight; a look usually arrives right after the main turn's response,
+     * while the worker may still be finishing that job: wait a little (not
+     * holding the engine) */
+    if (server_vision_on_demand(s)) vision_wait_worker_idle(1.0);
     server_inference_lock(s);
     for (size_t i = 0; i < count; i++) {
         if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
@@ -10359,6 +10366,10 @@ struct server {
     uint64_t trace_seq;
 };
 
+static bool server_vision_on_demand(const server *s) {
+    return s && s->vision_on_demand;
+}
+
 static void server_inference_lock(server *s) {
     pthread_mutex_lock(&s->inference_mu);
 }
@@ -10705,6 +10716,21 @@ static bool vision_engine_idle_locked(void) {
     const bool idle = !g_worker_busy && !g_app_saving;
     pthread_mutex_unlock(&g_app_mu);
     return idle;
+}
+
+/* Wait up to max_s for the worker to finish its job (worker_release
+ * broadcasts g_app_cv); best effort, the encode re-checks under the lock. */
+static void vision_wait_worker_idle(double max_s) {
+    const double t0 = now_sec();
+    pthread_mutex_lock(&g_app_mu);
+    while (g_worker_busy && now_sec() - t0 < max_s) {
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_nsec += 50 * 1000000L;
+        if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&g_app_cv, &g_app_mu, &dl);
+    }
+    pthread_mutex_unlock(&g_app_mu);
 }
 
 static void worker_release(void) {
