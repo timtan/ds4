@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -10318,6 +10319,10 @@ struct server {
      * runs (created / freed by the worker); the expert cache is capped by its
      * size meanwhile and the previous cap is restored after. */
     bool helper_on_demand;
+    /* --vision-on-demand (qwen_ios): the vision encoder is not in the plan;
+     * server_encode_image caps the cache around each encode (in effect only
+     * when the engine confirmed it: ds4_engine_qwen_ios_vision_on_demand). */
+    bool vision_on_demand;
     /* --slot0-kv-disk-only (batched): only slot 0 reads / writes kv-disk */
     bool slot0_kv_disk_only;
     pthread_t *slot_threads;
@@ -10362,6 +10367,230 @@ static void server_inference_unlock(server *s) {
     pthread_mutex_unlock(&s->inference_mu);
 }
 
+/* qwen_ios on-demand vision encoder (--vision-on-demand; plan §5.3c "用到才佔").
+ * The encoder is not in the Qwen SSD plan, so the expert cache gets its size
+ * back.  Around each image encode (worker, under inference_mu, between
+ * forwards):
+ *   begin: settle a queued app cap first (if it cannot be applied now, do not
+ *          shrink: a request we did not make is never overwritten); cap the
+ *          expert cache by the encoder's size from the cap in force (on the
+ *          helper session that is the helper's cap, so the two stack); move the
+ *          engine hold down to it (an app lift / larger cap meanwhile is
+ *          clamped; the request is remembered); queue it only into an empty
+ *          request slot and apply it NOW; check it is applied.  Anything else
+ *          = fallback: withdraw our request, put the hold back, log, encode
+ *          anyway (the encoder's pages are clean file pages the OS can drop).
+ *   end:   give the encoder's pages back (MADV_DONTNEED + msync MS_INVALIDATE
+ *          on its file mapping), then put the hold back (the helper's, or
+ *          none) and restore the cap in the helper's order: a request queued
+ *          meanwhile wins; else the app's last request seen during the hold;
+ *          else the cap from before the encode.
+ * Switches: DS4_QWEN_IOS_VISION_ON_DEMAND=0 keeps the encoder in the plan
+ * (the permanent reservation; A/B); known-bad DS4_QWEN_IOS_VISION_NO_SHRINK=1
+ * (encode at full cache: peak = cache + encoder) and
+ * DS4_QWEN_IOS_VISION_NO_RELEASE=1 (the encoder's pages stay resident after
+ * the cap is restored). */
+static uint32_t helper_cap_target(uint32_t prev_applied, uint32_t budget, uint32_t units, uint32_t floor);
+static uint32_t helper_restore_target(uint32_t seen_during_hold, uint32_t prev_applied);
+
+static bool env_is_1(const char *name) {
+    const char *e = getenv(name);
+    return e && !strcmp(e, "1");
+}
+
+static bool vision_on_demand_env_off(void) {
+    const char *e = getenv("DS4_QWEN_IOS_VISION_ON_DEMAND");
+    return e && !strcmp(e, "0");
+}
+
+static bool vision_no_shrink(void) { return env_is_1("DS4_QWEN_IOS_VISION_NO_SHRINK"); }
+static bool vision_no_release(void) { return env_is_1("DS4_QWEN_IOS_VISION_NO_RELEASE"); }
+
+/* Whether to ask the engine for the on-demand encoder (it confirms Qwen4 +
+ * Metal SSD + a loaded encoder at open).  Batched servers disable caps. */
+static bool vision_on_demand_resolve(bool flag, bool has_vision, bool batched, bool env_off,
+                                     bool metal_ssd, const char **why) {
+    const char *w = NULL;
+    if (!flag) w = "not requested";
+    else if (!has_vision) w = "no --vision";
+    else if (env_off) w = "DS4_QWEN_IOS_VISION_ON_DEMAND=0 (the encoder stays in the plan)";
+    else if (batched) w = "caps are disabled with --batched-session";
+    else if (!metal_ssd) w = "needs Metal and --ssd-streaming";
+    if (why) *why = w;
+    return !w;
+}
+
+/* The engine calls the reservation uses (real: the G4 cap API; tests: a fake
+ * with the same semantics). */
+typedef struct {
+    int (*cap_pending)(void);
+    int (*apply_pending)(void);
+    uint32_t (*applied)(void);
+    uint32_t (*budget)(void);
+    uint64_t (*slot_bytes)(void);
+    uint32_t (*slots)(void);
+    uint32_t (*floor)(void);
+    int (*request_if_idle)(uint32_t cap);
+    int (*cancel)(uint32_t cap);
+    uint32_t (*hold)(uint32_t cap);
+    uint32_t (*hold_retarget)(uint32_t cap, uint32_t *seen);
+    int (*release)(void *ctx, uint64_t *before, uint64_t *after);
+    double (*footprint)(void);
+    void *ctx;
+} vision_cap_ops;
+
+typedef struct {
+    bool capped;          /* our cap is applied; end restores */
+    bool released;        /* the release calls succeeded */
+    bool release_skipped; /* known-bad NO_RELEASE */
+    uint32_t prev_applied, to, prev_hold, units, slots0, slots1;
+    uint32_t restore_target, applied_end;
+    const char *why, *restored;
+    uint64_t res_before, res_after;
+    double ms_shrink, ms_release, ms_restore, fp0, fp_shrunk, fp_encoded, fp_released;
+} vision_resv;
+
+static uint32_t vision_hold_end(const vision_cap_ops *o, const vision_resv *r) {
+    if (!r->prev_hold) return o->hold(0);          /* our own hold: consume what it saw */
+    uint32_t seen = 0;                              /* stacked on the helper's: put it back, */
+    (void)o->hold_retarget(r->prev_hold, &seen);    /* the helper still restores to `seen` */
+    return seen;
+}
+
+static double vision_fp(const vision_cap_ops *o) { return o->footprint ? o->footprint() : -1.0; }
+
+static bool vision_reserve_begin(const vision_cap_ops *o, uint64_t enc_bytes, vision_resv *r) {
+    memset(r, 0, sizeof(*r));
+    r->prev_applied = UINT32_MAX;
+    r->restored = "no cap was set";
+    const double t0 = now_sec();
+    r->fp0 = vision_fp(o);
+    r->slots0 = o->slots ? o->slots() : 0;
+    if (vision_no_shrink()) { r->why = "DS4_QWEN_IOS_VISION_NO_SHRINK=1 (known-bad)"; goto out; }
+    if (!o->cap_pending || !o->request_if_idle) { r->why = "no cap API"; goto out; }
+    if (o->cap_pending()) (void)o->apply_pending();
+    if (o->cap_pending()) { r->why = "an app cap request is still pending"; goto out; }
+    const uint64_t slot = o->slot_bytes();
+    r->units = slot ? (uint32_t)((enc_bytes + slot - 1u) / slot) : 0u;
+    r->prev_applied = o->applied();
+    r->to = helper_cap_target(r->prev_applied, o->budget(), r->units, o->floor());
+    if (!r->to) { r->why = r->units ? "cache too small for the encoder" : "no expert size yet"; goto out; }
+    r->prev_hold = o->hold_retarget(r->to, NULL);
+    if (!r->prev_hold) (void)o->hold(r->to);        /* a fresh hold: nothing seen yet */
+    if (!o->request_if_idle(r->to)) {
+        (void)vision_hold_end(o, r);
+        r->why = "an app cap request arrived";
+        goto out;
+    }
+    (void)o->apply_pending();
+    if (o->applied() != r->to) {
+        /* issued but not applied (backoff / failure / nothing loaded yet): withdraw it */
+        (void)o->cancel(r->to);
+        (void)vision_hold_end(o, r);
+        r->why = r->slots0 ? "cap not applied" : "cap not applied (expert cache still empty)";
+        goto out;
+    }
+    r->capped = true;
+    r->why = "ok";
+out:
+    r->slots1 = o->slots ? o->slots() : 0;
+    r->fp_shrunk = vision_fp(o);
+    r->ms_shrink = (now_sec() - t0) * 1e3;
+    return r->capped;
+}
+
+static void vision_reserve_end(const vision_cap_ops *o, vision_resv *r) {
+    double t0 = now_sec();
+    r->fp_encoded = vision_fp(o);
+    if (vision_no_release()) r->release_skipped = true;
+    else if (o->release) r->released = o->release(o->ctx, &r->res_before, &r->res_after) != 0;
+    r->fp_released = vision_fp(o);
+    r->ms_release = (now_sec() - t0) * 1e3;
+    t0 = now_sec();
+    if (r->capped) {
+        const uint32_t seen = vision_hold_end(o, r);
+        r->restore_target = helper_restore_target(seen, r->prev_applied);
+        /* CAS into an empty slot: a request queued meanwhile wins */
+        if (!o->request_if_idle(r->restore_target == UINT32_MAX ? 0u : r->restore_target))
+            r->restored = "the queued app request";
+        else
+            r->restored = seen ? "the app's request seen during the hold" : "the cap from before";
+        (void)o->apply_pending();   /* a failure stays queued and is retried */
+        r->capped = false;
+    }
+    r->applied_end = o->applied ? o->applied() : 0;
+    r->ms_restore = (now_sec() - t0) * 1e3;
+}
+
+uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_cache_budget(void) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_cache_slots(void) __attribute__((weak));
+uint64_t ds4_gpu_qwen_ios_cache_slot_bytes(void) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_helper_hold(uint32_t cap) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_hold_retarget(uint32_t cap, uint32_t *seen_out) __attribute__((weak));
+double ds4_gpu_qwen_ios_footprint_mib(void) __attribute__((weak));
+int ds4_gpu_qwen_ios_cap_request_pending(void) __attribute__((weak));
+int ds4_gpu_qwen_ios_cancel_cap_request(uint32_t req) __attribute__((weak));
+int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap) __attribute__((weak));
+int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_cap_floor(void) __attribute__((weak));
+
+static int vision_release_engine(void *ctx, uint64_t *before, uint64_t *after) {
+    return ds4_engine_qwen_ios_vision_release((ds4_engine *)ctx, before, after);
+}
+
+/* The real ops, or false when this build has no cap API (non-Metal). */
+static bool vision_cap_ops_real(vision_cap_ops *o, ds4_engine *e) {
+    memset(o, 0, sizeof(*o));
+    if (!(ds4_gpu_qwen_ios_cap_request_pending && ds4_gpu_qwen_ios_apply_pending_cap &&
+          ds4_gpu_qwen_ios_cache_cap_applied && ds4_gpu_qwen_ios_cache_budget &&
+          ds4_gpu_qwen_ios_cache_slot_bytes && ds4_gpu_qwen_ios_cache_slots && ds4_gpu_qwen_ios_cap_floor &&
+          ds4_gpu_qwen_ios_request_cache_cap_if_idle && ds4_gpu_qwen_ios_cancel_cap_request &&
+          ds4_gpu_qwen_ios_helper_hold && ds4_gpu_qwen_ios_hold_retarget)) {
+        o->release = vision_release_engine;   /* the release still works */
+        o->ctx = e;
+        return false;
+    }
+    o->cap_pending = ds4_gpu_qwen_ios_cap_request_pending;
+    o->apply_pending = ds4_gpu_qwen_ios_apply_pending_cap;
+    o->applied = ds4_gpu_qwen_ios_cache_cap_applied;
+    o->budget = ds4_gpu_qwen_ios_cache_budget;
+    o->slot_bytes = ds4_gpu_qwen_ios_cache_slot_bytes;
+    o->slots = ds4_gpu_qwen_ios_cache_slots;
+    o->floor = ds4_gpu_qwen_ios_cap_floor;
+    o->request_if_idle = ds4_gpu_qwen_ios_request_cache_cap_if_idle;
+    o->cancel = ds4_gpu_qwen_ios_cancel_cap_request;
+    o->hold = ds4_gpu_qwen_ios_helper_hold;
+    o->hold_retarget = ds4_gpu_qwen_ios_hold_retarget;
+    o->release = vision_release_engine;
+    o->footprint = ds4_gpu_qwen_ios_footprint_mib;
+    o->ctx = e;
+    return true;
+}
+
+static uint64_t g_vision_encodes, g_vision_shrunk;
+
+static void vision_resv_log(const vision_resv *r, uint64_t enc_bytes, double ms_encode, bool ok) {
+    const double mib = 1.0 / 1048576.0;
+    const uint64_t U = UINT64_MAX;
+    /* footprint + the encoder's resident file pages = what the engine really holds */
+    const double enc_mib = r->res_before == U ? -1.0 : r->res_before * mib;
+    server_log(DS4_LOG_DEFAULT,
+               "ds4-server: qwen_ios vision on demand: %s (%s); cache cap %u -> %u (%u experts = %.0f MiB encoder), "
+               "slots %u -> %u, shrink %.1f ms; encode %.1f ms (%s); encoder pages %s %.0f -> %.0f MiB in %.1f ms; "
+               "cap -> %s (%u, applied %u) in %.1f ms; phys_footprint %.0f / shrunk %.0f / encoded %.0f (+%.0f MiB "
+               "encoder pages) / released %.0f MiB; encodes=%llu shrunk=%llu",
+               r->why && !strcmp(r->why, "ok") ? "cache shrunk" : "not shrunk, encoding anyway",
+               r->why ? r->why : "?", r->prev_applied, r->to, r->units, enc_bytes * mib,
+               r->slots0, r->slots1, r->ms_shrink, ms_encode, ok ? "ok" : "failed",
+               r->release_skipped ? "KEPT (DS4_QWEN_IOS_VISION_NO_RELEASE=1, known-bad)"
+                                  : r->released ? "released" : "release FAILED",
+               enc_mib, r->res_after == U ? -1.0 : r->res_after * mib, r->ms_release,
+               r->restored, r->restore_target, r->applied_end, r->ms_restore,
+               r->fp0, r->fp_shrunk, r->fp_encoded, enc_mib, r->fp_released,
+               (unsigned long long)g_vision_encodes, (unsigned long long)g_vision_shrunk);
+}
+
 /* The caller holds inference_mu across cache lookup and encoder execution. */
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
@@ -10370,9 +10599,31 @@ static bool server_encode_image(server *s, const server_image_input *input,
         server_log(DS4_LOG_KVCACHE, "ds4-server: vision embedding cache hit");
         return true;
     }
-    if (!ds4_engine_vision_encode_memory(s->engine, input->encoded,
-                                         input->encoded_len, out, err, errlen))
-        return false;
+    vision_cap_ops ops;
+    vision_resv r;
+    const bool od = s->vision_on_demand;
+    const uint64_t enc_bytes = od ? ds4_engine_qwen_ios_vision_bytes(s->engine) : 0;
+    if (od) {
+        const bool api = vision_cap_ops_real(&ops, s->engine);
+        if (api) (void)vision_reserve_begin(&ops, enc_bytes, &r);
+        else {
+            memset(&r, 0, sizeof(r));
+            r.prev_applied = UINT32_MAX;
+            r.why = "no cap API in this build";
+            r.restored = "no cap was set";
+        }
+        g_vision_encodes++;
+        if (r.capped) g_vision_shrunk++;
+    }
+    const double te0 = now_sec();
+    const bool ok = ds4_engine_vision_encode_memory(s->engine, input->encoded,
+                                                    input->encoded_len, out, err, errlen) != 0;
+    if (od) {
+        const double ms_encode = (now_sec() - te0) * 1e3;
+        vision_reserve_end(&ops, &r);   /* release + restore, also after a failed encode */
+        vision_resv_log(&r, enc_bytes, ms_encode, ok);
+    }
+    if (!ok) return false;
     /* Row width must match the encoder's allocation: the mmproj projection
      * dim is validated to equal the model's n_embd at load (Qwen3.8 is
      * 2560-wide, not 4096; a wrong width over-reads the source in put). */
@@ -16578,6 +16829,7 @@ typedef struct {
     int mixed_prefill_quantum;
     int helper_session_ctx;   /* qwen_ios: --helper-session N */
     bool helper_on_demand;    /* qwen_ios: --helper-on-demand */
+    bool vision_on_demand;    /* qwen_ios: --vision-on-demand */
     bool slot0_kv_disk_only;  /* qwen_ios: --slot0-kv-disk-only (batched) */
 } server_config;
 
@@ -16840,6 +17092,8 @@ static server_config parse_options(int argc, char **argv) {
             c.helper_session_ctx = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--helper-on-demand")) {
             c.helper_on_demand = true;
+        } else if (!strcmp(arg, "--vision-on-demand")) {
+            c.vision_on_demand = true;
         } else if (!strcmp(arg, "--slot0-kv-disk-only")) {
             c.slot0_kv_disk_only = true;
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
@@ -17069,6 +17323,15 @@ int main(int argc, char **argv) {
     }
     cfg.engine.qwen_ios_helper_ctx = cfg.helper_session_ctx;
     cfg.engine.qwen_ios_helper_on_demand = cfg.helper_session_ctx > 0 && cfg.helper_on_demand;
+    if (cfg.vision_on_demand) {
+        const char *why = NULL;
+        cfg.vision_on_demand = vision_on_demand_resolve(
+            true, cfg.engine.vision_path != NULL, cfg.batched_sessions > 0, vision_on_demand_env_off(),
+            cfg.engine.backend == DS4_BACKEND_METAL && cfg.engine.ssd_streaming, &why);
+        if (why) server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios vision on demand off: %s; "
+                            "the encoder stays in the plan", why);
+    }
+    cfg.engine.qwen_ios_vision_on_demand = cfg.vision_on_demand;
     ds4_engine *engine = NULL;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
         ds4_gpu_config gpu_cfg = {0};
@@ -17245,6 +17508,14 @@ int main(int argc, char **argv) {
                        s.helper_ctx, cfg.ctx_size, (now_sec() - th0) * 1e3, hb / 1048576.0, hx);
         }
     }
+
+    s.vision_on_demand = cfg.vision_on_demand && ds4_engine_qwen_ios_vision_on_demand(engine);
+    if (s.vision_on_demand)
+        server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios vision on demand: encoder %.0f MiB not in the plan; the "
+                   "expert cache is capped by it around each encode and its pages are released after",
+                   ds4_engine_qwen_ios_vision_bytes(engine) / 1048576.0);
+    else if (cfg.vision_on_demand)
+        server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios vision on demand off (the engine kept the encoder in the plan)");
 
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
@@ -18363,6 +18634,234 @@ static void test_qwen_ios_helper_end_idempotent(void) {
     g_app_server = saved;
     pthread_mutex_unlock(&g_app_mu);
     pthread_mutex_destroy(&s.inference_mu);
+}
+
+/* qwen_ios on-demand vision encoder.  A fake cap engine with the Metal
+ * semantics (ds4_metal.m: request slot, clamp to the hold at apply, the last
+ * other request "seen" during a hold, hold_retarget keeps it) drives the real
+ * begin / end.  Known-bad switches must fail these:
+ * DS4_QWEN_IOS_VISION_NO_SHRINK=1 (no cap at encode), _NO_RELEASE=1 (pages
+ * kept), DS4_QWEN_IOS_VISION_ON_DEMAND=0 (the encoder back in the plan). */
+#define FK_M UINT32_MAX
+static struct {
+    uint32_t applied, request, hold, seen, budget, floor, slots;
+    uint64_t slot_bytes;
+    int fail_apply, releases;
+    uint32_t hold_at_encode;
+} g_fk;
+
+static void fk_reset(uint32_t budget) {
+    memset(&g_fk, 0, sizeof(g_fk));
+    g_fk.applied = FK_M;
+    g_fk.budget = budget;
+    g_fk.floor = 480;
+    g_fk.slots = budget;
+    g_fk.slot_bytes = 1u << 20;   /* 1 MiB per expert unit */
+}
+/* the app (memory guard): ds4_gpu_qwen_ios_request_cache_cap */
+static void fk_app_request(uint32_t cap) {
+    const uint32_t req = cap ? cap : FK_M;
+    if (g_fk.hold && req != g_fk.hold) g_fk.seen = req;
+    g_fk.request = req;
+}
+static int fk_pending(void) { return g_fk.request != 0; }
+static int fk_apply(void) {
+    if (!g_fk.request) return 1;
+    if (g_fk.fail_apply > 0) { g_fk.fail_apply--; return 0; }   /* stays queued (backoff) */
+    uint32_t req = g_fk.request;
+    const uint32_t orig = req;
+    g_fk.request = 0;
+    if (g_fk.hold && (req == FK_M || req > g_fk.hold)) req = g_fk.hold;
+    if (g_fk.hold && orig != g_fk.hold) g_fk.seen = orig;
+    g_fk.applied = req;
+    g_fk.slots = req == FK_M ? g_fk.budget : (req < g_fk.budget ? req : g_fk.budget);
+    return 1;
+}
+static uint32_t fk_applied(void) { return g_fk.applied; }
+static uint32_t fk_budget(void) { return g_fk.budget; }
+static uint64_t fk_slot_bytes(void) { return g_fk.slot_bytes; }
+static uint32_t fk_slots(void) { return g_fk.slots; }
+static uint32_t fk_floor(void) { return g_fk.floor; }
+static int fk_if_idle(uint32_t cap) {
+    if (g_fk.request) return 0;
+    g_fk.request = cap ? cap : FK_M;
+    return 1;
+}
+static int fk_cancel(uint32_t cap) {
+    const uint32_t want = cap ? cap : FK_M;
+    if (g_fk.request != want) return 0;
+    g_fk.request = 0;
+    return 1;
+}
+static uint32_t fk_hold(uint32_t cap) { const uint32_t s0 = g_fk.seen; g_fk.seen = 0; g_fk.hold = cap; return s0; }
+static uint32_t fk_retarget(uint32_t cap, uint32_t *seen) {
+    const uint32_t p0 = g_fk.hold;
+    g_fk.hold = cap;
+    if (seen) *seen = g_fk.seen;
+    return p0;
+}
+static int fk_release(void *ctx, uint64_t *b, uint64_t *a) {
+    (void)ctx;
+    g_fk.releases++;
+    if (b) *b = 600ull << 20;
+    if (a) *a = 0;
+    return 1;
+}
+static const vision_cap_ops g_fk_ops = {
+    fk_pending, fk_apply, fk_applied, fk_budget, fk_slot_bytes, fk_slots, fk_floor,
+    fk_if_idle, fk_cancel, fk_hold, fk_retarget, fk_release, NULL, NULL,
+};
+/* the helper's begin / end as helper_on_demand_begin / _end do them */
+static void fk_helper_begin(uint32_t units) {
+    const uint32_t to = helper_cap_target(g_fk.applied, g_fk.budget, units, g_fk.floor);
+    (void)fk_hold(to);
+    TEST_ASSERT(fk_if_idle(to));
+    (void)fk_apply();
+    TEST_ASSERT(g_fk.applied == to);
+}
+static void fk_helper_end(uint32_t prev) {
+    const uint32_t seen = fk_hold(0);
+    (void)fk_if_idle(helper_restore_target(seen, prev) == FK_M ? 0u : helper_restore_target(seen, prev));
+    (void)fk_apply();
+}
+/* one encode: begin, "encode" (records what the encoder ran under), end */
+static bool fk_encode(vision_resv *r, void (*during)(void)) {
+    const bool capped = vision_reserve_begin(&g_fk_ops, 600ull << 20, r);
+    g_fk.hold_at_encode = g_fk.hold;
+    const uint32_t at_encode = g_fk.applied;
+    if (during) during();
+    vision_reserve_end(&g_fk_ops, r);
+    r->slots1 = at_encode;   /* reuse: the cap the encoder ran under */
+    return capped;
+}
+static void fk_app_lift(void) { fk_app_request(0); }
+static void fk_app_900(void) { fk_app_request(900); }
+
+static void test_qwen_ios_vision_on_demand(void) {
+    vision_resv r;
+    /* --- the plan: on demand leaves the encoder out (known-bad ON_DEMAND=0 puts it back) */
+    const char *why = NULL;
+    const bool od = vision_on_demand_resolve(true, true, false, vision_on_demand_env_off(), true, &why);
+    TEST_ASSERT(od && !why);
+    const uint64_t G = 1ull << 30, enc = 610ull << 20;
+    TEST_ASSERT(ds4_test_qwen4_ssd_fixed_bytes(2 * G, enc, G, G / 2, od) == 2 * G + G + G / 2 + 2 * G);
+    TEST_ASSERT(ds4_test_qwen4_ssd_fixed_bytes(2 * G, enc, G, G / 2, false) == 2 * G + enc + G + G / 2 + 2 * G);
+    TEST_ASSERT(!vision_on_demand_resolve(false, true, false, false, true, &why) && why);
+    TEST_ASSERT(!vision_on_demand_resolve(true, false, false, false, true, &why) && why);   /* no --vision */
+    TEST_ASSERT(!vision_on_demand_resolve(true, true, true, false, true, &why) && why);    /* batched */
+    TEST_ASSERT(!vision_on_demand_resolve(true, true, false, true, true, &why) && why);    /* env 0 */
+    TEST_ASSERT(!vision_on_demand_resolve(true, true, false, false, false, &why) && why);  /* not Metal SSD */
+
+    /* --- no helper (main-session look, iPhone): shrink applied before the
+     * encode, pages released, the cap from before restored */
+    fk_reset(2776);
+    TEST_ASSERT(fk_encode(&r, NULL));
+    TEST_ASSERT(r.slots1 == 2176);            /* the encoder ran under budget - 600 */
+    TEST_ASSERT(g_fk.hold_at_encode == 2176); /* a lift meanwhile would be clamped */
+    TEST_ASSERT(g_fk.releases == 1);
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0 && g_fk.request == 0 && g_fk.seen == 0);
+
+    /* an app lift during the encode is clamped, then wins at the end (no helper) */
+    fk_reset(2776);
+    TEST_ASSERT(fk_encode(&r, fk_app_lift));
+    TEST_ASSERT(r.slots1 == 2176 && g_fk.applied == FK_M && g_fk.hold == 0);
+    /* an app cap queued during the encode wins (memory warning) */
+    fk_reset(2776);
+    TEST_ASSERT(fk_encode(&r, fk_app_900));
+    TEST_ASSERT(g_fk.applied == 900 && g_fk.hold == 0 && !strcmp(r.restored, "the queued app request"));
+    /* an app cap already queued before: applied first, the shrink stacks on it, restored to it */
+    fk_reset(2776);
+    fk_app_request(1800);
+    TEST_ASSERT(fk_encode(&r, NULL));
+    TEST_ASSERT(r.slots1 == 1200 && g_fk.applied == 1800 && g_fk.hold == 0);
+
+    /* --- on the helper session: stacks on the helper's cap, puts the helper's
+     * hold back, and the helper still restores in its own order */
+    fk_reset(2776);
+    fk_helper_begin(585);
+    TEST_ASSERT(g_fk.applied == 2191 && g_fk.hold == 2191);
+    TEST_ASSERT(fk_encode(&r, NULL));
+    TEST_ASSERT(r.slots1 == 1591 && g_fk.hold_at_encode == 1591);
+    TEST_ASSERT(g_fk.applied == 2191 && g_fk.hold == 2191 && g_fk.releases == 1);
+    fk_helper_end(FK_M);
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0);
+    /* app lift during the encode on the helper: clamped to the helper's hold
+     * after the encode, lifted only when the helper ends */
+    fk_reset(2776);
+    fk_helper_begin(585);
+    TEST_ASSERT(fk_encode(&r, fk_app_lift));
+    TEST_ASSERT(r.slots1 == 1591 && g_fk.applied == 2191 && g_fk.hold == 2191 && g_fk.seen == FK_M);
+    fk_helper_end(FK_M);
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0);
+    /* a smaller app cap during the encode on the helper: applied at the end and kept after the helper */
+    fk_reset(2776);
+    fk_helper_begin(585);
+    TEST_ASSERT(fk_encode(&r, fk_app_900));
+    TEST_ASSERT(g_fk.applied == 900);
+    fk_helper_end(FK_M);
+    TEST_ASSERT(g_fk.applied == 900 && g_fk.hold == 0);
+    /* an app lift seen during the helper before the look: still restored by the helper */
+    fk_reset(2776);
+    fk_helper_begin(585);
+    fk_app_request(0);
+    (void)fk_apply();
+    TEST_ASSERT(g_fk.applied == 2191 && g_fk.seen == FK_M);
+    TEST_ASSERT(fk_encode(&r, NULL));
+    TEST_ASSERT(r.slots1 == 1591 && g_fk.applied == 2191 && g_fk.seen == FK_M);
+    fk_helper_end(FK_M);
+    TEST_ASSERT(g_fk.applied == FK_M);
+
+    /* --- fallbacks: encode anyway, nothing of ours left queued, hold as before, pages still released */
+    fk_reset(2776);
+    g_fk.fail_apply = 1;   /* our cap fails to apply */
+    TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "cap not applied"));
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.request == 0 && g_fk.hold == 0 && g_fk.releases == 1);
+    fk_reset(2776);
+    fk_helper_begin(585);
+    g_fk.fail_apply = 1;
+    TEST_ASSERT(!fk_encode(&r, NULL));
+    TEST_ASSERT(g_fk.applied == 2191 && g_fk.request == 0 && g_fk.hold == 2191);
+    fk_reset(2776);
+    fk_app_request(1800);
+    g_fk.fail_apply = 1;   /* the app's queued cap cannot be applied now: do not shrink, keep it queued */
+    TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "an app cap request is still pending"));
+    TEST_ASSERT(g_fk.request == 1800 && g_fk.hold == 0 && g_fk.releases == 1);
+    fk_reset(1000);        /* 1000 - 600 < the 480 floor */
+    TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "cache too small for the encoder"));
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0 && g_fk.releases == 1);
+}
+
+/* The release really drops a file mapping's resident pages (and they fault
+ * back with the same bytes).  CPU only, a temp file. */
+static void test_qwen_ios_vision_release_pages(void) {
+    char path[] = "/tmp/ds4-vision-release-XXXXXX";
+    const int fd = mkstemp(path);
+    TEST_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    const size_t n = 16u << 20;
+    char *buf = malloc(1u << 20);
+    TEST_ASSERT(buf != NULL);
+    for (int i = 0; buf && i < 16; i++) {
+        memset(buf, i + 1, 1u << 20);
+        TEST_ASSERT(write(fd, buf, 1u << 20) == (ssize_t)(1u << 20));
+    }
+    free(buf);
+    (void)fsync(fd);
+    void *m = mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
+    TEST_ASSERT(m != MAP_FAILED);
+    if (m != MAP_FAILED) {
+        volatile unsigned sum = 0;
+        for (size_t i = 0; i < n; i += 4096) sum += ((const unsigned char *)m)[i];
+        uint64_t before = 0, after = 0;
+        TEST_ASSERT(ds4_qwen_ios_release_file_pages(m, n, &before, &after) == 1);
+        TEST_ASSERT(before >= n / 2);           /* touched: resident */
+        TEST_ASSERT(after <= n / 16);           /* released */
+        TEST_ASSERT(((const unsigned char *)m)[n - 1] == 16 && ((const unsigned char *)m)[0] == 1);
+        TEST_ASSERT(ds4_qwen_ios_mapping_resident_bytes(m, n) > 0);   /* faulted back */
+        munmap(m, n);
+    }
+    close(fd);
+    unlink(path);
 }
 
 /* A tool-output-only continuation has no replayable history and no disk key, so
@@ -24837,6 +25336,8 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_helper_decisions();
     test_qwen_ios_helper_end_reason();
     test_qwen_ios_helper_end_idempotent();
+    test_qwen_ios_vision_on_demand();
+    test_qwen_ios_vision_release_pages();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_slot_probe_live_state_tiers();
