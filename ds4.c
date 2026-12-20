@@ -66946,12 +66946,6 @@ void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts) {
     if (e) e->qwen_ios_lent_experts = experts;
 }
 
-static double ds4_gpu_now_sec_for_log(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
-}
-
 /* qwen_ios on-demand vision encoder (see ds4.h). */
 bool ds4_engine_qwen_ios_vision_on_demand(const ds4_engine *e) {
     return e && e->vision_ready && e->qwen_ios_vision_on_demand;
@@ -67008,12 +67002,88 @@ int ds4_qwen_ios_release_file_pages(const void *map, uint64_t size, uint64_t *be
     return ok;
 }
 
+/* Measured (Mac): right after the encode, with the Metal views dropped,
+ * msync(MS_INVALIDATE) still leaves every page resident; a few tens of ms
+ * later the same call drops them all (the GPU side lets go asynchronously).
+ * So when pages remain, a detached thread retries; its attempts land 50, 150,
+ * 350, 750 and 1550 ms after the release (cumulative sleeps of 50..800 ms).
+ * At most one retry is live: every release, every use of the encoder
+ * (prefetch, the remap before an encode) and the engine's close bump the
+ * generation under the mutex, and the thread checks it under the same mutex
+ * before each msync, so it never drops pages that are being used again and
+ * never touches a dead mapping.  DS4_QWEN_IOS_VISION_NO_CANCEL=1 (known-bad
+ * for the tests): a use does not cancel a pending retry. */
+static pthread_mutex_t g_vision_retry_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_vision_retry_gen;
+static _Atomic uint64_t g_vision_retry_touches;   /* msync calls the retries made (tests) */
+typedef struct { const void *map; uint64_t size; uint64_t gen; double t0; } vision_retry_arg;
+
+static void *vision_release_retry_main(void *p) {
+    vision_retry_arg a = *(vision_retry_arg *)p;
+    free(p);
+    uint64_t res = UINT64_MAX;
+    int tries = 0;
+    bool cancelled = false;
+    for (unsigned ms = 50; ms <= 800; ms *= 2) {
+        usleep(ms * 1000u);
+        pthread_mutex_lock(&g_vision_retry_mu);
+        const bool live = g_vision_retry_gen == a.gen;
+        if (live) {
+            (void)msync((void *)a.map, (size_t)a.size, MS_SYNC | MS_INVALIDATE);
+            g_vision_retry_touches++;
+            res = ds4_qwen_ios_mapping_resident_bytes(a.map, a.size);
+            tries++;
+        }
+        pthread_mutex_unlock(&g_vision_retry_mu);
+        if (!live) { cancelled = true; break; }
+        if (res <= a.size / 16) break;
+    }
+    const bool stuck = !cancelled && tries && res != UINT64_MAX && res > a.size / 16;
+    if (tries && (stuck || getenv("DS4_QWEN_IOS_VISION_LOG")))
+        fprintf(stderr, "ds4: qwen_ios vision release retry: %d tr%s%s, encoder resident %.0f MiB, %.0f ms after the release%s\n",
+                tries, tries == 1 ? "y" : "ies", cancelled ? " (then cancelled: the encoder is in use again)" : "",
+                res == UINT64_MAX ? -1.0 : res / 1048576.0, (now_sec() - a.t0) * 1e3,
+                stuck ? " -- pages still resident" : "");
+    return NULL;
+}
+
+/* Cancel a pending retry (the encoder is about to be used, released again or
+ * unmapped).  Returns the new generation. */
+uint64_t ds4_qwen_ios_vision_retry_cancel(void) {
+    const char *nc = getenv("DS4_QWEN_IOS_VISION_NO_CANCEL");
+    pthread_mutex_lock(&g_vision_retry_mu);
+    if (!(nc && !strcmp(nc, "1"))) g_vision_retry_gen++;
+    const uint64_t g = g_vision_retry_gen;
+    pthread_mutex_unlock(&g_vision_retry_mu);
+    return g;
+}
+
+/* Start a retry for this mapping (it cancels any earlier one).  Returns 1 if
+ * the thread started.  Also used by the tests on a temp mapping. */
+int ds4_qwen_ios_vision_retry_start(const void *map, uint64_t size) {
+    vision_retry_arg *a = malloc(sizeof(*a));
+    if (!a) return 0;
+    pthread_mutex_lock(&g_vision_retry_mu);
+    *a = (vision_retry_arg){map, size, ++g_vision_retry_gen, now_sec()};
+    pthread_mutex_unlock(&g_vision_retry_mu);
+    pthread_t t;
+    if (pthread_create(&t, NULL, vision_release_retry_main, a) != 0) { free(a); return 0; }
+    pthread_detach(t);
+    return 1;
+}
+
+uint64_t ds4_qwen_ios_vision_retry_touches(void) {
+    return g_vision_retry_touches;
+}
+
 /* Ask the OS to read the encoder in ahead (MADV_WILLNEED) so the encode's
  * refault after a release is bulk readahead rather than page-by-page faults.
+ * Cancels a pending release retry first (it would drop the readahead).
  * Advisory: returns 1 if the call succeeded. */
 int ds4_engine_qwen_ios_vision_prefetch(ds4_engine *e) {
     const uint64_t n = ds4_engine_qwen_ios_vision_bytes(e);
     if (!n || n > (uint64_t)SIZE_MAX) return 0;
+    (void)ds4_qwen_ios_vision_retry_cancel();
     return madvise((void *)e->vision_model.map, (size_t)n, MADV_WILLNEED) == 0;
 }
 
@@ -67024,43 +67094,18 @@ uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e) {
 
 /* The encoder's whole mapping (Metal wraps it as no-copy views, so this is
  * the memory the GPU read; nothing else holds a copy).  Only between
- * forwards / encodes: the encoder's GPU work has completed. */
+ * forwards / encodes: the encoder's GPU work has completed.
+ * Note: the views are not in a Metal residency set only because the
+ * on-demand encoder requires --ssd-streaming (ds4_gpu_model_residency_request_views
+ * skips residency there); a residency set would keep the pages alive. */
 int ds4_gpu_qwen_ios_drop_map_views(const void *map) __attribute__((weak));
 
-/* Measured (Mac): right after the encode, with the Metal views dropped,
- * msync(MS_INVALIDATE) still leaves every page resident; ~1 s later the same
- * call drops them all (the GPU side lets go asynchronously).  So when pages
- * remain, a detached thread retries at 50, 100, 200, 400, 800 ms.  The engine
- * bumps the generation under the mutex before unmapping the encoder, and the
- * thread checks it under the same mutex, so it never touches a dead mapping. */
-static pthread_mutex_t g_vision_retry_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_vision_retry_gen;
-typedef struct { const void *map; uint64_t size; uint64_t gen; double t0; } vision_retry_arg;
-
-static void *vision_release_retry_main(void *p) {
-    vision_retry_arg a = *(vision_retry_arg *)p;
-    free(p);
-    uint64_t res = UINT64_MAX;
-    int tries = 0;
-    for (unsigned ms = 50; ms <= 800; ms *= 2) {
-        usleep(ms * 1000u);
-        pthread_mutex_lock(&g_vision_retry_mu);
-        const bool live = g_vision_retry_gen == a.gen;
-        if (live) {
-            (void)msync((void *)a.map, (size_t)a.size, MS_SYNC | MS_INVALIDATE);
-            res = ds4_qwen_ios_mapping_resident_bytes(a.map, a.size);
-            tries++;
-        }
-        pthread_mutex_unlock(&g_vision_retry_mu);
-        if (!live || res <= a.size / 16) break;
-    }
-    fprintf(stderr, "ds4: qwen_ios vision release retry: %d tr%s, encoder resident %.0f MiB, %.0f ms after the encode\n",
-            tries, tries == 1 ? "y" : "ies", res == UINT64_MAX ? -1.0 : res / 1048576.0,
-            (ds4_gpu_now_sec_for_log() - a.t0) * 1e3);
-    return NULL;
-}
-
+/* Returns 1 released (pages may still leave via the retry), 0 the madvise /
+ * msync calls failed, -1 the Metal views could not be dropped (a command batch
+ * was open or the GPU sync failed: the pages stay; the next release tries
+ * again). */
 int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t *after) {
+    (void)ds4_qwen_ios_vision_retry_cancel();   /* at most one retry: this release owns it */
     const uint64_t n = ds4_engine_qwen_ios_vision_bytes(e);
     if (!n) { if (before) *before = 0; if (after) *after = 0; return 0; }
     /* Metal's no-copy views keep the pages resident (Mac, measured): drop
@@ -67071,25 +67116,19 @@ int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t
     if (!(kv && !strcmp(kv, "1")) && ds4_gpu_qwen_ios_drop_map_views) {
         dropped = ds4_gpu_qwen_ios_drop_map_views(e->vision_model.map);
         if (dropped > 0) e->vision_map_ready = false;
+        if (dropped < 0) fprintf(stderr, "ds4: qwen_ios vision release: Metal views not dropped "
+                                         "(command batch open or GPU sync failed); pages stay until the next release\n");
     }
     const int ok = ds4_qwen_ios_release_file_pages(e->vision_model.map, n, before, after);
     /* DS4_QWEN_IOS_VISION_NO_RETRY=1: control, only the synchronous attempt */
     const char *nr = getenv("DS4_QWEN_IOS_VISION_NO_RETRY");
-    if (ok && after && *after != UINT64_MAX && *after > n / 16 && !(nr && !strcmp(nr, "1"))) {
-        vision_retry_arg *a = malloc(sizeof(*a));
-        pthread_t t;
-        if (a) {
-            pthread_mutex_lock(&g_vision_retry_mu);
-            *a = (vision_retry_arg){e->vision_model.map, n, ++g_vision_retry_gen, ds4_gpu_now_sec_for_log()};
-            pthread_mutex_unlock(&g_vision_retry_mu);
-            if (pthread_create(&t, NULL, vision_release_retry_main, a) == 0) pthread_detach(t);
-            else free(a);
-        }
-    }
+    if (ok && dropped >= 0 && after && *after != UINT64_MAX && *after > n / 16 && !(nr && !strcmp(nr, "1")))
+        (void)ds4_qwen_ios_vision_retry_start(e->vision_model.map, n);
     if (getenv("DS4_QWEN_IOS_VISION_LOG"))
         fprintf(stderr, "ds4: qwen_ios vision release: %d Metal view(s) dropped%s\n", dropped,
                 kv && !strcmp(kv, "1") ? " (DS4_QWEN_IOS_VISION_KEEP_VIEWS=1)" : "");
-    return ok && dropped >= 0;
+    if (dropped < 0) return -1;
+    return ok ? 1 : 0;
 }
 
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
@@ -78202,6 +78241,9 @@ static int ds4_engine_vision_encode_image(
         return 0;
     }
     memset(out, 0, sizeof(*out));
+    /* qwen_ios: the encoder is used again; a pending page-release retry must
+     * not drop its pages under the new views */
+    if (e->qwen_ios_vision_on_demand) (void)ds4_qwen_ios_vision_retry_cancel();
 #ifndef DS4_NO_GPU
     if (!e->metal_ready) {
         e->metal_ready = ds4_gpu_init() != 0;
@@ -78695,7 +78737,9 @@ void ds4_engine_close(ds4_engine *e) {
      * the mapping), so the address space really comes back. */
     if (e->mtp_model.map) model_close(&e->mtp_model);
     if (e->vision_model.map) {
-        pthread_mutex_lock(&g_vision_retry_mu);   /* a pending release retry stops here */
+        /* a pending release retry stops here (not ds4_qwen_ios_vision_retry_cancel:
+         * the NO_CANCEL test switch must never let it outlive the mapping) */
+        pthread_mutex_lock(&g_vision_retry_mu);
         g_vision_retry_gen++;
         pthread_mutex_unlock(&g_vision_retry_mu);
         model_close(&e->vision_model);

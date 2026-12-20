@@ -10400,16 +10400,23 @@ static void server_inference_unlock(server *s) {
  *          request slot and apply it NOW; check it is applied.  Anything else
  *          = fallback: withdraw our request, put the hold back, log, encode
  *          anyway (the encoder's pages are clean file pages the OS can drop).
- *   end:   give the encoder's pages back (MADV_DONTNEED + msync MS_INVALIDATE
- *          on its file mapping), then put the hold back (the helper's, or
+ *   end:   give the encoder's pages back (ds4_engine_qwen_ios_vision_release:
+ *          drop its Metal no-copy views, MADV_DONTNEED + msync(MS_SYNC |
+ *          MS_INVALIDATE); pages the GPU side still holds are dropped by a
+ *          background retry a few tens of ms later, cancelled as soon as the
+ *          encoder is used again), then put the hold back (the helper's, or
  *          none) and restore the cap in the helper's order: a request queued
  *          meanwhile wins; else the app's last request seen during the hold;
- *          else the cap from before the encode.
+ *          else the cap from before the encode.  A failed release keeps the
+ *          shrink.
  * Switches: DS4_QWEN_IOS_VISION_ON_DEMAND=0 keeps the encoder in the plan
  * (the permanent reservation; A/B); known-bad DS4_QWEN_IOS_VISION_NO_SHRINK=1
  * (encode at full cache: peak = cache + encoder) and
  * DS4_QWEN_IOS_VISION_NO_RELEASE=1 (the encoder's pages stay resident after
- * the cap is restored). */
+ * the cap is restored); controls in ds4.c: DS4_QWEN_IOS_VISION_KEEP_VIEWS=1
+ * (views kept: the pages cannot leave), DS4_QWEN_IOS_VISION_NO_RETRY=1 (only
+ * the synchronous release attempt), DS4_QWEN_IOS_VISION_NO_CANCEL=1 (a use
+ * does not cancel a pending retry; the --server test must fail). */
 static uint32_t helper_cap_target(uint32_t prev_applied, uint32_t budget, uint32_t units, uint32_t floor);
 static uint32_t helper_restore_target(uint32_t seen_during_hold, uint32_t prev_applied);
 
@@ -10468,6 +10475,7 @@ typedef struct {
     bool capped;          /* our cap is applied; end restores */
     bool released;        /* the release calls succeeded */
     bool release_skipped; /* known-bad NO_RELEASE */
+    int release_rc;       /* 1 ok, 0 madvise / msync failed, -1 Metal views busy */
     uint32_t prev_applied, to, prev_hold, units, slots0, slots1;
     uint32_t restore_target, applied_end;
     const char *why, *restored;
@@ -10539,7 +10547,10 @@ static void vision_reserve_end(const vision_cap_ops *o, vision_resv *r) {
         r->release_skipped = true;
         r->res_before = r->res_after = o->resident ? o->resident(o->ctx) : UINT64_MAX;
     }
-    else if (o->release) r->released = o->release(o->ctx, &r->res_before, &r->res_after) != 0;
+    else if (o->release) {
+        r->release_rc = o->release(o->ctx, &r->res_before, &r->res_after);
+        r->released = r->release_rc == 1;
+    }
     r->fp_released = vision_fp(o);
     r->ms_release = (now_sec() - t0) * 1e3;
     t0 = now_sec();
@@ -10642,7 +10653,8 @@ static void vision_resv_log(const vision_resv *r, uint64_t enc_bytes, double ms_
                r->why ? r->why : "?", r->prev_applied, r->to, r->units, enc_bytes * mib,
                r->slots0, r->slots1, r->ms_shrink, ms_encode, images, ok ? "ok" : "failed",
                r->release_skipped ? "KEPT (DS4_QWEN_IOS_VISION_NO_RELEASE=1, known-bad)"
-                                  : r->released ? "released" : "release FAILED",
+                                  : r->released ? "released"
+                                  : r->release_rc < 0 ? "release FAILED (Metal views busy)" : "release FAILED (madvise / msync)",
                enc_mib, r->res_after == U ? -1.0 : r->res_after * mib, r->ms_release,
                r->restored, r->restore_target, r->applied_end, r->ms_restore,
                r->fp0, r->fp_shrunk, r->fp_encoded, enc_mib, r->fp_released,
@@ -19035,6 +19047,58 @@ static void test_qwen_ios_vision_scope(void) {
     TEST_ASSERT(!off.begun && g_fk.releases == 1);
 }
 
+/* The page-release retry (ds4.c): a use of the encoder cancels it before its
+ * first tick, so pages read in again are not dropped; a second start leaves
+ * one live retry; a cancelled retry never touches the mapping (it can then be
+ * unmapped).  Known-bad DS4_QWEN_IOS_VISION_NO_CANCEL=1 must fail this. */
+static void test_qwen_ios_vision_retry(void) {
+    char path[] = "/tmp/ds4-vision-retry-XXXXXX";
+    const int fd = mkstemp(path);
+    TEST_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    const size_t n = 8u << 20;
+    char *buf = calloc(1, 1u << 20);
+    for (int i = 0; buf && i < 8; i++) TEST_ASSERT(write(fd, buf, 1u << 20) == (ssize_t)(1u << 20));
+    free(buf);
+    (void)fsync(fd);
+    void *m = mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
+    TEST_ASSERT(m != MAP_FAILED);
+    if (m != MAP_FAILED) {
+        volatile unsigned sum = 0;
+        for (size_t i = 0; i < n; i += 4096) sum += ((const unsigned char *)m)[i];
+        /* release left pages behind -> retry pending; the encoder is used
+         * again at once (prefetch / remap): the retry must not drop them */
+        const uint64_t t0 = ds4_qwen_ios_vision_retry_touches();
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_start(m, n) == 1);
+        (void)ds4_qwen_ios_vision_retry_cancel();
+        usleep(400 * 1000);
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_touches() == t0);
+        TEST_ASSERT(ds4_qwen_ios_mapping_resident_bytes(m, n) >= n / 2);
+        /* not cancelled: it drops them (the mechanism works on this mapping) */
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_start(m, n) == 1);
+        usleep(400 * 1000);
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_touches() > t0);
+        TEST_ASSERT(ds4_qwen_ios_mapping_resident_bytes(m, n) <= n / 16);
+        /* two starts: only the newer one is live (one touch, then done) */
+        for (size_t i = 0; i < n; i += 4096) sum += ((const unsigned char *)m)[i];
+        const uint64_t t1 = ds4_qwen_ios_vision_retry_touches();
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_start(m, n) == 1);
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_start(m, n) == 1);
+        usleep(400 * 1000);
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_touches() == t1 + 1);
+        /* cancelled, then unmapped: no tick may touch it afterwards */
+        for (size_t i = 0; i < n; i += 4096) sum += ((const unsigned char *)m)[i];
+        const uint64_t t2 = ds4_qwen_ios_vision_retry_touches();
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_start(m, n) == 1);
+        (void)ds4_qwen_ios_vision_retry_cancel();
+        munmap(m, n);
+        usleep(400 * 1000);
+        TEST_ASSERT(ds4_qwen_ios_vision_retry_touches() == t2);
+    }
+    close(fd);
+    unlink(path);
+}
+
 /* The release really drops a file mapping's resident pages (and they fault
  * back with the same bytes).  CPU only, a temp file. */
 static void test_qwen_ios_vision_release_pages(void) {
@@ -25543,6 +25607,7 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_vision_on_demand();
     test_qwen_ios_vision_scope();
     test_qwen_ios_vision_release_pages();
+    test_qwen_ios_vision_retry();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_slot_probe_live_state_tiers();

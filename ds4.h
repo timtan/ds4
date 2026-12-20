@@ -672,12 +672,18 @@ void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts);
 bool ds4_engine_qwen_ios_vision_on_demand(const ds4_engine *e);
 uint64_t ds4_engine_qwen_ios_vision_bytes(const ds4_engine *e);
 uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e);
+/* release returns 1 ok, 0 madvise / msync failed, -1 Metal views busy. */
 int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t *after);
 /* MADV_WILLNEED on the encoder mapping before an encode (advisory). */
 int ds4_engine_qwen_ios_vision_prefetch(ds4_engine *e);
 /* The same on any page-aligned read-only file mapping (tests use a temp file). */
 uint64_t ds4_qwen_ios_mapping_resident_bytes(const void *map, uint64_t size);
 int ds4_qwen_ios_release_file_pages(const void *map, uint64_t size, uint64_t *before, uint64_t *after);
+/* qwen_ios encoder page-release retry (see ds4.c): start on a mapping, cancel
+ * a pending one, and the msync calls retries made (tests). */
+int ds4_qwen_ios_vision_retry_start(const void *map, uint64_t size);
+uint64_t ds4_qwen_ios_vision_retry_cancel(void);
+uint64_t ds4_qwen_ios_vision_retry_touches(void);
 /* test hook: the Qwen SSD plan's fixed bytes (vision left out when on demand) */
 uint64_t ds4_test_qwen4_ssd_fixed_bytes(uint64_t statics, uint64_t vision, uint64_t graph,
                                         uint64_t staging, bool vision_on_demand);
