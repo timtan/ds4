@@ -10673,7 +10673,7 @@ static void vision_scope_begin(server *s, vision_scope *sc) {
         (void)vision_reserve_begin(&sc->ops, sc->enc_bytes, &sc->r);
         /* only after the cap is applied: the readahead then lands in the
          * memory the cache gave back */
-        if (sc->ops.prefetch) (void)sc->ops.prefetch(sc->ops.ctx);
+        if (sc->r.capped && sc->ops.prefetch) (void)sc->ops.prefetch(sc->ops.ctx);
     } else {
         memset(&sc->r, 0, sizeof(sc->r));
         sc->r.prev_applied = UINT32_MAX;
@@ -10781,6 +10781,22 @@ static bool worker_claim(void) {
     if (ok) g_worker_busy = 1;
     pthread_mutex_unlock(&g_app_mu);
     return ok;
+}
+
+/* DS4_QWEN_IOS_DEBUG_JOB_BOUNDARY=1: a single-worker job must have been
+ * claimed (g_worker_busy) before its first engine use. */
+static void debug_job_claimed(const char *where) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN_IOS_DEBUG_JOB_BOUNDARY"); on = e && !strcmp(e, "1"); }
+    if (!on) return;
+    pthread_mutex_lock(&g_app_mu);
+    const bool single = g_app_server && !g_app_server->batched_mode;
+    const int busy = g_worker_busy;
+    pthread_mutex_unlock(&g_app_mu);
+    if (single && !busy) {
+        fprintf(stderr, "ds4-server: DEBUG %s: a job reached the engine without worker_claim\n", where);
+        abort();
+    }
 }
 
 /* qwen_ios vision on demand: no job in flight and the engine not held by the
@@ -14146,10 +14162,20 @@ static void *decode_worker_main(void *arg) {
  * moves forward. */
 void ds4_gpu_qwen_ios_cache_counters(uint64_t *hits, uint64_t *misses) __attribute__((weak));
 
+static void debug_job_claimed(const char *where);
+
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
     const bool multimodal = j->req.image_count != 0;
+    /* The job's first engine use: everything a job does on the engine comes
+     * after this lock (decode then runs without it).  worker_claim set
+     * g_worker_busy before it.  The qwen_ios on-demand vision encoder relies
+     * on this gate: vision_reserve_begin checks "no job claimed" while holding
+     * inference_mu and applies / restores caps before unlocking, so a job
+     * claimed meanwhile waits here.  DS4_QWEN_IOS_DEBUG_JOB_BOUNDARY=1 checks
+     * the claim (a refactor that runs jobs without worker_claim breaks it). */
+    debug_job_claimed("generate_job_inner");
     pthread_mutex_lock(&s->inference_mu);
     const int old_pos = ds4_session_pos(slot->session);
     const int common = ds4_session_common_prefix(slot->session, &j->req.prompt);
@@ -18769,7 +18795,7 @@ static void test_qwen_ios_helper_end_idempotent(void) {
 static struct {
     uint32_t applied, request, hold, seen, budget, floor, slots;
     uint64_t slot_bytes;
-    int fail_apply, releases, busy, fail_release, backoff;
+    int fail_apply, releases, busy, fail_release, backoff, backoff_at_end;
     uint32_t hold_at_encode, applied_at_encode;
 } g_fk;
 
@@ -18855,7 +18881,7 @@ static bool fk_encode(vision_resv *r, void (*during)(void)) {
     g_fk.hold_at_encode = g_fk.hold;
     g_fk.applied_at_encode = g_fk.applied;
     if (during) during();
-    g_fk.backoff = 0;   /* the backoff deadline passed */
+    g_fk.backoff = g_fk.backoff_at_end;   /* normally the backoff deadline has passed */
     vision_reserve_end(&g_fk_ops, r);
     return capped;
 }
@@ -18957,6 +18983,23 @@ static void test_qwen_ios_vision_on_demand(void) {
     fk_app_request(0);      /* a later app lift is honoured (no hold left) */
     (void)fk_apply();
     TEST_ASSERT(g_fk.applied == FK_M);
+    fk_reset(2776);
+    g_fk.backoff_at_end = 1;   /* the restore's apply backs off: it stays queued for the worker */
+    TEST_ASSERT(fk_encode(&r, NULL));
+    TEST_ASSERT(g_fk.applied == 2176 && g_fk.request == FK_M && g_fk.hold == 0);
+    g_fk.backoff = 0;          /* the worker's idle / layer-0 apply later */
+    (void)fk_apply();
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.request == 0);
+    fk_reset(2776);
+    fk_helper_begin(585);
+    g_fk.backoff_at_end = 1;   /* same on the helper: queued, then clamped to the helper's hold */
+    TEST_ASSERT(fk_encode(&r, NULL));
+    TEST_ASSERT(g_fk.applied == 1591 && g_fk.request == 2191 && g_fk.hold == 2191);
+    g_fk.backoff = 0;
+    (void)fk_apply();
+    TEST_ASSERT(g_fk.applied == 2191);
+    fk_helper_end(FK_M);
+    TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0);
     fk_reset(2776);
     g_fk.busy = 1;         /* a job is decoding (without inference_mu): never touch the cap */
     TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "a job is running"));
