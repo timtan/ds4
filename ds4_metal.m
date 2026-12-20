@@ -57568,8 +57568,24 @@ static bool qwen4_vis_t(qwen4_bind *b, const ds4_gpu_tensor *t, uint64_t n, cons
     return qwen4_bind_tensor(b, t, n * sizeof(float), what);
 }
 
+static int qwen4_vision_encode_impl(float *out, const float *patches, const float *pos_embed, uint32_t n_patches,
+                                    uint32_t grid_w, const void *map, uint64_t size, const ds4_qwen4_vision_weights *w);
+
+/* qwen_ios: in its own autorelease pool, so the command buffers (and through
+ * them the encoder's no-copy views) are released when the encode returns,
+ * not when the calling (request) thread's pool drains: measured, until then
+ * msync(MS_INVALIDATE) cannot drop the encoder's pages. */
 int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *pos_embed, uint32_t n_patches,
                                 uint32_t grid_w, const void *map, uint64_t size, const ds4_qwen4_vision_weights *w) {
+    int rc;
+    @autoreleasepool {
+        rc = qwen4_vision_encode_impl(out, patches, pos_embed, n_patches, grid_w, map, size, w);
+    }
+    return rc;
+}
+
+static int qwen4_vision_encode_impl(float *out, const float *patches, const float *pos_embed, uint32_t n_patches,
+                                    uint32_t grid_w, const void *map, uint64_t size, const ds4_qwen4_vision_weights *w) {
     if (!out || !patches || !pos_embed || !map || !w) return 0;
     const uint32_t E = w->n_embd, FF = w->n_ff, H = w->n_head, D = H ? E / H : 0, P = w->n_patch, M = w->n_merge;
     const uint32_t in_patch = 3u * P * P, mm = M * M, ME = E * mm, O = w->n_out;

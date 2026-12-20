@@ -66946,6 +66946,12 @@ void ds4_engine_qwen_ios_lend_experts(ds4_engine *e, uint32_t experts) {
     if (e) e->qwen_ios_lent_experts = experts;
 }
 
+static double ds4_gpu_now_sec_for_log(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
 /* qwen_ios on-demand vision encoder (see ds4.h). */
 bool ds4_engine_qwen_ios_vision_on_demand(const ds4_engine *e) {
     return e && e->vision_ready && e->qwen_ios_vision_on_demand;
@@ -67021,6 +67027,39 @@ uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e) {
  * forwards / encodes: the encoder's GPU work has completed. */
 int ds4_gpu_qwen_ios_drop_map_views(const void *map) __attribute__((weak));
 
+/* Measured (Mac): right after the encode, with the Metal views dropped,
+ * msync(MS_INVALIDATE) still leaves every page resident; ~1 s later the same
+ * call drops them all (the GPU side lets go asynchronously).  So when pages
+ * remain, a detached thread retries at 50, 100, 200, 400, 800 ms.  The engine
+ * bumps the generation under the mutex before unmapping the encoder, and the
+ * thread checks it under the same mutex, so it never touches a dead mapping. */
+static pthread_mutex_t g_vision_retry_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_vision_retry_gen;
+typedef struct { const void *map; uint64_t size; uint64_t gen; double t0; } vision_retry_arg;
+
+static void *vision_release_retry_main(void *p) {
+    vision_retry_arg a = *(vision_retry_arg *)p;
+    free(p);
+    uint64_t res = UINT64_MAX;
+    int tries = 0;
+    for (unsigned ms = 50; ms <= 800; ms *= 2) {
+        usleep(ms * 1000u);
+        pthread_mutex_lock(&g_vision_retry_mu);
+        const bool live = g_vision_retry_gen == a.gen;
+        if (live) {
+            (void)msync((void *)a.map, (size_t)a.size, MS_SYNC | MS_INVALIDATE);
+            res = ds4_qwen_ios_mapping_resident_bytes(a.map, a.size);
+            tries++;
+        }
+        pthread_mutex_unlock(&g_vision_retry_mu);
+        if (!live || res <= a.size / 16) break;
+    }
+    fprintf(stderr, "ds4: qwen_ios vision release retry: %d tr%s, encoder resident %.0f MiB, %.0f ms after the encode\n",
+            tries, tries == 1 ? "y" : "ies", res == UINT64_MAX ? -1.0 : res / 1048576.0,
+            (ds4_gpu_now_sec_for_log() - a.t0) * 1e3);
+    return NULL;
+}
+
 int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t *after) {
     const uint64_t n = ds4_engine_qwen_ios_vision_bytes(e);
     if (!n) { if (before) *before = 0; if (after) *after = 0; return 0; }
@@ -67034,6 +67073,19 @@ int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t
         if (dropped > 0) e->vision_map_ready = false;
     }
     const int ok = ds4_qwen_ios_release_file_pages(e->vision_model.map, n, before, after);
+    /* DS4_QWEN_IOS_VISION_NO_RETRY=1: control, only the synchronous attempt */
+    const char *nr = getenv("DS4_QWEN_IOS_VISION_NO_RETRY");
+    if (ok && after && *after != UINT64_MAX && *after > n / 16 && !(nr && !strcmp(nr, "1"))) {
+        vision_retry_arg *a = malloc(sizeof(*a));
+        pthread_t t;
+        if (a) {
+            pthread_mutex_lock(&g_vision_retry_mu);
+            *a = (vision_retry_arg){e->vision_model.map, n, ++g_vision_retry_gen, ds4_gpu_now_sec_for_log()};
+            pthread_mutex_unlock(&g_vision_retry_mu);
+            if (pthread_create(&t, NULL, vision_release_retry_main, a) == 0) pthread_detach(t);
+            else free(a);
+        }
+    }
     if (getenv("DS4_QWEN_IOS_VISION_LOG"))
         fprintf(stderr, "ds4: qwen_ios vision release: %d Metal view(s) dropped%s\n", dropped,
                 kv && !strcmp(kv, "1") ? " (DS4_QWEN_IOS_VISION_KEEP_VIEWS=1)" : "");
@@ -78642,7 +78694,12 @@ void ds4_engine_close(ds4_engine *e) {
     /* qwen_ios: after the GPU side is gone (no no-copy MTLBuffer still wraps
      * the mapping), so the address space really comes back. */
     if (e->mtp_model.map) model_close(&e->mtp_model);
-    if (e->vision_model.map) model_close(&e->vision_model);
+    if (e->vision_model.map) {
+        pthread_mutex_lock(&g_vision_retry_mu);   /* a pending release retry stops here */
+        g_vision_retry_gen++;
+        pthread_mutex_unlock(&g_vision_retry_mu);
+        model_close(&e->vision_model);
+    }
     model_close(&e->model);
     ds4_ssd_memory_lock_release(&e->simulated_memory);
     ds4_release_instance_lock();
