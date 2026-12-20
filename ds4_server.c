@@ -716,9 +716,12 @@ static void server_inference_lock(server *s);
 static void server_inference_unlock(server *s);
 static void vision_wait_worker_idle(double max_s);
 static bool server_vision_on_demand(const server *s);
+typedef struct vision_scope vision_scope;
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
-                                char *err, size_t errlen);
+                                char *err, size_t errlen, vision_scope *sc);
+static void vision_scope_end(vision_scope *sc);
+static vision_scope *vision_scope_new(void);
 
 typedef struct {
     char *id;
@@ -3883,14 +3886,17 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
      * while the worker may still be finishing that job: wait a little (not
      * holding the engine) */
     if (server_vision_on_demand(s)) vision_wait_worker_idle(1.0);
+    vision_scope *sc = vision_scope_new();
     server_inference_lock(s);
     for (size_t i = 0; i < count; i++) {
-        if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
+        if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen, sc)) {
             ok = false;
             break;
         }
     }
+    vision_scope_end(sc);   /* one release + restore for all the images */
     server_inference_unlock(s);
+    free(sc);
     if (!ok) goto done;
 
     r->images = xmalloc(count * sizeof(r->images[0]));
@@ -10617,36 +10623,65 @@ static void vision_resv_log(const vision_resv *r, uint64_t enc_bytes, double ms_
 }
 
 /* The caller holds inference_mu across cache lookup and encoder execution. */
+/* One reservation for all the encodes of a request (begun at the first
+ * embedding-cache miss, ended after the last image). */
+struct vision_scope {
+    bool begun;
+    vision_cap_ops ops;
+    vision_resv r;
+    uint64_t enc_bytes;
+    double ms_encode;
+    int encodes;
+    bool ok;
+};
+
+static void vision_scope_begin(server *s, vision_scope *sc) {
+    sc->begun = true;
+    sc->ok = true;
+    sc->enc_bytes = ds4_engine_qwen_ios_vision_bytes(s->engine);
+    if (vision_cap_ops_real(&sc->ops, s->engine)) (void)vision_reserve_begin(&sc->ops, sc->enc_bytes, &sc->r);
+    else {
+        memset(&sc->r, 0, sizeof(sc->r));
+        sc->r.prev_applied = UINT32_MAX;
+        sc->r.why = "no cap API in this build";
+        sc->r.restored = "no cap was set";
+    }
+    g_vision_encodes++;
+    if (sc->r.capped) g_vision_shrunk++;
+}
+
+static vision_scope *vision_scope_new(void) {
+    vision_scope *sc = xmalloc(sizeof(*sc));
+    memset(sc, 0, sizeof(*sc));
+    return sc;
+}
+
+/* Release + restore (also after a failed encode); the caller still holds
+ * inference_mu. */
+static void vision_scope_end(vision_scope *sc) {
+    if (!sc || !sc->begun) return;
+    vision_reserve_end(&sc->ops, &sc->r);
+    vision_resv_log(&sc->r, sc->enc_bytes, sc->ms_encode, sc->ok);
+    sc->begun = false;
+}
+
+/* The caller holds inference_mu across cache lookup and encoder execution;
+ * sc (may be NULL) carries the on-demand reservation across the request. */
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
-                                char *err, size_t errlen) {
+                                char *err, size_t errlen, vision_scope *sc) {
     if (server_image_cache_get(&s->image_cache, input, out)) {
         server_log(DS4_LOG_KVCACHE, "ds4-server: vision embedding cache hit");
         return true;
     }
-    vision_cap_ops ops;
-    vision_resv r;
-    const bool od = s->vision_on_demand;
-    const uint64_t enc_bytes = od ? ds4_engine_qwen_ios_vision_bytes(s->engine) : 0;
-    if (od) {
-        const bool api = vision_cap_ops_real(&ops, s->engine);
-        if (api) (void)vision_reserve_begin(&ops, enc_bytes, &r);
-        else {
-            memset(&r, 0, sizeof(r));
-            r.prev_applied = UINT32_MAX;
-            r.why = "no cap API in this build";
-            r.restored = "no cap was set";
-        }
-        g_vision_encodes++;
-        if (r.capped) g_vision_shrunk++;
-    }
+    if (s->vision_on_demand && sc && !sc->begun) vision_scope_begin(s, sc);
     const double te0 = now_sec();
     const bool ok = ds4_engine_vision_encode_memory(s->engine, input->encoded,
                                                     input->encoded_len, out, err, errlen) != 0;
-    if (od) {
-        const double ms_encode = (now_sec() - te0) * 1e3;
-        vision_reserve_end(&ops, &r);   /* release + restore, also after a failed encode */
-        vision_resv_log(&r, enc_bytes, ms_encode, ok);
+    if (sc && sc->begun) {
+        sc->ms_encode += (now_sec() - te0) * 1e3;
+        sc->encodes++;
+        if (!ok) sc->ok = false;
     }
     if (!ok) return false;
     /* Row width must match the encoder's allocation: the mmproj projection
