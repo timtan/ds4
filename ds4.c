@@ -61851,8 +61851,10 @@ static bool qwen4_kvp_dispatch_rows(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu
                                                     g->sel_stride, scale) != 0
                 :
 #else
-        /* KV paging (E4) is Metal-only: g->kv_pool stays 0 elsewhere, so this
-         * path is never reached there; refuse the matrix variant if it is. */
+        /* KV paging (E4) is Metal-only: g->kv_pool is only assigned under
+         * DS4_HAS_QWEN4_METAL, so this path is never reached elsewhere; refuse
+         * the matrix variant loudly if it ever is. */
+        if (mm) fprintf(stderr, "ds4: Qwen4 KV-paging matrix attention is Metal-only\n");
         ok = !mm &&
 #endif
                   ds4_gpu_qwen4_attn_decode_tensor(ov, qv, gv, g->layer_k_cache[il], g->layer_v_cache[il], sv, nv,

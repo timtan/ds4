@@ -1897,9 +1897,9 @@ static const struct {
     {"iq2_xs-sign", 17, 3, 0xfe}, {"iq2_xs-grid", 17, 2, 0xff},
     {"iq2_s-sign", 22, 34, 0xff}, {"iq2_s-qh", 22, 66, 0xff},
     {"iq3_s-scale", 21, 106, 0x0f}, {"iq3_s-qh", 21, 66, 0xff},
-    /* qwen_ios CUDA parity: IQ3_XXS (98-byte blocks) d mantissa, one grid
+    /* qwen_ios CUDA parity: IQ3_XXS (98-byte blocks) d exponent LSB, one grid
      * index, the first 7 sign bits and the 4-bit scale of sub-block 0 */
-    {"iq3_xxs-d", 18, 0, 0x08}, {"iq3_xxs-grid", 18, 2, 0xff},
+    {"iq3_xxs-d", 18, 1, 0x04}, {"iq3_xxs-grid", 18, 2, 0xff},
     {"iq3_xxs-sign", 18, 66, 0x7f}, {"iq3_xxs-scale", 18, 69, 0xf0},
 };
 static int iq_fault = -1;
@@ -4848,8 +4848,9 @@ int main(void) {
     }
     if (getenv("DS4_TEST_QWEN4_IQ3_ONLY") && getenv("DS4_TEST_QWEN4_IQ3_CORRUPT")) {
         /* Known-bad per field and role: corrupt one field of expert 0's first
-         * block after the reference shadow is taken; the decode rows and the
-         * tiled path must both notice (exit 1).  Escaping = exit 2.  Gate/up
+         * block after the reference shadow is taken; the run must fail (exit
+         * 1) — whichever of the decode-row (2e-5) or tiled (3e-3) checks trips
+         * first.  Escaping = exit 2.  Gate/up
          * faults sit beside Q4_K down (h2l24), down faults beside IQ2_XXS. */
         const char *bad = getenv("DS4_TEST_QWEN4_IQ3_CORRUPT");
         const char *te = getenv("DS4_TEST_QWEN4_IQ3_CORRUPT_T");
@@ -4875,6 +4876,16 @@ int main(void) {
         /* qwen_ios patch: IQ3_XXS routed experts (Qwen4-35B-A3B shape E=2048 F=512),
          * as down beside IQ2_XXS gate/up and as gate/up beside Q2_K / IQ3_XXS down;
          * decode rows (T=1,2,3) and the prefill tiles (T=37,100) */
+#ifndef __APPLE__
+        {   /* the device grid equals the CPU table (llama.cpp iq3xxs_grid) */
+            extern int ds4_gpu_qwen4_test_iq3_grid(uint32_t out[256]);
+            uint32_t g[256];
+            require_ok(ds4_gpu_qwen4_test_iq3_grid(g), "IQ3 device grid read");
+            for (int i = 0; i < 256; i++)
+                if (g[i] != ds4_iq3xxs_grid[i]) { fprintf(stderr, "IQ3 grid entry %d differs\n", i); exit(1); }
+            puts("  IQ3_XXS device grid == ds4_iq3xxs_grid (256 entries)");
+        }
+#endif
         const uint32_t Ts[] = {1u, 2u, 3u, 37u, 100u};
         for (uint32_t i = 0; i < 5u; i++) {
             test_moe_types(&arena, 16, 8, 2048, 512, Ts[i], 16u, 18u);

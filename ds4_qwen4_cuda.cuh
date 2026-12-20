@@ -335,14 +335,18 @@ static int launched(void) { return cuda_ok(cudaGetLastError(), "Qwen kernel"); }
  * device IQ3_XXS grid (N in 1..128) once, before the first IQ3 dispatch.
  * Unset: nothing is touched. */
 static int iq3_test_grid(unsigned type) {
-    static int done = 0;
-    if (type != 18 || done) return 1;
-    done = 1;
+    /* Exactly one caller swaps (CAS): the swap is its own inverse, so a second
+     * one would silently restore the grid and let the known-bad pass. */
+    static std::atomic<int> done{0};
+    if (type != 18 || done.load(std::memory_order_acquire)) return 1;
+    int expected = 0;
+    if (!done.compare_exchange_strong(expected, 1)) return 1;
     const char *e = getenv("DS4_TEST_CUDA_IQ3_BAD_GRID");
     const long n = e ? strtol(e, NULL, 10) : 0;
     if (n <= 0) return 1;
     uint32_t grid[256];
-    if (!cuda_ok(cudaMemcpyFromSymbol(grid, cuda_iq3xxs_grid, sizeof(grid)), "IQ3 grid read")) return 0;
+    if (!cuda_ok(cudaDeviceSynchronize(), "IQ3 grid sync") ||
+        !cuda_ok(cudaMemcpyFromSymbol(grid, cuda_iq3xxs_grid, sizeof(grid)), "IQ3 grid read")) return 0;
     for (long i = 0; i < (n > 128 ? 128 : n); i++) {
         const uint32_t t = grid[2 * i]; grid[2 * i] = grid[2 * i + 1]; grid[2 * i + 1] = t;
     }
@@ -436,7 +440,8 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
          * grid indices (two 4-value entries per 8-value group), then per 32
          * values one u32 (4 x 7 sign bits + 4-bit scale; 2-byte aligned).
          * llama.cpp dequantize_row_iq3_xxs; same products as Metal's
-         * qwen4_iq_group8 and the CPU reference. */
+         * qwen4_iq_group8 and the CPU reference.  Needs an even row base
+         * (98-byte blocks, GGUF 32-byte tensor alignment). */
         const uint8_t *b = (const uint8_t *)row + (i / 256) * 98;
         const unsigned j = i % 256, ib32 = j / 32, l = j % 32 / 8, k = j % 8;
         const uint16_t *ss = (const uint16_t *)(b + 66 + 4 * ib32);
@@ -2185,6 +2190,11 @@ extern "C" int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *dst,
     hc_rows<<<dim3((E + 255) / 256, T), 256, 0, cuda_decode_stream()>>>(
         (float *)dst->ptr, (const float *)up->ptr, (const float *)xn->ptr, E, hc);
     return launched();
+}
+
+/* Test only: the device IQ3_XXS grid, for a direct compare with the CPU table. */
+extern "C" int ds4_gpu_qwen4_test_iq3_grid(uint32_t out[256]) {
+    return cuda_ok(cudaMemcpyFromSymbol(out, cuda_iq3xxs_grid, 256 * sizeof(uint32_t)), "IQ3 grid test read");
 }
 
 extern "C" void ds4_gpu_qwen4_set_rope(const float *freq, uint32_t n, float scale) {
