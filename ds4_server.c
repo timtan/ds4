@@ -17881,6 +17881,8 @@ static void test_assert(bool cond, const char *file, int line, const char *expr)
 
 #define TEST_ASSERT(expr) test_assert((expr), __FILE__, __LINE__, #expr)
 
+static char *read_socket_text(int fd);
+
 static void test_server_bind_slot(server *s, server_slot *slot) {
     memset(slot, 0, sizeof(*slot));
     slot->srv = s;
@@ -18820,14 +18822,14 @@ static void test_qwen_ios_helper_end_idempotent(void) {
     pthread_mutex_destroy(&s.inference_mu);
 }
 
-static char *read_socket_text(int fd);
-
 /* qwen_ios dual2: a helper job dequeued just before the app went to the
  * background (worker_claim saw the foreground) is answered 503 "app in
- * background" by helper_job_slot (the worker's path) instead of beginning a
- * helper or running on main; a live helper, or a main job, keeps its slot.
- * Known-bad: DS4_QWEN_IOS_HELPER_BG_NO_REFUSE=1 (no refusal: the begin falls
- * back to main here, as DS4_QWEN_IOS_HELPER_NO_CAP=1 is set) fails this. */
+ * background" by helper_job_slot instead of beginning a helper or running on
+ * main; a live helper, or a main job, keeps its slot; in the foreground a
+ * helper job with no live helper begins one (here it falls back to main:
+ * DS4_QWEN_IOS_HELPER_NO_CAP=1 keeps the begin off the engine).  This tests
+ * helper_job_slot only, not worker_main's `if (!slot) continue;` after it.
+ * Known-bad: DS4_QWEN_IOS_HELPER_BG_NO_REFUSE=1 (no refusal) fails this. */
 static void test_qwen_ios_helper_background_503(void) {
     server s = {0};
     server_slot main_slot = {0}, helper = {0};
@@ -18840,42 +18842,61 @@ static void test_qwen_ios_helper_background_503(void) {
     const char *nocap0 = getenv("DS4_QWEN_IOS_HELPER_NO_CAP");
     char *nocap_saved = nocap0 ? strdup(nocap0) : NULL;
     setenv("DS4_QWEN_IOS_HELPER_NO_CAP", "1", 1);   /* a begin here never reaches the engine */
-    g_helper_live_flag = 0;
+    const int app_state0 = g_app_state, live0 = g_helper_live_flag;
+    pthread_mutex_lock(&g_app_mu);
+    const int busy0 = g_worker_busy;
+    pthread_mutex_unlock(&g_app_mu);
 
-    for (int c = 0; c < 4; c++) {
-        /* 0: background, no live helper, helper job -> 503
+    for (int c = 0; c < 5; c++) {
+        /* 0: background, no live helper, helper job -> 503, no begin attempted
          * 1: background, live helper -> keeps the helper slot
          * 2: background, main job -> keeps main (not a helper job)
-         * 3: foreground, live helper -> keeps the helper slot */
+         * 3: foreground, live helper -> keeps the helper slot
+         * 4: foreground, no live helper, helper job -> begin (fails) -> main */
         const bool bg = c < 3, live = c == 1 || c == 3, on_demand = c != 2;
         server_slot *in = on_demand ? &helper : &main_slot;
         job j = {0};
         pthread_mutex_init(&j.mu, NULL);
         pthread_cond_init(&j.cv, NULL);
-        int sv[2];
+        int sv[2] = {-1, -1};
         TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-        if (sv[0] < 0 || sv[1] < 0) break;
+        if (sv[0] < 0 || sv[1] < 0) {
+            pthread_cond_destroy(&j.cv);
+            pthread_mutex_destroy(&j.mu);
+            continue;
+        }
         j.fd = sv[0];
         g_app_state = bg ? 2 : 0;
         g_helper_live_flag = live ? 1 : 0;
         pthread_mutex_lock(&g_app_mu);
         g_worker_busy = 1;   /* claimed by dequeue */
         pthread_mutex_unlock(&g_app_mu);
+        const uint64_t fallbacks0 = g_helper_fallbacks, runs0 = g_helper_runs;
         server_slot *out = helper_job_slot(&s, &j, in, on_demand);
         shutdown(sv[0], SHUT_WR);
         char *text = read_socket_text(sv[1]);
+        pthread_mutex_lock(&g_app_mu);
+        const int busy = g_worker_busy;
+        pthread_mutex_unlock(&g_app_mu);
         if (c == 0) {
             TEST_ASSERT(out == NULL);
             TEST_ASSERT(text && strstr(text, "HTTP/1.1 503") != NULL);
             TEST_ASSERT(text && strstr(text, "{\"error\":{\"message\":\"app in background\"") != NULL);
             TEST_ASSERT(j.done);
-            TEST_ASSERT(g_worker_busy == 0);   /* the engine is released */
-            TEST_ASSERT(!helper_live(&s));     /* no helper began */
+            TEST_ASSERT(busy == 0);   /* the engine is released */
+            TEST_ASSERT(g_helper_fallbacks == fallbacks0 && g_helper_runs == runs0);   /* no begin attempted */
+        } else if (c == 4) {
+            TEST_ASSERT(out == &s.slots[0]);   /* fallback to main */
+            TEST_ASSERT(g_helper_fallbacks == fallbacks0 + 1);   /* the begin was attempted */
+            TEST_ASSERT(text && text[0] == '\0');
+            TEST_ASSERT(!j.done);
+            TEST_ASSERT(busy == 1);
         } else {
             TEST_ASSERT(out == in);
             TEST_ASSERT(text && text[0] == '\0');   /* nothing answered */
             TEST_ASSERT(!j.done);
-            TEST_ASSERT(g_worker_busy == 1);
+            TEST_ASSERT(busy == 1);
+            TEST_ASSERT(g_helper_fallbacks == fallbacks0 && g_helper_runs == runs0);
         }
         free(text);
         close(sv[0]);
@@ -18884,10 +18905,10 @@ static void test_qwen_ios_helper_background_503(void) {
         pthread_mutex_destroy(&j.mu);
     }
 
-    g_app_state = 0;
-    g_helper_live_flag = 0;
+    g_app_state = app_state0;
+    g_helper_live_flag = live0;
     pthread_mutex_lock(&g_app_mu);
-    g_worker_busy = 0;
+    g_worker_busy = busy0;
     pthread_mutex_unlock(&g_app_mu);
     if (nocap_saved) { setenv("DS4_QWEN_IOS_HELPER_NO_CAP", nocap_saved, 1); free(nocap_saved); }
     else unsetenv("DS4_QWEN_IOS_HELPER_NO_CAP");
