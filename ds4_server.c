@@ -10536,10 +10536,17 @@ static void vision_reserve_end(const vision_cap_ops *o, vision_resv *r) {
     t0 = now_sec();
     if (r->capped) {
         const uint32_t seen = vision_hold_end(o, r);
-        r->restore_target = helper_restore_target(seen, r->prev_applied);
+        /* the release failed (not the known-bad skip): the encoder may still be
+         * resident, so keep its shrink (or a smaller app cap) instead of
+         * growing the cache back over the plan; a later app request lifts it */
+        const bool keep = o->release && !r->release_skipped && !r->released;
+        r->restore_target = keep ? (seen && seen != UINT32_MAX && seen < r->to ? seen : r->to)
+                                 : helper_restore_target(seen, r->prev_applied);
         /* CAS into an empty slot: a request queued meanwhile wins */
         if (!o->request_if_idle(r->restore_target == UINT32_MAX ? 0u : r->restore_target))
             r->restored = "the queued app request";
+        else if (keep)
+            r->restored = "kept the encoder's shrink (page release failed)";
         else
             r->restored = seen ? "the app's request seen during the hold" : "the cap from before";
         (void)o->apply_pending();   /* a failure stays queued and is retried */
@@ -18730,7 +18737,7 @@ static void test_qwen_ios_helper_end_idempotent(void) {
 static struct {
     uint32_t applied, request, hold, seen, budget, floor, slots;
     uint64_t slot_bytes;
-    int fail_apply, releases, busy;
+    int fail_apply, releases, busy, fail_release;
     uint32_t hold_at_encode;
 } g_fk;
 
@@ -18789,8 +18796,8 @@ static int fk_release(void *ctx, uint64_t *b, uint64_t *a) {
     (void)ctx;
     g_fk.releases++;
     if (b) *b = 600ull << 20;
-    if (a) *a = 0;
-    return 1;
+    if (a) *a = g_fk.fail_release ? 600ull << 20 : 0;
+    return g_fk.fail_release ? 0 : 1;
 }
 static const vision_cap_ops g_fk_ops = {
     fk_pending, fk_apply, fk_applied, fk_budget, fk_slot_bytes, fk_slots, fk_floor,
@@ -18911,6 +18918,13 @@ static void test_qwen_ios_vision_on_demand(void) {
     g_fk.fail_apply = 1;   /* the app's queued cap cannot be applied now: do not shrink, keep it queued */
     TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "an app cap request is still pending"));
     TEST_ASSERT(g_fk.request == 1800 && g_fk.hold == 0 && g_fk.releases == 1);
+    fk_reset(2776);
+    g_fk.fail_release = 1;  /* the release failed: keep the shrink, do not grow back over the plan */
+    TEST_ASSERT(fk_encode(&r, NULL));
+    TEST_ASSERT(g_fk.applied == 2176 && g_fk.hold == 0 && g_fk.request == 0);
+    fk_app_request(0);      /* a later app lift is honoured (no hold left) */
+    (void)fk_apply();
+    TEST_ASSERT(g_fk.applied == FK_M);
     fk_reset(2776);
     g_fk.busy = 1;         /* a job is decoding (without inference_mu): never touch the cap */
     TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "a job is running"));
