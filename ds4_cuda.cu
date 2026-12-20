@@ -35806,6 +35806,17 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) 
     g_stream_expert_bytes = bytes;
 }
 
+/* qwen_ios patch (CUDA parity): the C7 expert-cache size classes are a Metal
+ * SSD-streaming feature.  The CUDA cache keeps one slab size; pin it to class
+ * 0 (the dominant layers) like Metal does, so boosted layers are rejected by
+ * size and served from the mapped model as before. */
+extern "C" void ds4_gpu_set_streaming_expert_cache_classes(uint32_t n, const uint64_t *gate_bytes,
+                                                           const uint64_t *down_bytes, const uint32_t *layers) {
+    (void)layers;
+    if (n && gate_bytes && down_bytes)
+        ds4_gpu_set_streaming_expert_cache_expert_bytes(gate_bytes[0] * 2ull + down_bytes[0]);
+}
+
 extern "C" uint32_t ds4_gpu_stream_expert_cache_configured_count(void) {
     return g_stream_expert_budget;
 }

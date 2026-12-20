@@ -4842,6 +4842,14 @@ int main(void) {
             test_moe_types(&arena, 16, 8, 2048, 512, Ts[i], 18u, 18u);
         }
         test_moe_types(&arena, 8, 6, 256, 256, 9, 16u, 18u);
+        /* qwen_ios CUDA parity: the shipped layouts. h2l24 24-40 and both MTP
+         * layers are IQ3_XXS gate/up + Q4_K down; h2 24-31 IQ2_XXS gate/up +
+         * IQ3_XXS down. T=2048 reaches the 64-token half tiles on CUDA. */
+        const uint32_t Tp[] = {1u, 2u, 3u, 37u, 100u, 600u, 2048u};
+        for (uint32_t i = 0; i < 7u; i++) {
+            test_moe_types(&arena, 16, 8, 2048, 512, Tp[i], 18u, 12u);
+            if (Tp[i] >= 600u) test_moe_types(&arena, 16, 8, 2048, 512, Tp[i], 16u, 18u);
+        }
         ds4_gpu_cleanup();
         munmap(arena.base, arena.size);
         printf("all Qwen IQ3_XXS routed expert tests passed\n");

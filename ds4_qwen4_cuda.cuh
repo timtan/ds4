@@ -318,6 +318,7 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
     case 10: return n % 256 ? 0 : n / 256 * 84;
     case 12: return n % 256 ? 0 : n / 256 * 144;
     case 16: return n % 256 ? 0 : n / 256 * 66;
+    case 18: return n % 256 ? 0 : n / 256 * 98;   /* qwen_ios: IQ3_XXS */
     default: return 0;
     }
 }
@@ -328,6 +329,27 @@ static const char *weight(const void *map, uint64_t size, uint64_t off, uint64_t
 }
 
 static int launched(void) { return cuda_ok(cudaGetLastError(), "Qwen kernel"); }
+
+/* qwen_ios test hook (known-bad for the CUDA parity gates):
+ * DS4_TEST_CUDA_IQ3_BAD_GRID=N swaps the first N adjacent pairs of the
+ * device IQ3_XXS grid (N in 1..128) once, before the first IQ3 dispatch.
+ * Unset: nothing is touched. */
+static int iq3_test_grid(unsigned type) {
+    static int done = 0;
+    if (type != 18 || done) return 1;
+    done = 1;
+    const char *e = getenv("DS4_TEST_CUDA_IQ3_BAD_GRID");
+    const long n = e ? strtol(e, NULL, 10) : 0;
+    if (n <= 0) return 1;
+    uint32_t grid[256];
+    if (!cuda_ok(cudaMemcpyFromSymbol(grid, cuda_iq3xxs_grid, sizeof(grid)), "IQ3 grid read")) return 0;
+    for (long i = 0; i < (n > 128 ? 128 : n); i++) {
+        const uint32_t t = grid[2 * i]; grid[2 * i] = grid[2 * i + 1]; grid[2 * i + 1] = t;
+    }
+    fprintf(stderr, "ds4: TEST known-bad: DS4_TEST_CUDA_IQ3_BAD_GRID=%ld swapped IQ3_XXS grid pairs\n", n > 128 ? 128 : n);
+    return cuda_ok(cudaMemcpyToSymbol(cuda_iq3xxs_grid, grid, sizeof(grid)), "IQ3 grid write") &&
+           cuda_ok(cudaDeviceSynchronize(), "IQ3 grid sync");
+}
 
 __device__ __forceinline__ float sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
@@ -409,6 +431,23 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
         if (signs & (1u << (j & 7))) v = -v;
         return dev_f16_to_f32(b->d) * (.5f + (signs_scale >> 28)) * .25f * v;
     }
+    if (TYPE == 18) {
+        /* qwen_ios patch: IQ3_XXS, 98-byte super-blocks of 256: f16 d, qs[64]
+         * grid indices (two 4-value entries per 8-value group), then per 32
+         * values one u32 (4 x 7 sign bits + 4-bit scale; 2-byte aligned).
+         * llama.cpp dequantize_row_iq3_xxs; same products as Metal's
+         * qwen4_iq_group8 and the CPU reference. */
+        const uint8_t *b = (const uint8_t *)row + (i / 256) * 98;
+        const unsigned j = i % 256, ib32 = j / 32, l = j % 32 / 8, k = j % 8;
+        const uint16_t *ss = (const uint16_t *)(b + 66 + 4 * ib32);
+        const unsigned aux = (unsigned)ss[0] | ((unsigned)ss[1] << 16);
+        const unsigned gi = b[2 + 8 * ib32 + 2 * l + k / 4], si = (aux >> (7 * l)) & 127;
+        const unsigned grid = grid_table ? (unsigned)grid_table[gi] : cuda_iq3xxs_grid[gi];
+        const unsigned signs = sign_table ? sign_table[si] : cuda_ksigns_iq2xs[si];
+        const float db = dev_f16_to_f32(*(const uint16_t *)b) * (.5f + (float)(aux >> 28)) * .5f;
+        const float g = (float)((grid >> (8 * (k % 4))) & 255);
+        return db * ((signs >> k) & 1 ? -g : g);
+    }
     return 0;
 }
 
@@ -473,6 +512,21 @@ __device__ __forceinline__ float4 value4(const char *row, unsigned i,
         #pragma unroll
         for (unsigned k = 0; k < 4; k++) {
             v[k] = scale*(float)(int8_t)(packed>>(8*k));
+        }
+    } else if (TYPE == 18) {
+        /* Four values from one grid entry (i % 4 == 0); see value<18>. */
+        const uint8_t *b = (const uint8_t *)row+(i/256)*98;
+        const unsigned j = i%256, ib32 = j/32, l = (j%32)/8, h = (j%8)/4;
+        const uint16_t *ss = (const uint16_t *)(b+66+4*ib32);
+        const unsigned aux = (unsigned)ss[0]|((unsigned)ss[1]<<16);
+        const unsigned gi = b[2+8*ib32+2*l+h], si = (aux>>(7*l))&127;
+        const unsigned grid = grid_table ? (unsigned)grid_table[gi] : cuda_iq3xxs_grid[gi];
+        const unsigned signs = (sign_table ? sign_table[si] : cuda_ksigns_iq2xs[si])>>(4*h);
+        const float db = dev_f16_to_f32(*(const uint16_t *)b)*(.5f+(float)(aux>>28))*.5f;
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            const float g = (float)((grid>>(8*k))&255);
+            v[k] = db*((signs>>k)&1 ? -g : g);
         }
     } else if (TYPE == 10 || TYPE == 12) {
         const unsigned j = i%256;
@@ -574,10 +628,11 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
         uint64_t rb, uint64_t srb) {
     if (BF16_SHARED) shared_type = 30;
     const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, slot = blockIdx.y, t = blockIdx.z;
-    __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
-    __shared__ uint8_t sign_table[TYPE == 16 ? 128 : 1];
-    if (TYPE == 16) {
-        for (unsigned i = threadIdx.x; i < 256; i += blockDim.x) grid_table[i] = cuda_iq2xxs_grid[i];
+    __shared__ uint64_t grid_table[TYPE == 16 || TYPE == 18 ? 256 : 1];
+    __shared__ uint8_t sign_table[TYPE == 16 || TYPE == 18 ? 128 : 1];
+    if (TYPE == 16 || TYPE == 18) {
+        for (unsigned i = threadIdx.x; i < 256; i += blockDim.x)
+            grid_table[i] = TYPE == 16 ? cuda_iq2xxs_grid[i] : (uint64_t)cuda_iq3xxs_grid[i];
         for (unsigned i = threadIdx.x; i < 128; i += blockDim.x) sign_table[i] = cuda_ksigns_iq2xs[i];
         __syncthreads();
     }
@@ -601,7 +656,7 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
         const int e = selected[(uint64_t)t * NS + slot];
         if (e >= 0 && (unsigned)e < NE) {
             const uint64_t off = ((uint64_t)e * M + row) * rb;
-            if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
+            if ((TYPE == 16 || TYPE == 18 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
                 for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
                     const float4 xv = *(const float4 *)(xt+i);
                     const float4 av = value4<TYPE>(w0+off,i,grid_table,sign_table);
@@ -624,6 +679,7 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
+    if (!iq3_test_grid(type)) return 0;
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
 #define QWEN_MOE_CALL(TYPE, BF16) \
@@ -637,7 +693,7 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         if (st == 30) { QWEN_MOE_CALL(12, true); }
         else { QWEN_MOE_CALL(12, false); }
         break;
-    QWEN_MOE(16); QWEN_MOE(30); QWEN_MOE(39);
+    QWEN_MOE(16); QWEN_MOE(18); QWEN_MOE(30); QWEN_MOE(39);
     default: return 0;
     }
 #undef QWEN_MOE
@@ -816,10 +872,11 @@ __global__ void matrix_reg(float *out, const float *x, const char *w0, const cha
     const unsigned lane = threadIdx.x&31, warp = threadIdx.x/32;
     const unsigned row_tiles = (M+31)/32, job = blockIdx.x/row_tiles;
     if (job >= tiles[NE]) return;
-    __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
-    __shared__ uint8_t sign_table[TYPE == 16 ? 128 : 1];
-    if (TYPE == 16) {
-        for (unsigned i = threadIdx.x; i < 256; i += blockDim.x) grid_table[i] = cuda_iq2xxs_grid[i];
+    __shared__ uint64_t grid_table[TYPE == 16 || TYPE == 18 ? 256 : 1];
+    __shared__ uint8_t sign_table[TYPE == 16 || TYPE == 18 ? 128 : 1];
+    if (TYPE == 16 || TYPE == 18) {
+        for (unsigned i = threadIdx.x; i < 256; i += blockDim.x)
+            grid_table[i] = TYPE == 16 ? cuda_iq2xxs_grid[i] : (uint64_t)cuda_iq3xxs_grid[i];
         for (unsigned i = threadIdx.x; i < 128; i += blockDim.x) sign_table[i] = cuda_ksigns_iq2xs[i];
         __syncthreads();
     }
@@ -930,10 +987,11 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     __half (*a)[72] = (__half (*)[72])tile.ab;
     __half (*u)[72] = a+NR;
     __half (*b)[72] = a+NR+(DOWN ? 0 : NR);
-    __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
-    __shared__ uint8_t sign_table[TYPE == 16 ? 128 : 1];
-    if (TYPE == 16) {
-        for (unsigned i = tid; i < 256; i += 256) grid_table[i] = cuda_iq2xxs_grid[i];
+    __shared__ uint64_t grid_table[TYPE == 16 || TYPE == 18 ? 256 : 1];
+    __shared__ uint8_t sign_table[TYPE == 16 || TYPE == 18 ? 128 : 1];
+    if (TYPE == 16 || TYPE == 18) {
+        for (unsigned i = tid; i < 256; i += 256)
+            grid_table[i] = TYPE == 16 ? cuda_iq2xxs_grid[i] : (uint64_t)cuda_iq3xxs_grid[i];
         for (unsigned i = tid; i < 128; i += 256) sign_table[i] = cuda_ksigns_iq2xs[i];
         __syncthreads();
     }
@@ -1123,10 +1181,11 @@ __global__ __launch_bounds__(256) void matrix_q4_register(float *out, const floa
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
+    if (!iq3_test_grid(type)) return 0;
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
-        if (lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
+        if (lists && !g_quality_mode && (type == 16 || type == 18 || type == 10 || type == 12 || type == 39)) {
             /* The 35B routes eight slots over 256 experts. At 1536 tokens
              * and up, 64x64 tiles balance token padding and weight reuse. */
             const bool q4_35b = type == 12 && NE == 256 && NS == 8;
@@ -1161,7 +1220,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 || TYPE == 12 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
             else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
 #define QWEN_HALF_TYPE(TYPE) case TYPE: if (down) { QWEN_HALF(TYPE,true); } else { QWEN_HALF(TYPE,false); } break
-            switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
+            switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(18); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
 #undef QWEN_HALF_TYPE
 #undef QWEN_HALF
             return launched();
@@ -1184,7 +1243,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         else matrix_reg<TYPE,false,2><<<tcgrid,128,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); break
         switch (type) {
         QWEN_TC(0); QWEN_TC(1); QWEN_TC(2); QWEN_TC(8); QWEN_TC(10);
-        QWEN_TC(12); QWEN_TC(16); QWEN_TC(30); QWEN_TC(39);
+        QWEN_TC(12); QWEN_TC(16); QWEN_TC(18); QWEN_TC(30); QWEN_TC(39);
         default: return 0;
         }
 #undef QWEN_TC
@@ -1196,7 +1255,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     else matrix<TYPE,false,true><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb); break
     switch (type) {
     QWEN_MM(0); QWEN_MM(1); QWEN_MM(2); QWEN_MM(8); QWEN_MM(10);
-    QWEN_MM(12); QWEN_MM(16); QWEN_MM(30); QWEN_MM(39);
+    QWEN_MM(12); QWEN_MM(16); QWEN_MM(18); QWEN_MM(30); QWEN_MM(39);
     default: return 0;
     }
 #undef QWEN_MM
@@ -1319,6 +1378,7 @@ __global__ void matvec_q8(float *out, const char *w, const float *x,
 
 static int matvec_dispatch(float *out, const char *w, const float *x,
                            unsigned type, unsigned T, unsigned K, unsigned M) {
+    if (!iq3_test_grid(type)) return 0;
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
@@ -1350,7 +1410,7 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     else matvec<TYPE><<<grid,128,0,cuda_decode_stream()>>>(out,w,x,K,M,stride); break
     switch (type) {
     QWEN_MV(0); QWEN_MV(1); QWEN_MV(2); QWEN_MV(8); QWEN_MV(10);
-    QWEN_MV(12); QWEN_MV(16); QWEN_MV(30); QWEN_MV(39);
+    QWEN_MV(12); QWEN_MV(16); QWEN_MV(18); QWEN_MV(30); QWEN_MV(39);
     default: return 0;
     }
 #undef QWEN_MV
@@ -1546,6 +1606,7 @@ static int dense_q8_blas(float *out, const float *x, const char *w,
  * of each projection. cuBLAS uses FP32 math, including FP32 activations. */
 static int dense_blas(float *out, const float *x, const char *w,
         unsigned type, unsigned T, unsigned K, unsigned M) {
+    if (!iq3_test_grid(type)) return 0;
     const unsigned tile = std::min(M, (unsigned)std::max(UINT64_C(1), (UINT64_C(64)*1024*1024)/((uint64_t)K*4)));
     float *scratch = type ? (float *)cuda_tmp_alloc((uint64_t)tile*K*4, "Qwen dense FP32 tile") : NULL;
     if (type && !scratch) return 0;
@@ -1558,7 +1619,7 @@ static int dense_blas(float *out, const float *x, const char *w,
 #define QWEN_UNPACK(TYPE) case TYPE: unpack<TYPE><<<((uint64_t)n*K+255)/256,256,0,cuda_decode_stream()>>>(scratch,w+(uint64_t)r*rb,K,n,rb); break
             switch (type) {
             QWEN_UNPACK(1); QWEN_UNPACK(2); QWEN_UNPACK(8); QWEN_UNPACK(10);
-            QWEN_UNPACK(12); QWEN_UNPACK(16); QWEN_UNPACK(30); QWEN_UNPACK(39);
+            QWEN_UNPACK(12); QWEN_UNPACK(16); QWEN_UNPACK(18); QWEN_UNPACK(30); QWEN_UNPACK(39);
             default: return 0;
             }
 #undef QWEN_UNPACK

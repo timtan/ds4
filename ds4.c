@@ -61845,10 +61845,17 @@ static bool qwen4_kvp_dispatch_rows(ds4_qwen4_gpu_graph *g, uint32_t il, ds4_gpu
     ds4_gpu_tensor *nv = ds4_gpu_tensor_view(g->n_sel, (uint64_t)r0 * sizeof(uint32_t), (uint64_t)nr * sizeof(uint32_t));
     bool ok = qv && gv && ov && sv && nv;
     if (ok) {
+#ifdef __APPLE__
         ok = mm ? ds4_gpu_qwen4_attn_prefill_tensor(ov, qv, gv, g->layer_k_cache[il], g->layer_v_cache[il], sv, nv,
                                                     nr, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0 + r0, true,
                                                     g->sel_stride, scale) != 0
-                : ds4_gpu_qwen4_attn_decode_tensor(ov, qv, gv, g->layer_k_cache[il], g->layer_v_cache[il], sv, nv,
+                :
+#else
+        /* KV paging (E4) is Metal-only: g->kv_pool stays 0 elsewhere, so this
+         * path is never reached there; refuse the matrix variant if it is. */
+        ok = !mm &&
+#endif
+                  ds4_gpu_qwen4_attn_decode_tensor(ov, qv, gv, g->layer_k_cache[il], g->layer_v_cache[il], sv, nv,
                                                    part, nr, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0 + r0, true,
                                                    g->sel_stride, scale) != 0;
     }
