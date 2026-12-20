@@ -673,6 +673,8 @@ bool ds4_engine_qwen_ios_vision_on_demand(const ds4_engine *e);
 uint64_t ds4_engine_qwen_ios_vision_bytes(const ds4_engine *e);
 uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e);
 int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t *after);
+/* MADV_WILLNEED on the encoder mapping before an encode (advisory). */
+int ds4_engine_qwen_ios_vision_prefetch(ds4_engine *e);
 /* The same on any page-aligned read-only file mapping (tests use a temp file). */
 uint64_t ds4_qwen_ios_mapping_resident_bytes(const void *map, uint64_t size);
 int ds4_qwen_ios_release_file_pages(const void *map, uint64_t size, uint64_t *before, uint64_t *after);

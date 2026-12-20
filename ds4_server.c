@@ -10427,12 +10427,12 @@ static bool vision_no_shrink(void) { return env_is_1("DS4_QWEN_IOS_VISION_NO_SHR
 static bool vision_no_release(void) { return env_is_1("DS4_QWEN_IOS_VISION_NO_RELEASE"); }
 
 /* Whether to ask the engine for the on-demand encoder (it confirms Qwen4 +
- * Metal SSD + a loaded encoder at open).  Batched servers disable caps. */
-static bool vision_on_demand_resolve(bool flag, bool has_vision, bool batched, bool env_off,
+ * Metal SSD + a loaded encoder at open: --vision or the single-file model's
+ * built-in one).  Batched servers disable caps. */
+static bool vision_on_demand_resolve(bool flag, bool batched, bool env_off,
                                      bool metal_ssd, const char **why) {
     const char *w = NULL;
     if (!flag) w = "not requested";
-    else if (!has_vision) w = "no --vision";
     else if (env_off) w = "DS4_QWEN_IOS_VISION_ON_DEMAND=0 (the encoder stays in the plan)";
     else if (batched) w = "caps are disabled with --batched-session";
     else if (!metal_ssd) w = "needs Metal and --ssd-streaming";
@@ -10461,6 +10461,7 @@ typedef struct {
     double (*footprint)(void);
     void *ctx;
     uint64_t (*resident)(void *ctx);   /* logs only (known-bad NO_RELEASE) */
+    int (*prefetch)(void *ctx);        /* MADV_WILLNEED before the encode (advisory) */
 } vision_cap_ops;
 
 typedef struct {
@@ -10494,7 +10495,11 @@ static bool vision_reserve_begin(const vision_cap_ops *o, uint64_t enc_bytes, vi
     if (!o->cap_pending || !o->request_if_idle) { r->why = "no cap API"; goto out; }
     /* the encode runs on the request's thread (at parse time); a job's decode
      * does not hold inference_mu, so a cap may only be applied while no job
-     * is in flight (the helper / idle-cap paths have the same rule) */
+     * is in flight (the helper / idle-cap paths have the same rule).  Checked
+     * once: the caller holds inference_mu from here through the end's apply,
+     * and every job takes inference_mu before its first engine use
+     * (generate_job_inner, helper begin / end, the idle cap path), so a job
+     * claimed after this check cannot reach a forward until we unlock. */
     if (o->engine_idle && !o->engine_idle()) { r->why = "a job is running"; goto out; }
     if (o->cap_pending()) (void)o->apply_pending();
     if (o->cap_pending()) { r->why = "an app cap request is still pending"; goto out; }
@@ -10576,6 +10581,10 @@ uint32_t ds4_gpu_qwen_ios_cap_floor(void) __attribute__((weak));
 static bool vision_engine_idle_locked(void);
 static int vision_engine_idle(void) { return vision_engine_idle_locked() ? 1 : 0; }
 
+static int vision_prefetch_engine(void *ctx) {
+    return ds4_engine_qwen_ios_vision_prefetch((ds4_engine *)ctx);
+}
+
 static uint64_t vision_resident_engine(void *ctx) {
     return ds4_engine_qwen_ios_vision_resident((const ds4_engine *)ctx);
 }
@@ -10593,6 +10602,7 @@ static bool vision_cap_ops_real(vision_cap_ops *o, ds4_engine *e) {
           ds4_gpu_qwen_ios_request_cache_cap_if_idle && ds4_gpu_qwen_ios_cancel_cap_request &&
           ds4_gpu_qwen_ios_helper_hold && ds4_gpu_qwen_ios_hold_retarget)) {
         o->release = vision_release_engine;   /* the release still works */
+        o->prefetch = vision_prefetch_engine;
         o->ctx = e;
         return false;
     }
@@ -10611,6 +10621,7 @@ static bool vision_cap_ops_real(vision_cap_ops *o, ds4_engine *e) {
     o->release = vision_release_engine;
     o->footprint = ds4_gpu_qwen_ios_footprint_mib;
     o->resident = vision_resident_engine;
+    o->prefetch = vision_prefetch_engine;
     o->ctx = e;
     return true;
 }
@@ -10643,6 +10654,8 @@ static void vision_resv_log(const vision_resv *r, uint64_t enc_bytes, double ms_
  * embedding-cache miss, ended after the last image). */
 struct vision_scope {
     bool begun;
+    const vision_cap_ops *test_ops;   /* tests: a fake cap engine instead of the real one */
+    uint64_t test_bytes;
     vision_cap_ops ops;
     vision_resv r;
     uint64_t enc_bytes;
@@ -10654,9 +10667,14 @@ struct vision_scope {
 static void vision_scope_begin(server *s, vision_scope *sc) {
     sc->begun = true;
     sc->ok = true;
-    sc->enc_bytes = ds4_engine_qwen_ios_vision_bytes(s->engine);
-    if (vision_cap_ops_real(&sc->ops, s->engine)) (void)vision_reserve_begin(&sc->ops, sc->enc_bytes, &sc->r);
-    else {
+    sc->enc_bytes = sc->test_ops ? sc->test_bytes : ds4_engine_qwen_ios_vision_bytes(s->engine);
+    const bool api = sc->test_ops ? (sc->ops = *sc->test_ops, true) : vision_cap_ops_real(&sc->ops, s->engine);
+    if (api) {
+        (void)vision_reserve_begin(&sc->ops, sc->enc_bytes, &sc->r);
+        /* only after the cap is applied: the readahead then lands in the
+         * memory the cache gave back */
+        if (sc->ops.prefetch) (void)sc->ops.prefetch(sc->ops.ctx);
+    } else {
         memset(&sc->r, 0, sizeof(sc->r));
         sc->r.prev_applied = UINT32_MAX;
         sc->r.why = "no cap API in this build";
@@ -10681,6 +10699,11 @@ static void vision_scope_end(vision_scope *sc) {
     sc->begun = false;
 }
 
+/* The first embedding-cache miss of a request begins its reservation. */
+static void vision_scope_touch(server *s, vision_scope *sc) {
+    if (s->vision_on_demand && sc && !sc->begun) vision_scope_begin(s, sc);
+}
+
 /* The caller holds inference_mu across cache lookup and encoder execution;
  * sc (may be NULL) carries the on-demand reservation across the request. */
 static bool server_encode_image(server *s, const server_image_input *input,
@@ -10690,7 +10713,7 @@ static bool server_encode_image(server *s, const server_image_input *input,
         server_log(DS4_LOG_KVCACHE, "ds4-server: vision embedding cache hit");
         return true;
     }
-    if (s->vision_on_demand && sc && !sc->begun) vision_scope_begin(s, sc);
+    vision_scope_touch(s, sc);
     const double te0 = now_sec();
     const bool ok = ds4_engine_vision_encode_memory(s->engine, input->encoded,
                                                     input->encoded_len, out, err, errlen) != 0;
@@ -17426,7 +17449,7 @@ int main(int argc, char **argv) {
     if (cfg.vision_on_demand) {
         const char *why = NULL;
         cfg.vision_on_demand = vision_on_demand_resolve(
-            true, cfg.engine.vision_path != NULL, cfg.batched_sessions > 0, vision_on_demand_env_off(),
+            true, cfg.batched_sessions > 0, vision_on_demand_env_off(),
             cfg.engine.backend == DS4_BACKEND_METAL && cfg.engine.ssd_streaming, &why);
         if (why) server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios vision on demand off: %s; "
                             "the encoder stays in the plan", why);
@@ -18746,8 +18769,8 @@ static void test_qwen_ios_helper_end_idempotent(void) {
 static struct {
     uint32_t applied, request, hold, seen, budget, floor, slots;
     uint64_t slot_bytes;
-    int fail_apply, releases, busy, fail_release;
-    uint32_t hold_at_encode;
+    int fail_apply, releases, busy, fail_release, backoff;
+    uint32_t hold_at_encode, applied_at_encode;
 } g_fk;
 
 static void fk_reset(uint32_t budget) {
@@ -18764,10 +18787,11 @@ static void fk_app_request(uint32_t cap) {
     if (g_fk.hold && req != g_fk.hold) g_fk.seen = req;
     g_fk.request = req;
 }
-static int fk_pending(void) { return g_fk.request != 0; }
+/* as ds4_gpu_qwen_ios_cap_pending: a request backing off is not pending */
+static int fk_pending(void) { return g_fk.request != 0 && !g_fk.backoff; }
 static int fk_apply(void) {
-    if (!g_fk.request) return 1;
-    if (g_fk.fail_apply > 0) { g_fk.fail_apply--; return 0; }   /* stays queued (backoff) */
+    if (!fk_pending()) return 1;   /* nothing due: the real apply_pending returns 1 */
+    if (g_fk.fail_apply > 0) { g_fk.fail_apply--; g_fk.backoff = 1; return 0; }   /* re-armed, backing off */
     uint32_t req = g_fk.request;
     const uint32_t orig = req;
     g_fk.request = 0;
@@ -18810,7 +18834,7 @@ static int fk_release(void *ctx, uint64_t *b, uint64_t *a) {
 }
 static const vision_cap_ops g_fk_ops = {
     fk_pending, fk_apply, fk_applied, fk_budget, fk_slot_bytes, fk_slots, fk_floor,
-    fk_if_idle, fk_cancel, fk_hold, fk_retarget, fk_engine_idle, fk_release, NULL, NULL, NULL,
+    fk_if_idle, fk_cancel, fk_hold, fk_retarget, fk_engine_idle, fk_release, NULL, NULL, NULL, NULL,
 };
 /* the helper's begin / end as helper_on_demand_begin / _end do them */
 static void fk_helper_begin(uint32_t units) {
@@ -18829,10 +18853,10 @@ static void fk_helper_end(uint32_t prev) {
 static bool fk_encode(vision_resv *r, void (*during)(void)) {
     const bool capped = vision_reserve_begin(&g_fk_ops, 600ull << 20, r);
     g_fk.hold_at_encode = g_fk.hold;
-    const uint32_t at_encode = g_fk.applied;
+    g_fk.applied_at_encode = g_fk.applied;
     if (during) during();
+    g_fk.backoff = 0;   /* the backoff deadline passed */
     vision_reserve_end(&g_fk_ops, r);
-    r->slots1 = at_encode;   /* reuse: the cap the encoder ran under */
     return capped;
 }
 static void fk_app_lift(void) { fk_app_request(0); }
@@ -18842,22 +18866,21 @@ static void test_qwen_ios_vision_on_demand(void) {
     vision_resv r;
     /* --- the plan: on demand leaves the encoder out (known-bad ON_DEMAND=0 puts it back) */
     const char *why = NULL;
-    const bool od = vision_on_demand_resolve(true, true, false, vision_on_demand_env_off(), true, &why);
+    const bool od = vision_on_demand_resolve(true, false, vision_on_demand_env_off(), true, &why);
     TEST_ASSERT(od && !why);
     const uint64_t G = 1ull << 30, enc = 610ull << 20;
     TEST_ASSERT(ds4_test_qwen4_ssd_fixed_bytes(2 * G, enc, G, G / 2, od) == 2 * G + G + G / 2 + 2 * G);
     TEST_ASSERT(ds4_test_qwen4_ssd_fixed_bytes(2 * G, enc, G, G / 2, false) == 2 * G + enc + G + G / 2 + 2 * G);
-    TEST_ASSERT(!vision_on_demand_resolve(false, true, false, false, true, &why) && why);
-    TEST_ASSERT(!vision_on_demand_resolve(true, false, false, false, true, &why) && why);   /* no --vision */
-    TEST_ASSERT(!vision_on_demand_resolve(true, true, true, false, true, &why) && why);    /* batched */
-    TEST_ASSERT(!vision_on_demand_resolve(true, true, false, true, true, &why) && why);    /* env 0 */
-    TEST_ASSERT(!vision_on_demand_resolve(true, true, false, false, false, &why) && why);  /* not Metal SSD */
+    TEST_ASSERT(!vision_on_demand_resolve(false, false, false, true, &why) && why);
+    TEST_ASSERT(!vision_on_demand_resolve(true, true, false, true, &why) && why);    /* batched */
+    TEST_ASSERT(!vision_on_demand_resolve(true, false, true, true, &why) && why);    /* env 0 */
+    TEST_ASSERT(!vision_on_demand_resolve(true, false, false, false, &why) && why);  /* not Metal SSD */
 
     /* --- no helper (main-session look, iPhone): shrink applied before the
      * encode, pages released, the cap from before restored */
     fk_reset(2776);
     TEST_ASSERT(fk_encode(&r, NULL));
-    TEST_ASSERT(r.slots1 == 2176);            /* the encoder ran under budget - 600 */
+    TEST_ASSERT(g_fk.applied_at_encode == 2176);            /* the encoder ran under budget - 600 */
     TEST_ASSERT(g_fk.hold_at_encode == 2176); /* a lift meanwhile would be clamped */
     TEST_ASSERT(g_fk.releases == 1);
     TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0 && g_fk.request == 0 && g_fk.seen == 0);
@@ -18865,7 +18888,7 @@ static void test_qwen_ios_vision_on_demand(void) {
     /* an app lift during the encode is clamped, then wins at the end (no helper) */
     fk_reset(2776);
     TEST_ASSERT(fk_encode(&r, fk_app_lift));
-    TEST_ASSERT(r.slots1 == 2176 && g_fk.applied == FK_M && g_fk.hold == 0);
+    TEST_ASSERT(g_fk.applied_at_encode == 2176 && g_fk.applied == FK_M && g_fk.hold == 0);
     /* an app cap queued during the encode wins (memory warning) */
     fk_reset(2776);
     TEST_ASSERT(fk_encode(&r, fk_app_900));
@@ -18874,7 +18897,7 @@ static void test_qwen_ios_vision_on_demand(void) {
     fk_reset(2776);
     fk_app_request(1800);
     TEST_ASSERT(fk_encode(&r, NULL));
-    TEST_ASSERT(r.slots1 == 1200 && g_fk.applied == 1800 && g_fk.hold == 0);
+    TEST_ASSERT(g_fk.applied_at_encode == 1200 && g_fk.applied == 1800 && g_fk.hold == 0);
 
     /* --- on the helper session: stacks on the helper's cap, puts the helper's
      * hold back, and the helper still restores in its own order */
@@ -18882,7 +18905,7 @@ static void test_qwen_ios_vision_on_demand(void) {
     fk_helper_begin(585);
     TEST_ASSERT(g_fk.applied == 2191 && g_fk.hold == 2191);
     TEST_ASSERT(fk_encode(&r, NULL));
-    TEST_ASSERT(r.slots1 == 1591 && g_fk.hold_at_encode == 1591);
+    TEST_ASSERT(g_fk.applied_at_encode == 1591 && g_fk.hold_at_encode == 1591);
     TEST_ASSERT(g_fk.applied == 2191 && g_fk.hold == 2191 && g_fk.releases == 1);
     fk_helper_end(FK_M);
     TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0);
@@ -18891,7 +18914,7 @@ static void test_qwen_ios_vision_on_demand(void) {
     fk_reset(2776);
     fk_helper_begin(585);
     TEST_ASSERT(fk_encode(&r, fk_app_lift));
-    TEST_ASSERT(r.slots1 == 1591 && g_fk.applied == 2191 && g_fk.hold == 2191 && g_fk.seen == FK_M);
+    TEST_ASSERT(g_fk.applied_at_encode == 1591 && g_fk.applied == 2191 && g_fk.hold == 2191 && g_fk.seen == FK_M);
     fk_helper_end(FK_M);
     TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0);
     /* a smaller app cap during the encode on the helper: applied at the end and kept after the helper */
@@ -18908,7 +18931,7 @@ static void test_qwen_ios_vision_on_demand(void) {
     (void)fk_apply();
     TEST_ASSERT(g_fk.applied == 2191 && g_fk.seen == FK_M);
     TEST_ASSERT(fk_encode(&r, NULL));
-    TEST_ASSERT(r.slots1 == 1591 && g_fk.applied == 2191 && g_fk.seen == FK_M);
+    TEST_ASSERT(g_fk.applied_at_encode == 1591 && g_fk.applied == 2191 && g_fk.seen == FK_M);
     fk_helper_end(FK_M);
     TEST_ASSERT(g_fk.applied == FK_M);
 
@@ -18925,7 +18948,7 @@ static void test_qwen_ios_vision_on_demand(void) {
     fk_reset(2776);
     fk_app_request(1800);
     g_fk.fail_apply = 1;   /* the app's queued cap cannot be applied now: do not shrink, keep it queued */
-    TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "an app cap request is still pending"));
+    TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "an app cap request arrived"));   /* backing off: not pending, slot taken */
     TEST_ASSERT(g_fk.request == 1800 && g_fk.hold == 0 && g_fk.releases == 1);
     fk_reset(2776);
     g_fk.fail_release = 1;  /* the release failed: keep the shrink, do not grow back over the plan */
@@ -18941,6 +18964,32 @@ static void test_qwen_ios_vision_on_demand(void) {
     fk_reset(1000);        /* 1000 - 600 < the 480 floor */
     TEST_ASSERT(!fk_encode(&r, NULL) && !strcmp(r.why, "cache too small for the encoder"));
     TEST_ASSERT(g_fk.applied == FK_M && g_fk.hold == 0 && g_fk.releases == 1);
+}
+
+/* One reservation per request: begun at the first miss, ended once. */
+static void test_qwen_ios_vision_scope(void) {
+    server s = {0};
+    s.vision_on_demand = true;
+    vision_scope sc = {0};
+    sc.test_ops = &g_fk_ops;
+    sc.test_bytes = 600ull << 20;
+    fk_reset(2776);
+    vision_scope_touch(&s, &sc);   /* first image: begin */
+    TEST_ASSERT(sc.begun && g_fk.applied == 2176 && g_fk.hold == 2176);
+    vision_scope_touch(&s, &sc);   /* second image: same reservation, no second shrink */
+    TEST_ASSERT(g_fk.applied == 2176 && g_fk.request == 0);
+    sc.encodes = 2;
+    sc.ok = false;                  /* a failed encode still releases and restores */
+    vision_scope_end(&sc);
+    TEST_ASSERT(!sc.begun && g_fk.releases == 1 && g_fk.applied == FK_M && g_fk.hold == 0);
+    vision_scope_end(&sc);          /* idempotent */
+    TEST_ASSERT(g_fk.releases == 1);
+    vision_scope off = {0};         /* not on demand: nothing happens */
+    off.test_ops = &g_fk_ops;
+    s.vision_on_demand = false;
+    vision_scope_touch(&s, &off);
+    vision_scope_end(&off);
+    TEST_ASSERT(!off.begun && g_fk.releases == 1);
 }
 
 /* The release really drops a file mapping's resident pages (and they fault
@@ -25449,6 +25498,7 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_helper_end_reason();
     test_qwen_ios_helper_end_idempotent();
     test_qwen_ios_vision_on_demand();
+    test_qwen_ios_vision_scope();
     test_qwen_ios_vision_release_pages();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();

@@ -56369,8 +56369,9 @@ double ds4_gpu_qwen_ios_footprint_mib(void) {
     return f;
 }
 
-/* A helper hold is on (the app's memory guard then does not re-send a cap
- * the engine clamped). */
+/* A hold is on: the helper's, or the on-demand vision encoder's during an
+ * encode (ds4_server.c vision_reserve_*).  The app's memory guard then does
+ * not re-send a cap the engine clamped. */
 int ds4_gpu_qwen_ios_helper_active(void) {
     return g_qwen_ios_helper_hold_cap != 0;
 }

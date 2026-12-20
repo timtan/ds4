@@ -66960,7 +66960,7 @@ uint64_t ds4_qwen_ios_mapping_resident_bytes(const void *map, uint64_t size) {
     if (!map || !size) return 0;
     const uint64_t page = (uint64_t)getpagesize();
     if (((uintptr_t)map & (page - 1)) != 0 || size > (uint64_t)SIZE_MAX) return UINT64_MAX;
-    const uint64_t pages = (size + page - 1) / page;
+    const uint64_t pages = size / page + (size % page != 0);
     unsigned char *vec = malloc((size_t)pages);
     if (!vec) return UINT64_MAX;
     uint64_t resident = UINT64_MAX;
@@ -66991,13 +66991,24 @@ int ds4_qwen_ios_release_file_pages(const void *map, uint64_t size, uint64_t *be
     if (map && size && size <= (uint64_t)SIZE_MAX &&
         ((uintptr_t)map & ((uintptr_t)getpagesize() - 1)) == 0) {
         const int a = madvise((void *)map, (size_t)size, MADV_DONTNEED);
+        const int ea = errno;
         const int m = msync((void *)map, (size_t)size, MS_SYNC | MS_INVALIDATE);
+        const int em = errno;
         ok = a == 0 && m == 0;
         if (!ok) fprintf(stderr, "ds4: qwen_ios release file pages: madvise %s, msync %s\n",
-                         a == 0 ? "ok" : strerror(errno), m == 0 ? "ok" : strerror(errno));
+                         a == 0 ? "ok" : strerror(ea), m == 0 ? "ok" : strerror(em));
     }
     if (after) *after = ds4_qwen_ios_mapping_resident_bytes(map, size);
     return ok;
+}
+
+/* Ask the OS to read the encoder in ahead (MADV_WILLNEED) so the encode's
+ * refault after a release is bulk readahead rather than page-by-page faults.
+ * Advisory: returns 1 if the call succeeded. */
+int ds4_engine_qwen_ios_vision_prefetch(ds4_engine *e) {
+    const uint64_t n = ds4_engine_qwen_ios_vision_bytes(e);
+    if (!n || n > (uint64_t)SIZE_MAX) return 0;
+    return madvise((void *)e->vision_model.map, (size_t)n, MADV_WILLNEED) == 0;
 }
 
 uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e) {
