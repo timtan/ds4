@@ -67098,7 +67098,10 @@ uint64_t ds4_engine_qwen_ios_vision_resident(const ds4_engine *e) {
  * Note: the views are not in a Metal residency set only because the
  * on-demand encoder requires --ssd-streaming (ds4_gpu_model_residency_request_views
  * skips residency there); a residency set would keep the pages alive. */
-int ds4_gpu_qwen_ios_drop_map_views(const void *map) __attribute__((weak));
+/* Weak default (no views dropped), overridden by ds4_metal.m.  A weak
+ * declaration alone leaves the symbol undefined in a CPU-only link on macOS
+ * (-DDS4_NO_GPU, e.g. make cpu / scripts/ds4_ngram_rows.py): ld refuses it. */
+__attribute__((weak)) int ds4_gpu_qwen_ios_drop_map_views(const void *map) { (void)map; return 0; }
 
 /* Returns 1 released (pages may still leave via the retry), 0 the madvise /
  * msync calls failed, -1 the Metal views could not be dropped (a command batch
@@ -67113,7 +67116,7 @@ int ds4_engine_qwen_ios_vision_release(ds4_engine *e, uint64_t *before, uint64_t
      * DS4_QWEN_IOS_VISION_KEEP_VIEWS=1 keeps them (control: the pages stay). */
     const char *kv = getenv("DS4_QWEN_IOS_VISION_KEEP_VIEWS");
     int dropped = 0;
-    if (!(kv && !strcmp(kv, "1")) && ds4_gpu_qwen_ios_drop_map_views) {
+    if (!(kv && !strcmp(kv, "1"))) {
         dropped = ds4_gpu_qwen_ios_drop_map_views(e->vision_model.map);
         if (dropped > 0) e->vision_map_ready = false;
         if (dropped < 0) fprintf(stderr, "ds4: qwen_ios vision release: Metal views not dropped "
