@@ -10617,19 +10617,19 @@ static bool vision_cap_ops_real(vision_cap_ops *o, ds4_engine *e) {
 
 static uint64_t g_vision_encodes, g_vision_shrunk;
 
-static void vision_resv_log(const vision_resv *r, uint64_t enc_bytes, double ms_encode, bool ok) {
+static void vision_resv_log(const vision_resv *r, uint64_t enc_bytes, double ms_encode, int images, bool ok) {
     const double mib = 1.0 / 1048576.0;
     const uint64_t U = UINT64_MAX;
     /* footprint + the encoder's resident file pages = what the engine really holds */
     const double enc_mib = r->res_before == U ? -1.0 : r->res_before * mib;
     server_log(DS4_LOG_DEFAULT,
                "ds4-server: qwen_ios vision on demand: %s (%s); cache cap %u -> %u (%u experts = %.0f MiB encoder), "
-               "slots %u -> %u, shrink %.1f ms; encode %.1f ms (%s); encoder pages %s %.0f -> %.0f MiB in %.1f ms; "
+               "slots %u -> %u, shrink %.1f ms; encode %.1f ms (%d image(s), %s); encoder pages %s %.0f -> %.0f MiB in %.1f ms; "
                "cap -> %s (%u, applied %u) in %.1f ms; phys_footprint %.0f / shrunk %.0f / encoded %.0f (+%.0f MiB "
                "encoder pages) / released %.0f MiB; encodes=%llu shrunk=%llu",
                r->why && !strcmp(r->why, "ok") ? "cache shrunk" : "not shrunk, encoding anyway",
                r->why ? r->why : "?", r->prev_applied, r->to, r->units, enc_bytes * mib,
-               r->slots0, r->slots1, r->ms_shrink, ms_encode, ok ? "ok" : "failed",
+               r->slots0, r->slots1, r->ms_shrink, ms_encode, images, ok ? "ok" : "failed",
                r->release_skipped ? "KEPT (DS4_QWEN_IOS_VISION_NO_RELEASE=1, known-bad)"
                                   : r->released ? "released" : "release FAILED",
                enc_mib, r->res_after == U ? -1.0 : r->res_after * mib, r->ms_release,
@@ -10677,7 +10677,7 @@ static vision_scope *vision_scope_new(void) {
 static void vision_scope_end(vision_scope *sc) {
     if (!sc || !sc->begun) return;
     vision_reserve_end(&sc->ops, &sc->r);
-    vision_resv_log(&sc->r, sc->enc_bytes, sc->ms_encode, sc->ok);
+    vision_resv_log(&sc->r, sc->enc_bytes, sc->ms_encode, sc->encodes, sc->ok);
     sc->begun = false;
 }
 
