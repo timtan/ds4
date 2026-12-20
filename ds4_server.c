@@ -15884,11 +15884,14 @@ static void qwen_ios_idle_cap_detach(void) {
 }
 
 /* qwen_ios on-demand helper kept across consecutive "ds4_slot": 1 jobs (a
- * multi-step task re-uses its live prefix like the main session).  When to end
- * it, in order: server stopping; the app left the foreground since it began;
+ * multi-step task re-uses its live prefix like the main session).  When the
+ * worker ends it, in order: the app left the foreground since it began;
  * DS4_QWEN_IOS_HELPER_PER_JOB=1 (known-bad: per-job begin / end, every step
  * re-prefills) right after a job; the next job is a main job (ended before it
- * runs); nothing queued for DS4_QWEN_IOS_HELPER_IDLE_S (default 20) s. */
+ * runs); nothing queued for DS4_QWEN_IOS_HELPER_IDLE_S (default 20) s.
+ * Shutdown / model switch is not decided here: dequeue returns no job once
+ * s->stopping is set, and server_close_resources ends a live helper
+ * (HELPER_END_STOP) after the worker has exited. */
 typedef enum {
     HELPER_KEEP = 0, HELPER_END_STOP, HELPER_END_APP, HELPER_END_PER_JOB, HELPER_END_MAIN_JOB, HELPER_END_IDLE,
 } helper_end_reason_t;
@@ -15906,10 +15909,9 @@ static const char *helper_end_reason_name(helper_end_reason_t r) {
 
 /* next_job: -1 nothing queued, 0 a main job, 1 a helper job; after_job: the
  * check right after a helper job finished. */
-static helper_end_reason_t helper_end_reason(bool live, bool stopping, bool app_left, bool per_job,
+static helper_end_reason_t helper_end_reason(bool live, bool app_left, bool per_job,
                                              bool after_job, int next_job, double idle_s, double timeout_s) {
     if (!live) return HELPER_KEEP;
-    if (stopping) return HELPER_END_STOP;
     if (app_left) return HELPER_END_APP;
     if (per_job && after_job) return HELPER_END_PER_JOB;
     if (next_job == 0) return HELPER_END_MAIN_JOB;
@@ -15964,7 +15966,7 @@ static job *dequeue(server *s) {
             continue;
         } else if (helper_live(s)) {
             const helper_end_reason_t why = helper_end_reason(
-                true, s->stopping, g_app_left_gen != g_helper_app_gen, false, false, -1,
+                true, g_app_left_gen != g_helper_app_gen, false, false, -1,
                 now_sec() - g_helper_last_used, helper_idle_timeout_s());
             if (why != HELPER_KEEP && worker_claim()) {
                 pthread_mutex_unlock(&s->mu);
@@ -16251,7 +16253,7 @@ static void *worker_main(void *arg) {
         const bool on_demand = slot == s->helper && s->helper_on_demand;
         if (helper_live(s)) {   /* a main job ends the live helper before it runs */
             const helper_end_reason_t why = helper_end_reason(
-                true, false, g_app_left_gen != g_helper_app_gen, helper_per_job(), false,
+                true, g_app_left_gen != g_helper_app_gen, helper_per_job(), false,
                 slot == s->helper ? 1 : 0, 0.0, helper_idle_timeout_s());
             if (why != HELPER_KEEP) helper_end_logged(s, why);
         }
@@ -16293,7 +16295,7 @@ static void *worker_main(void *arg) {
              * known-bad, or the app went to the background while it ran (the
              * app's own end in ds4_server_app_state may have timed out) */
             const helper_end_reason_t why = helper_end_reason(
-                helper_live(s), false, g_app_left_gen != g_helper_app_gen, helper_per_job(), true, -1, 0.0,
+                helper_live(s), g_app_left_gen != g_helper_app_gen, helper_per_job(), true, -1, 0.0,
                 helper_idle_timeout_s());
             if (why != HELPER_KEEP) helper_end_logged(s, why);
         }
@@ -18747,26 +18749,26 @@ static void test_qwen_ios_helper_decisions(void) {
 static void test_qwen_ios_helper_end_reason(void) {
     const double T = 20.0;
     /* not live: nothing to end, whatever else holds */
-    TEST_ASSERT(helper_end_reason(false, true, true, true, true, 0, 99, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(false, true, true, true, 0, 99, T) == HELPER_KEEP);
     /* consecutive helper jobs keep it (the point of the change) */
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, 1, 0, T) == HELPER_KEEP);
-    TEST_ASSERT(helper_end_reason(true, false, false, false, true, -1, 0, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, 1, 0, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, false, true, -1, 0, T) == HELPER_KEEP);
     /* a main job ends it before running */
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, 0, 0, T) == HELPER_END_MAIN_JOB);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, 0, 0, T) == HELPER_END_MAIN_JOB);
     /* idle: only with nothing queued, at / after the timeout, never right after a job */
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, -1, 19.9, T) == HELPER_KEEP);
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, -1, 20.0, T) == HELPER_END_IDLE);
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, 1, 99, T) == HELPER_KEEP);
-    TEST_ASSERT(helper_end_reason(true, false, false, false, true, -1, 99, T) == HELPER_KEEP);
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, -1, 0.0, 0.0) == HELPER_END_IDLE);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, -1, 19.9, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, -1, 20.0, T) == HELPER_END_IDLE);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, 1, 99, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, false, true, -1, 99, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, -1, 0.0, 0.0) == HELPER_END_IDLE);
     /* app left the foreground: wins over a queued helper job */
-    TEST_ASSERT(helper_end_reason(true, false, true, false, false, 1, 0, T) == HELPER_END_APP);
-    /* stopping wins over everything */
-    TEST_ASSERT(helper_end_reason(true, true, true, true, true, 1, 0, T) == HELPER_END_STOP);
+    TEST_ASSERT(helper_end_reason(true, true, false, false, 1, 0, T) == HELPER_END_APP);
+    /* app left wins over per-job and a queued main job */
+    TEST_ASSERT(helper_end_reason(true, true, true, true, 0, 0, T) == HELPER_END_APP);
     /* known-bad per-job: ends right after every helper job */
-    TEST_ASSERT(helper_end_reason(true, false, false, true, true, -1, 0, T) == HELPER_END_PER_JOB);
-    TEST_ASSERT(helper_end_reason(true, false, false, true, false, 1, 0, T) == HELPER_KEEP);
-    TEST_ASSERT(helper_end_reason(true, false, false, helper_per_job(), true, -1, 0, T) == HELPER_KEEP);   /* env off */
+    TEST_ASSERT(helper_end_reason(true, false, true, true, -1, 0, T) == HELPER_END_PER_JOB);
+    TEST_ASSERT(helper_end_reason(true, false, true, false, 1, 0, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, helper_per_job(), true, -1, 0, T) == HELPER_KEEP);   /* env off */
 }
 
 /* qwen_ios dual2: ending a helper is idempotent (a second end, e.g. the app's
@@ -18795,8 +18797,8 @@ static void test_qwen_ios_helper_end_idempotent(void) {
     helper_on_demand_end(&s);   /* second end: still fine */
     TEST_ASSERT(!helper_live(&s));
     /* a queued helper job keeps it; the idle end needs an empty queue */
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, 1, 999, 20) == HELPER_KEEP);
-    TEST_ASSERT(helper_end_reason(true, false, false, false, false, -1, 999, 20) == HELPER_END_IDLE);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, 1, 999, 20) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, false, false, false, -1, 999, 20) == HELPER_END_IDLE);
     /* the background release: only in the background, with the worker idle */
     pthread_mutex_lock(&g_app_mu);
     server *saved = g_app_server;
