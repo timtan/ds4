@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""qwen_ios background gate, Mac (Metal) integration test.
+
+The app calls ds4_server_app_state(1) on resign active and (2) on
+didEnterBackground; iOS refuses GPU work from the background.  From state 2 on
+ds4 must commit no command buffer (ds4_gpu_qwen_ios_set_app_state, the gate in
+ds4_metal.m).  This drives a real ds4-server through the same lifecycle with
+DS4_TEST_APP_BG=sig,<ms> (SIGUSR1 = state 1 -> 2 -> persist -> test cap -> 0)
+and DS4_QWEN_IOS_DEBUG_BG_SUBMIT=1 (ds4 logs per background period
+"background submit (until active): commits=C refused=R exempt=X").
+
+Baseline: a fresh server (no lifecycle) answers every prompt greedily.
+Gate server (one process, the cases in order, each in its own background
+period):
+  prefill  main-slot prefill of a long prompt, backgrounded mid-prefill:
+           503 "app in background", C == 0, R >= 1 (the gate was hit), then the
+           same request in the foreground == baseline.
+  decode   main decode (stream), backgrounded after a few tokens: finish
+           "background", C == 0, then the request again == baseline.
+  helper   "ds4_slot": 1 prefill on an on-demand helper, backgrounded
+           mid-prefill: 503, the helper ends ("the app left the foreground"),
+           its cap restore is deferred (no "Metal synchronize failed", no
+           "cache cap ... failed"), C == 0, R >= 1, then the helper request
+           again == baseline.
+  capshrink a cap below the current one requested + applied in the
+           background (as the helper end does): applied there, C == 0.
+  capgrow  a lift requested + applied in the background: deferred
+           ("deferred: app in background"), C == 0, applied once active.
+Known-bad (--known-bad): the same prefill / decode cases with
+DS4_QWEN_IOS_BG_GATE=0 must FAIL (C > 0 in at least one).
+
+Refused-batch save (--bgfail): DS4_TEST_QWEN_IOS_BG_FAIL=1 (every buffer
+fails while inactive / background, as iOS) + DS4_TEST_APP_BG_INACTIVE_MS
+(inactive for a while before the background) + --kv-disk-dir: a completed
+turn, then a long second turn backgrounded mid-prefill (its batches are refused
+while inactive) -> persist; kill -9; a fresh process on the same KV dir answers
+turn 2 == baseline (the saved entry, if any, must not hold positions whose GPU
+work failed).  Then one byte range of the saved payload is corrupted: the next
+fresh process must reject it or answer differently (the comparison catches a
+bad entry).
+
+Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
+       [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
+Exit 0 = every requested check passed (known-bad: the gate-off run failed as
+it must).  A JSON summary is printed last.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+APP_ENV = {
+    "DS4_QWEN4_MTP_DEPTH": "2",
+    "DS4_QWEN4_Q4_PAIR2": "1", "DS4_QWEN4_IQ2_MID": "1", "DS4_QWEN4_IQ3XXS_DOWN_TG": "1", "DS4_QWEN4_Q2K_DOWN": "1",
+    "DS4_QWEN4_DECODE_BORROW": "1", "DS4_QWEN4_EXPERT_NOCACHE": "1", "DS4_QWEN4_EVENT_HANDSHAKE": "2",
+    "DS4_METAL_STREAMING_EXPERT_SLAB_MB": "256",
+}
+FILLER = ("The archive keeps a ledger of shipments, each with a origin port, a destination, a cargo class and a "
+          "short remark written by the clerk on duty.")
+
+
+def long_text(n_lines: int, seed: str) -> str:
+    return " ".join(f"[{seed}-{i}] {FILLER}" for i in range(n_lines))
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Server:
+    def __init__(self, binary, model, log_path, env, extra=()):
+        self.port = free_port()
+        self.log_path = Path(log_path)
+        self.log = open(self.log_path, "w")
+        self.cmd = [str(binary), "-m", str(model), "--ssd-streaming", "--ssd-streaming-cache-experts", "3900",
+                    "--prefill-chunk", "512", "-c", "16384", "-n", "8192", "--host", "127.0.0.1",
+                    "--port", str(self.port), "--mtp", "--mtp-draft", "1",
+                    "--helper-session", "8192", "--helper-on-demand", *extra]
+        self.proc = subprocess.Popen(self.cmd, stdout=self.log, stderr=subprocess.STDOUT,
+                                     env={**os.environ, **APP_ENV, **env})
+        self.url = f"http://127.0.0.1:{self.port}"
+        t0 = time.time()
+        while time.time() - t0 < 900:
+            if self.proc.poll() is not None:
+                raise RuntimeError("ds4-server exited:\n" + self.text()[-3000:])
+            try:
+                urllib.request.urlopen(self.url + "/v1/models", timeout=2)
+                return
+            except OSError:
+                time.sleep(0.5)
+        raise RuntimeError("ds4-server not ready")
+
+    def text(self) -> str:
+        self.log.flush()
+        return self.log_path.read_text(errors="ignore")
+
+    def wait_log(self, pattern, count=1, timeout=300.0, start=0):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            ms = list(re.finditer(pattern, self.text()[start:]))
+            if len(ms) >= count:
+                return ms
+            if self.proc.poll() is not None:
+                raise AssertionError(f"server exited waiting for {pattern!r}")
+            time.sleep(0.05)
+        raise AssertionError(f"log never showed {pattern!r} x{count}:\n" + self.text()[-3000:])
+
+    def mark(self) -> int:
+        return len(self.text())
+
+    def background(self):
+        self.proc.send_signal(signal.SIGUSR1)
+
+    def kill(self):
+        self.proc.kill()
+        self.proc.wait(timeout=60)
+        self.log.close()
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.log.close()
+
+
+def request(url, messages, max_tokens, slot=None, stream=False, on_token=None):
+    """Returns (http_status, text, finish_reason, body_or_error)."""
+    body = {"model": "qwen4", "messages": messages, "stream": stream, "max_tokens": max_tokens,
+            "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    if slot is not None:
+        body["ds4_slot"] = slot
+    rq = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(rq, timeout=3600) as r:
+            if not stream:
+                j = json.loads(r.read())
+                c = j["choices"][0]
+                return r.status, c["message"].get("content") or "", c.get("finish_reason"), j
+            text, finish, err = [], None, None
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                j = json.loads(line[6:])
+                if "error" in j:
+                    err = j["error"]
+                    continue
+                for c in j.get("choices", []):
+                    d = c.get("delta", {}).get("content")
+                    if d:
+                        text.append(d)
+                        if on_token:
+                            on_token(len(text))
+                    if c.get("finish_reason"):
+                        finish = c["finish_reason"]
+            return r.status, "".join(text), finish, err
+    except urllib.error.HTTPError as e:
+        return e.code, "", None, e.read().decode(errors="replace")
+
+
+SYS = {"role": "system", "content": "You are a concise assistant."}
+PROMPTS = {
+    # ~5K tokens: several 512-token chunks, so a background lands mid-prefill
+    "prefill": [SYS, {"role": "user", "content": long_text(150, "P") + "\n\nSummarize the ledger in one sentence."}],
+    "decode": [SYS, {"role": "user", "content": "Write a long, detailed story about a lighthouse keeper and a storm."}],
+    "helper": [SYS, {"role": "user", "content": long_text(120, "H") + "\n\nWhich ports appear? Answer briefly."}],
+    "t1": [SYS, {"role": "user", "content": long_text(40, "A") + "\n\nSummarize in one line."}],
+}
+N_CMP = {"prefill": 48, "decode": 64, "helper": 48, "t1": 32}
+
+
+def t2_messages(a1):
+    return PROMPTS["t1"] + [{"role": "assistant", "content": a1},
+                            {"role": "user", "content": long_text(150, "B") + "\n\nSummarize this second ledger."}]
+
+
+def period(srv, start):
+    """The background period that ended after `start` (state 0)."""
+    m = srv.wait_log(r"background submit \(until active\): commits=(\d+) refused=(\d+) exempt=(\d+)", start=start)[0]
+    return {"commits": int(m.group(1)), "refused": int(m.group(2)), "exempt": int(m.group(3))}
+
+
+def bg_during(srv, start_pattern, delay_s, start):
+    srv.wait_log(start_pattern, start=start, timeout=600)
+    time.sleep(delay_s)
+    srv.background()
+
+
+def run_baseline(args, tmp):
+    srv = Server(args.server, args.model, tmp / "baseline.log", {"DS4_LOCK_FILE": str(tmp / "b.lock")})
+    try:
+        out = {}
+        for k in ("prefill", "decode"):
+            out[k] = request(srv.url, PROMPTS[k], N_CMP[k])[1]
+        out["helper"] = request(srv.url, PROMPTS["helper"], N_CMP["helper"], slot=1)[1]
+        out["t1"] = request(srv.url, PROMPTS["t1"], N_CMP["t1"])[1]
+        out["t2"] = request(srv.url, t2_messages(out["t1"]), 48)[1]
+        return out
+    finally:
+        srv.stop()
+
+
+def run_gate(args, tmp, base, gate_on, cases):
+    tag = "gate" if gate_on else "gateoff"
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_APP_BG": "sig,300",
+           "DS4_QWEN_IOS_DEBUG_BG_SUBMIT": "1", "DS4_TEST_APP_BG_CAPS": "x,x,x,1200,0"}
+    if not gate_on:
+        env["DS4_QWEN_IOS_BG_GATE"] = "0"
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env)
+    res = {}
+    try:
+        # warm both slots' expert cache a little and create the helper once (cap state like the app)
+        request(srv.url, PROMPTS["t1"], 4)
+        for case in ("prefill", "decode", "helper", "capshrink", "capgrow"):
+            start = srv.mark()
+            r = {"case": case}
+            if case not in cases:
+                # keep the per-cycle DS4_TEST_APP_BG_CAPS index aligned: one background cycle per case
+                srv.background()
+                srv.wait_log(r"test app active again", start=start)
+                period(srv, start)
+                continue
+            if case in ("prefill", "helper"):
+                slot = 1 if case == "helper" else None
+                out = {}
+                th = threading.Thread(target=lambda: out.setdefault("r", request(srv.url, PROMPTS[case], N_CMP[case], slot=slot)))
+                th.start()
+                bg_during(srv, r"prompt start", 1.2, start)
+                th.join()
+                st, text, finish, body = out["r"]
+                r["status"] = st
+                r["stopped_bg"] = st == 503 and "app in background" in str(body)
+                srv.wait_log(r"test app active again", start=start)
+                r.update(period(srv, start))
+                log = srv.text()[start:]
+                r["prefill_stopped_log"] = "prefill stopped: app in background" in log
+                if case == "helper":
+                    r["helper_ended_app"] = "helper on demand: ending (the app left the foreground)" in log
+                    r["sync_failed"] = "Metal synchronize failed" in log
+                    r["cap_failed"] = bool(re.search(r"cache cap \d+ failed", log))
+                    r["cap_deferred"] = "deferred: app in background" in log
+                again = request(srv.url, PROMPTS[case], N_CMP[case], slot=slot)
+                r["again_equal"] = again[0] == 200 and again[1] == base[case]
+                r["ok"] = (r["stopped_bg"] and r["prefill_stopped_log"] and r["commits"] == 0 and r["refused"] >= 1
+                           and r["again_equal"])
+                if case == "helper":
+                    r["ok"] = (r["ok"] and r["helper_ended_app"] and not r["sync_failed"] and not r["cap_failed"]
+                               and r["cap_deferred"])
+            elif case == "decode":
+                fired = threading.Event()
+
+                def on_tok(n):
+                    if n == 12 and not fired.is_set():
+                        fired.set()
+                        srv.background()
+                st, text, finish, err = request(srv.url, PROMPTS["decode"], 1500, stream=True, on_token=on_tok)
+                r["status"], r["finish"], r["tokens_text_len"] = st, finish, len(text)
+                srv.wait_log(r"test app active again", start=start)
+                r.update(period(srv, start))
+                again = request(srv.url, PROMPTS["decode"], N_CMP["decode"])
+                r["again_equal"] = again[0] == 200 and again[1] == base["decode"]
+                r["ok"] = fired.is_set() and finish == "background" and r["commits"] == 0 and r["again_equal"]
+            elif case in ("capshrink", "capgrow"):
+                srv.background()
+                srv.wait_log(r"test app active again", start=start)
+                r.update(period(srv, start))
+                log = srv.text()[start:]
+                m = re.search(r"test app background cap (\d+): apply rc=(-?\d+) applied=(\d+)", log)
+                r["bg_apply"] = m.group(0) if m else None
+                if case == "capshrink":
+                    r["ok"] = bool(m) and m.group(2) == "1" and int(m.group(3)) <= 1200 and r["commits"] == 0
+                else:
+                    r["deferred"] = "deferred: app in background" in log
+                    # applied by the idle path once active
+                    try:
+                        srv.wait_log(r"cache cap lifted \(idle\)", start=start, timeout=30)
+                        r["applied_active"] = True
+                    except AssertionError:
+                        r["applied_active"] = False
+                    r["ok"] = r["deferred"] and r["applied_active"] and r["commits"] == 0
+            res[case] = r
+            print(json.dumps({tag: r}), flush=True)
+        return res
+    finally:
+        srv.stop()
+
+
+def run_hsrace(args, tmp, base):
+    """A handshake batch refused after its job was queued (the app entered the
+    background while that layer was encoded): DS4_TEST_QWEN_IOS_HS_REFUSE=<n>
+    refuses the n-th handshake flush.  The waiter must fail at once (no 60 s
+    timeout, no hang), the request fail, the session be dropped, and the next
+    request == baseline."""
+    env = {"DS4_LOCK_FILE": str(tmp / "hs.lock"), "DS4_TEST_QWEN_IOS_HS_REFUSE": "30",
+           "DS4_TEST_APP_BG": "sig,300", "DS4_QWEN_IOS_DEBUG_BG_SUBMIT": "1"}
+    srv = Server(args.server, args.model, tmp / "hsrace.log", env)
+    r = {"case": "hsrace"}
+    try:
+        t0 = time.time()
+        st, text, finish, body = request(srv.url, PROMPTS["decode"], N_CMP["decode"])
+        r["first_s"] = round(time.time() - t0, 1)
+        r["first_status"], r["first_finish"] = st, finish
+        log = srv.text()
+        r["refused_log"] = "not committed (app in background)" in log and "DS4_TEST_QWEN_IOS_HS_REFUSE" in log
+        r["never_committed_log"] = "never committed (app in background)" in log
+        r["timeout_log"] = "timeout waiting for the GPU router" in log
+        # the app comes back (state 1 -> 2 -> 0): clears the background handshake failure
+        start = srv.mark()
+        srv.background()
+        srv.wait_log(r"test app active again", start=start)
+        r.update(period(srv, start))
+        r["hs_cleared"] = "cleared the failure from the background stop" in srv.text()
+        again = request(srv.url, PROMPTS["decode"], N_CMP["decode"])
+        r["again_equal"] = again[0] == 200 and again[1] == base["decode"]
+        r["first_differs_or_failed"] = st != 200 or finish == "error" or text != base["decode"]
+        r["ok"] = (r["refused_log"] and r["never_committed_log"] and not r["timeout_log"] and r["first_s"] < 50
+                   and r["first_finish"] == "background" and r["again_equal"])
+    finally:
+        srv.stop()
+    print(json.dumps({"hsrace": r}), flush=True)
+    return r
+
+
+def kv_files(d: Path):
+    return sorted(p for p in d.glob("*.kv"))
+
+
+def run_bgfail(args, tmp, base):
+    kv, snap = tmp / "kv", tmp / "kv-before-t2"
+    kv.mkdir(exist_ok=True)
+    env = {"DS4_LOCK_FILE": str(tmp / "f.lock"), "DS4_TEST_APP_BG": "sig,300", "DS4_TEST_QWEN_IOS_BG_FAIL": "1",
+           "DS4_TEST_APP_BG_INACTIVE_MS": "600", "DS4_QWEN_IOS_DEBUG_BG_SUBMIT": "1"}
+    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "4096")
+    r = {}
+    srv = Server(args.server, args.model, tmp / "bgfail.log", env, extra)
+    try:
+        st, a1, _, _ = request(srv.url, PROMPTS["t1"], N_CMP["t1"])
+        r["t1_equal"] = a1 == base["t1"]
+        srv.wait_log(r"kv cache stored tokens=\d+ trimmed=\d+ reason=cold")
+        shutil.copytree(kv, snap)   # the store before turn 2
+        start = srv.mark()
+        out = {}
+        th = threading.Thread(target=lambda: out.setdefault("r", request(srv.url, t2_messages(a1), 48)))
+        th.start()
+        bg_during(srv, r"prompt start", 1.0, start)
+        th.join()
+        r["t2_status"] = out["r"][0]
+        srv.wait_log(r"test app active again", start=start)
+        log = srv.text()[start:]
+        r["refused_by_ios_sim"] = "test: app suspended" in log
+        m = re.search(r"app background kv save: (\S+) tokens=(\d+)", log)
+        r["bg_save"] = m.group(0) if m else None
+        r.update(period(srv, start))
+    finally:
+        srv.kill()   # iOS terminates the suspended app
+    after = tmp / "kv-after-bgfail"
+    shutil.copytree(kv, after)   # pristine copy (the runs below add their own saves)
+    files = kv_files(kv)
+    r["kv_files"] = len(files)
+    r["kv_new_or_changed"] = sorted(p.name for p in files
+                                    if not (snap / p.name).exists() or (snap / p.name).read_bytes() != p.read_bytes())
+    # reference: a fresh process on the store from before turn 2 (same restore path, no refused work)
+    ref_dir = tmp / "kv-ref"
+    shutil.copytree(snap, ref_dir)
+    srv = Server(args.server, args.model, tmp / "bgfail-ref.log", {"DS4_LOCK_FILE": str(tmp / "f1.lock")},
+                 ("--kv-disk-dir", str(ref_dir), "--kv-disk-space-mb", "4096"))
+    try:
+        ref_t2 = request(srv.url, t2_messages(a1), 48)[1]
+    finally:
+        srv.stop()
+    r["ref_t2"] = ref_t2[:60]
+    # fresh process on the store the refused turn left: turn 2 == reference
+    srv = Server(args.server, args.model, tmp / "bgfail-reload.log", {"DS4_LOCK_FILE": str(tmp / "f2.lock")}, extra)
+    try:
+        st, a2, _, _ = request(srv.url, t2_messages(a1), 48)
+        r["reload_equal"] = st == 200 and a2 == ref_t2
+        m = re.findall(r"kv cache (?:hit|restored|loaded)[^\n]*", srv.text())
+        r["reload_log"] = m[:3]
+    finally:
+        srv.stop()
+    # corrupt the entry the reload used (4 KiB in the middle of its payload), on a copy of the
+    # post-refusal store -> the next fresh process must reject it or answer differently
+    hit = re.search(r"file=(\S+\.kv)", " ".join(r["reload_log"]))
+    corrupt_dir = tmp / "kv-corrupt"
+    shutil.copytree(after, corrupt_dir)
+    extra_c = ("--kv-disk-dir", str(corrupt_dir), "--kv-disk-space-mb", "4096")
+    if hit:
+        f = corrupt_dir / Path(hit.group(1)).name
+        r["corrupted_file"] = f.name
+        size = f.stat().st_size
+        with open(f, "r+b") as fh:
+            fh.seek(size // 2)
+            fh.write(b"\x7f" * 4096)
+        srv = Server(args.server, args.model, tmp / "bgfail-corrupt.log", {"DS4_LOCK_FILE": str(tmp / "f3.lock")}, extra_c)
+        try:
+            st, a2c, _, _ = request(srv.url, t2_messages(a1), 48)
+            log = srv.text()
+            r["corrupt_rejected"] = bool(re.search(r"kv cache[^\n]*(reject|invalid|corrupt|failed|mismatch)", log))
+            r["corrupt_differs"] = a2c != ref_t2
+            r["corrupt_caught"] = r["corrupt_rejected"] or r["corrupt_differs"]
+        finally:
+            srv.stop()
+    else:
+        r["corrupt_caught"] = None   # the reload used no entry: nothing to corrupt (reported)
+    r["ok"] = bool(r["t1_equal"] and r["refused_by_ios_sim"] and r["reload_equal"] and r["commits"] == 0)
+    print(json.dumps({"bgfail": r}), flush=True)
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--server", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--cases", default="prefill,decode,helper,capshrink,capgrow")
+    ap.add_argument("--known-bad", action="store_true")
+    ap.add_argument("--bgfail", action="store_true")
+    ap.add_argument("--hsrace", action="store_true")
+    ap.add_argument("--no-gate", action="store_true", help="skip the gate-on cases")
+    ap.add_argument("--keep", action="store_true")
+    a = ap.parse_args()
+    tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
+    print(f"logs in {tmp}", flush=True)
+    base = run_baseline(a, tmp)
+    print(json.dumps({"baseline": {k: v[:60] for k, v in base.items()}}), flush=True)
+    summary = {"logs": str(tmp)}
+    ok = True
+    cases = set(a.cases.split(","))
+    if not a.no_gate:
+        g = run_gate(a, tmp, base, True, cases)
+        summary["gate"] = g
+        ok = ok and all(r["ok"] for r in g.values()) and len(g) == len(cases)
+    if a.known_bad:
+        kb = run_gate(a, tmp, base, False, cases & {"prefill", "decode"})
+        summary["known_bad"] = kb
+        kb_failed = any(r["commits"] > 0 for r in kb.values())
+        summary["known_bad_failed_as_expected"] = kb_failed
+        ok = ok and kb_failed
+    if a.hsrace:
+        hr = run_hsrace(a, tmp, base)
+        summary["hsrace"] = hr
+        ok = ok and hr["ok"]
+    if a.bgfail:
+        bf = run_bgfail(a, tmp, base)
+        summary["bgfail"] = bf
+        ok = ok and bf["ok"] and bf.get("corrupt_caught") is not False
+    summary["pass"] = ok
+    print(json.dumps(summary, indent=1))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

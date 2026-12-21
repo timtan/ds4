@@ -256,6 +256,7 @@ void ds4_gpu_qwen_ios_set_app_state(int state);
 int ds4_gpu_qwen_ios_in_background(void);
 /* commits / refused / exempt (handshake batches) while in the background, since start */
 void ds4_gpu_qwen_ios_bg_submit_stats(uint64_t out[3]);
+uint64_t ds4_gpu_qwen_ios_bg_refused_total(void);
 void ds4_gpu_qwen_ios_test_set_bg_gate(int on);
 /* qwen_ios (background KV save, inference thread idle): wait for committed
  * command buffers without committing any; 1 = the GPU is idle. */

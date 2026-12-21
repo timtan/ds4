@@ -10783,6 +10783,7 @@ static server *g_app_server;   /* guarded by g_app_mu: the single-worker server 
 /* The Metal layer is told first (ds4_server_app_state): a forward refused
  * there in between is already answered as a background stop. */
 int ds4_gpu_qwen_ios_in_background(void) __attribute__((weak));
+uint64_t ds4_gpu_qwen_ios_bg_refused_total(void) __attribute__((weak));
 static bool app_backgrounded(void) {
     return g_app_state >= 2 || (ds4_gpu_qwen_ios_in_background && ds4_gpu_qwen_ios_in_background());
 }
@@ -15648,9 +15649,24 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     uint64_t h0 = 0, m0 = 0, h1 = 0, m1 = 0;
     if (ds4_gpu_qwen_ios_cache_counters) ds4_gpu_qwen_ios_cache_counters(&h0, &m0);
     const double tj0 = now_sec();
+    const uint64_t refused0 = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
     ds4_session_set_cancel(slot->session, job_cancelled_or_backgrounded, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_session_set_cancel(slot->session, NULL, NULL);
+    /* qwen_ios background gate: work of this job was refused (never ran).
+     * The forward that hit it fails and its session is dropped already;
+     * this also covers a path that ignored the failure, so the session never
+     * keeps positions whose GPU work did not run.  DS4_QWEN_IOS_BG_GATE=0
+     * refuses nothing. */
+    if (ds4_gpu_qwen_ios_bg_refused_total && ds4_gpu_qwen_ios_bg_refused_total() != refused0) {
+        pthread_mutex_lock(&s->inference_mu);
+        const int had = ds4_session_tokens(slot->session) ? ds4_session_tokens(slot->session)->len : 0;
+        ds4_session_invalidate(slot->session);
+        pthread_mutex_unlock(&s->inference_mu);
+        request_live_state_clear(s, slot);
+        server_log(DS4_LOG_DEFAULT, "ds4-server: slot=%d%s: GPU work refused in the background during this job; session dropped (%d tokens)",
+                   slot->id, slot == s->helper ? " (helper)" : "", had);
+    }
     if (ds4_gpu_qwen_ios_cache_counters) {
         ds4_gpu_qwen_ios_cache_counters(&h1, &m1);
         server_log(DS4_LOG_GENERATION, "ds4-server: job done slot=%d%s %.3fs expert_hits=%llu expert_misses=%llu",
@@ -16348,14 +16364,55 @@ int ds4_server_app_persist_kv(void);
 int ds4_server_app_release_helper(void);
 static volatile sig_atomic_t g_app_bg_test_signal;
 static void app_bg_test_on_signal(int sig) { (void)sig; g_app_bg_test_signal = 1; }
+int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
+uint32_t ds4_gpu_qwen_ios_cache_cap_applied(void) __attribute__((weak));
+/* test hook (background gate): DS4_TEST_APP_BG_CAPS="c0,c1,..." -- in the
+ * k-th background cycle, with the worker idle and the engine held (as the
+ * helper end in the background does), request cap ck (experts, 0 = lift,
+ * "x" = none) and apply the pending cap at once. */
+static void app_bg_test_cap(void) {
+    static int idx;
+    const char *e = getenv("DS4_TEST_APP_BG_CAPS");
+    if (!e || !ds4_gpu_qwen_ios_request_cache_cap || !ds4_gpu_qwen_ios_apply_pending_cap) return;
+    for (int k = 0; *e && k < idx; k++) { e = strchr(e, ','); if (!e) return; e++; }
+    idx++;
+    if (!*e || *e == 'x' || *e == ',') return;
+    const uint32_t cap = (uint32_t)strtoul(e, NULL, 10);
+    pthread_mutex_lock(&g_app_mu);
+    server *s = g_app_server;
+    if (!s || !app_backgrounded() || g_worker_busy || g_app_saving) {
+        pthread_mutex_unlock(&g_app_mu);
+        fprintf(stderr, "ds4-server: test app background cap %u: engine not idle; skipped\n", cap);
+        return;
+    }
+    g_app_saving = 1;
+    pthread_mutex_unlock(&g_app_mu);
+    ds4_gpu_qwen_ios_request_cache_cap(cap);
+    pthread_mutex_lock(&s->inference_mu);
+    const int rc = ds4_gpu_qwen_ios_apply_pending_cap();
+    pthread_mutex_unlock(&s->inference_mu);
+    fprintf(stderr, "ds4-server: test app background cap %u: apply rc=%d applied=%u\n", cap, rc,
+            ds4_gpu_qwen_ios_cache_cap_applied ? ds4_gpu_qwen_ios_cache_cap_applied() : 0u);
+    pthread_mutex_lock(&g_app_mu);
+    g_app_saving = 0;
+    pthread_cond_broadcast(&g_app_cv);
+    pthread_mutex_unlock(&g_app_mu);
+}
+
+/* DS4_TEST_APP_BG_INACTIVE_MS=<ms>: stay inactive (state 1) that long before
+ * the background (iOS can revoke the GPU before didEnterBackground runs;
+ * with DS4_TEST_QWEN_IOS_BG_FAIL=1 the buffers then fail as refused). */
 static void app_bg_test_cycle(int bg_ms, int wait_ms) {
     ds4_server_app_state(1, 0);
+    const char *ims = getenv("DS4_TEST_APP_BG_INACTIVE_MS");
+    if (ims && atoi(ims) > 0) usleep((useconds_t)atoi(ims) * 1000u);
     const double t0 = now_sec();
     const int idle = ds4_server_app_state(2, wait_ms);
     fprintf(stderr, "ds4-server: test app background: idle=%d after %.0f ms\n", idle, (now_sec() - t0) * 1e3);
     if (idle) {
         const int saved = ds4_server_app_persist_kv();
         fprintf(stderr, "ds4-server: test app background: persist=%d after %.0f ms\n", saved, (now_sec() - t0) * 1e3);
+        app_bg_test_cap();
     }
     usleep((useconds_t)bg_ms * 1000u);
     ds4_server_app_state(0, 0);
