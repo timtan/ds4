@@ -261,7 +261,7 @@ def run_gate(args, tmp, base, gate_on, cases):
                     r["cap_deferred"] = "deferred: app in background" in log
                 again = request(srv.url, PROMPTS[case], N_CMP[case], slot=slot)
                 r["again_equal"] = again[0] == 200 and again[1] == base[case]
-                r["ok"] = (r["stopped_bg"] and r["prefill_stopped_log"] and r["commits"] == 0 and r["refused"] >= 1
+                r["ok"] = (r["stopped_bg"] and r["prefill_stopped_log"] and r["commits"] + r["exempt"] == 0 and r["refused"] >= 1
                            and r["again_equal"])
                 if case == "helper":
                     r["ok"] = (r["ok"] and r["helper_ended_app"] and not r["sync_failed"] and not r["cap_failed"]
@@ -279,7 +279,7 @@ def run_gate(args, tmp, base, gate_on, cases):
                 r.update(period(srv, start))
                 again = request(srv.url, PROMPTS["decode"], N_CMP["decode"])
                 r["again_equal"] = again[0] == 200 and again[1] == base["decode"]
-                r["ok"] = fired.is_set() and finish == "background" and r["commits"] == 0 and r["again_equal"]
+                r["ok"] = fired.is_set() and finish == "background" and r["commits"] + r["exempt"] == 0 and r["again_equal"]
             elif case in ("capshrink", "capgrow"):
                 srv.background()
                 srv.wait_log(r"test app active again", start=start)
@@ -288,7 +288,7 @@ def run_gate(args, tmp, base, gate_on, cases):
                 m = re.search(r"test app background cap (\d+): apply rc=(-?\d+) applied=(\d+)", log)
                 r["bg_apply"] = m.group(0) if m else None
                 if case == "capshrink":
-                    r["ok"] = bool(m) and m.group(2) == "1" and int(m.group(3)) <= 1200 and r["commits"] == 0
+                    r["ok"] = bool(m) and m.group(2) == "1" and int(m.group(3)) <= 1200 and r["commits"] + r["exempt"] == 0
                 else:
                     r["deferred"] = "deferred: app in background" in log
                     # applied by the idle path once active
@@ -297,7 +297,7 @@ def run_gate(args, tmp, base, gate_on, cases):
                         r["applied_active"] = True
                     except AssertionError:
                         r["applied_active"] = False
-                    r["ok"] = r["deferred"] and r["applied_active"] and r["commits"] == 0
+                    r["ok"] = r["deferred"] and r["applied_active"] and r["commits"] + r["exempt"] == 0
             res[case] = r
             print(json.dumps({tag: r}), flush=True)
         return res
@@ -456,7 +456,7 @@ def run_bgfail(args, tmp, base):
     else:
         r["corrupt_caught"] = None   # the reload used no entry: nothing to corrupt (reported)
     # refused while only inactive (iOS before didEnterBackground): answered as a background stop
-    r["ok"] = bool(r["t1_equal"] and r["refused_by_ios_sim"] and r["reload_equal"] and r["commits"] == 0
+    r["ok"] = bool(r["t1_equal"] and r["refused_by_ios_sim"] and r["reload_equal"] and r["commits"] + r["exempt"] == 0
                    and r["t2_status"] == 503 and "app in background" in r["t2_body"] and r["t2_prefill_stopped_log"])
     print(json.dumps({"bgfail": r}), flush=True)
     return r

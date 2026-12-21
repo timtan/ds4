@@ -1118,6 +1118,16 @@ static int qwen_ios_commit(id<MTLCommandBuffer> cb, const char *where, int exemp
  * server that a job failed because of the lifecycle (answered as a background
  * stop), not because of a fault.  A failure whose error is iOS's
  * BackgroundExecutionNotPermitted counts even if the state was still 0. */
+/* A raw [cb commit] outside qwen_ios_commit (paths not reachable for Qwen4 on
+ * iOS): with DS4_QWEN_IOS_DEBUG_BG_SUBMIT=1 (or a debug build) say so loudly
+ * if one runs while the app is in the background. */
+static void qwen_ios_ungated_commit_check(const char *where) {
+#ifdef NDEBUG
+    if (!qwen_ios_bg_debug()) return;
+#endif
+    if (g_qwen_ios_bg)
+        fprintf(stderr, "ds4: qwen_ios ERROR: ungated command buffer commit in the background: %s\n", where);
+}
 static _Atomic uint64_t g_qwen_ios_lifecycle_failures;
 /* test hook (with DS4_TEST_QWEN_IOS_BG_FAIL=1): buffers also fail while the
  * app is active (ds4_gpu_qwen_ios_test_fail_active; a foreground fault) */
@@ -9758,6 +9768,8 @@ int ds4_gpu_test_mxfp4_down_half_lut(uint16_t *legacy_bits,
         [enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
         [enc endEncoding];
+        /* not gated by qwen_ios_commit: test-only (MXFP4 half-LUT raw-bit check), not reachable for Qwen4 on iOS */
+        qwen_ios_ungated_commit_check("MXFP4 half-LUT test");
         [cb commit];
         if (!ds4_gpu_wait_command_buffer(cb, "MXFP4 half-LUT raw-bit test")) {
             return 0;
@@ -10863,9 +10875,11 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
         g_batch_has_work = NO;
         const char *what = label ? label : "selected-id overlap";
         if (!qwen_ios_commit(cb, what, 0)) {
+            /* never runs: invalidate everything it would have written (blk_ready is set at encode time) */
             ds4_gpu_stream_expert_cache_note_batch_committed();
             (void)ds4_gpu_wait_pending_command_buffers(what);
             ds4_gpu_invalidate_completion_counters();
+            ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
             [g_transient_buffers removeAllObjects];
             return 0;
         }
@@ -11282,6 +11296,8 @@ static void *ds4_gpu_tp_keepalive_thread(void *arg) {
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ka_tgs, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
+            /* not gated by qwen_ios_commit: tensor-parallel keep-alive thread, not reachable for Qwen4 on iOS */
+            qwen_ios_ungated_commit_check("TP keep-alive");
             [cb commit];
             [cb waitUntilCompleted];
         }
@@ -12280,6 +12296,7 @@ static int ds4_gpu_signal_batch_and_wait_event(const char *label) {
             ds4_gpu_stream_expert_cache_note_batch_committed();
             (void)ds4_gpu_wait_pending_command_buffers(label ? label : "selected-id readback");
             ds4_gpu_invalidate_completion_counters();
+            ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
             [g_transient_buffers removeAllObjects];
             return 0;
         }
@@ -41393,6 +41410,8 @@ int ds4_gpu_glm_routed_moe_one_tensor(
             const int resident_owned = owned;
             if (owned) {
                 resident_cb = cb;
+                /* not gated by qwen_ios_commit: GLM MoE path, not reachable for Qwen4 on iOS */
+                qwen_ios_ungated_commit_check("GLM resident pair");
                 [resident_cb commit];
                 cb = nil;
             } else {

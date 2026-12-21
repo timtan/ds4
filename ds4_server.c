@@ -15695,6 +15695,17 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     pthread_mutex_unlock(&s->model_mu);
 }
 
+/* The counter is process-global, not per slot (by design, kept simple):
+ * - single-worker server (the app): one job holds the engine at a time, so a
+ *   failure inside a job's window is that job's own, except work submitted
+ *   off the worker meanwhile (a vision encode on a request thread);
+ * - batched server: another slot's refusal or inactive-state failure during
+ *   this job's window relabels this job's own foreground fault as a
+ *   background stop;
+ * - any command buffer that fails while the app is inactive (state 1) counts
+ *   as lifecycle, also a genuine fault that happens to land then.
+ * Either way the session is dropped as for any failed step; only the answer
+ * (503 / finish "background" instead of 500 / "error") is affected. */
 static bool job_lifecycle_failed(const job *j) {
     return j && lifecycle_failures_now() != j->lifecycle0;
 }
