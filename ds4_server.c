@@ -10780,7 +10780,12 @@ static int g_worker_busy;   /* guarded by g_app_mu: a dequeued job or idle engin
  * starts, even when the app is active again before the save ends */
 static _Atomic int g_app_saving;
 static server *g_app_server;   /* guarded by g_app_mu: the single-worker server */
-static bool app_backgrounded(void) { return g_app_state >= 2; }
+/* The Metal layer is told first (ds4_server_app_state): a forward refused
+ * there in between is already answered as a background stop. */
+int ds4_gpu_qwen_ios_in_background(void) __attribute__((weak));
+static bool app_backgrounded(void) {
+    return g_app_state >= 2 || (ds4_gpu_qwen_ios_in_background && ds4_gpu_qwen_ios_in_background());
+}
 /* the worker may not claim the engine (dequeue polls instead of sleeping) */
 static bool app_engine_held(void) { return app_backgrounded() || g_app_saving; }
 
@@ -16328,6 +16333,7 @@ static void *worker_main(void *arg) {
 }
 
 void ds4_gpu_qwen_ios_set_suspended(int on) __attribute__((weak));
+void ds4_gpu_qwen_ios_set_app_state(int state) __attribute__((weak));
 
 /* test hook: DS4_TEST_APP_BG="<first_ms>,<bg_ms>[,<period_ms>]" simulates the
  * app lifecycle from a thread: inactive + background <first_ms> after the first job starts
@@ -16401,7 +16407,10 @@ int ds4_server_app_state(int state, int timeout_ms) {
     if (state < 0 || state > 2) return 0;
     /* engine first: leaving the foreground it stops parking work at once;
      * coming back it is fully resumed before a job can start */
-    if (ds4_gpu_qwen_ios_set_suspended) ds4_gpu_qwen_ios_set_suspended(state != 0);
+    /* state 2: from here on the Metal layer commits nothing (the running
+     * forward fails at its next commit and is answered as a background stop) */
+    if (ds4_gpu_qwen_ios_set_app_state) ds4_gpu_qwen_ios_set_app_state(state);
+    else if (ds4_gpu_qwen_ios_set_suspended) ds4_gpu_qwen_ios_set_suspended(state != 0);
     if (state == 2) g_app_left_gen++;   /* a live helper ends: below once idle, else by the worker after its job */
     pthread_mutex_lock(&g_app_mu);
     g_app_state = state;
@@ -19219,6 +19228,88 @@ static void test_qwen_ios_vision_retry(void) {
 
 /* The release really drops a file mapping's resident pages (and they fault
  * back with the same bytes).  CPU only, a temp file. */
+/* qwen_ios background gate (Metal; skipped in a build without it): once
+ * ds4_gpu_qwen_ios_set_app_state(2) returned, nothing is committed: an open
+ * batch with work is refused (its copy never lands), a synchronize with
+ * nothing in flight commits no empty buffer, a growing cap stays pending;
+ * the same steps in the foreground run.  Known-bad: with the gate off the
+ * background batch is committed and counted (the counter catches it). */
+struct ds4_gpu_tensor;
+int ds4_gpu_init(void) __attribute__((weak));
+struct ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes) __attribute__((weak));
+void ds4_gpu_tensor_free(struct ds4_gpu_tensor *t) __attribute__((weak));
+int ds4_gpu_tensor_write(struct ds4_gpu_tensor *t, uint64_t off, const void *data, uint64_t bytes) __attribute__((weak));
+int ds4_gpu_tensor_read(const struct ds4_gpu_tensor *t, uint64_t off, void *data, uint64_t bytes) __attribute__((weak));
+int ds4_gpu_tensor_copy(struct ds4_gpu_tensor *dst, uint64_t dst_off, const struct ds4_gpu_tensor *src, uint64_t src_off,
+                        uint64_t bytes) __attribute__((weak));
+int ds4_gpu_begin_commands(void) __attribute__((weak));
+int ds4_gpu_end_commands(void) __attribute__((weak));
+int ds4_gpu_flush_commands(void) __attribute__((weak));
+int ds4_gpu_synchronize(void) __attribute__((weak));
+void ds4_gpu_qwen_ios_bg_submit_stats(uint64_t out[3]) __attribute__((weak));
+void ds4_gpu_qwen_ios_test_set_bg_gate(int on) __attribute__((weak));
+
+/* one batch: dst := src (4 floats) via begin / copy / [flush] / end; returns
+ * end's result and whether dst holds src afterwards */
+static int bg_gate_copy_batch(struct ds4_gpu_tensor *dst, struct ds4_gpu_tensor *src, float v, bool flush, bool *landed) {
+    const float in[4] = {v, v + 1.0f, v + 2.0f, v + 3.0f}, zero[4] = {0};
+    float out[4] = {0};
+    ds4_gpu_tensor_write(src, 0, in, sizeof(in));
+    ds4_gpu_tensor_write(dst, 0, zero, sizeof(zero));
+    int ok = ds4_gpu_begin_commands();
+    ok = ok && ds4_gpu_tensor_copy(dst, 0, src, 0, sizeof(in));
+    if (flush) ok = ok && ds4_gpu_flush_commands();
+    const int end = ds4_gpu_end_commands();
+    ok = ok && end;
+    (void)ds4_gpu_synchronize();   /* nothing may stay open for the next case */
+    ds4_gpu_tensor_read(dst, 0, out, sizeof(out));
+    *landed = !memcmp(out, in, sizeof(in));
+    return ok;
+}
+
+static void test_qwen_ios_bg_gate_metal(void) {
+    if (!ds4_gpu_qwen_ios_set_app_state || !ds4_gpu_qwen_ios_bg_submit_stats || !ds4_gpu_qwen_ios_test_set_bg_gate ||
+        !ds4_gpu_init || !ds4_gpu_tensor_copy) {
+        printf("qwen_ios bg gate: no Metal backend in this build (not tested)\n");
+        return;
+    }
+    TEST_ASSERT(ds4_gpu_init());
+    struct ds4_gpu_tensor *src = ds4_gpu_tensor_alloc(64), *dst = ds4_gpu_tensor_alloc(64);
+    TEST_ASSERT(src && dst);
+    if (!src || !dst) return;
+    uint64_t st0[3], st[3];
+    bool landed = false;
+    ds4_gpu_qwen_ios_test_set_bg_gate(1);
+    /* foreground: runs */
+    TEST_ASSERT(bg_gate_copy_batch(dst, src, 1.0f, false, &landed) && landed);
+    ds4_gpu_qwen_ios_bg_submit_stats(st0);
+    ds4_gpu_qwen_ios_set_app_state(1);   /* inactive: still runs */
+    TEST_ASSERT(bg_gate_copy_batch(dst, src, 2.0f, false, &landed) && landed);
+    ds4_gpu_qwen_ios_set_app_state(2);
+    /* background: an end with work and a flush are refused, the copy never lands */
+    TEST_ASSERT(!bg_gate_copy_batch(dst, src, 3.0f, false, &landed) && !landed);
+    TEST_ASSERT(!bg_gate_copy_batch(dst, src, 4.0f, true, &landed) && !landed);
+    /* a synchronize with nothing in flight / an empty open batch: ok, nothing committed */
+    TEST_ASSERT(ds4_gpu_synchronize());
+    TEST_ASSERT(ds4_gpu_begin_commands());
+    TEST_ASSERT(ds4_gpu_synchronize());
+    ds4_gpu_qwen_ios_bg_submit_stats(st);
+    TEST_ASSERT(st[0] == st0[0]);          /* no background commit */
+    TEST_ASSERT(st[1] >= st0[1] + 2u);     /* the two batches were refused */
+    /* known-bad: gate off -> committed in the background and counted */
+    ds4_gpu_qwen_ios_test_set_bg_gate(0);
+    TEST_ASSERT(bg_gate_copy_batch(dst, src, 5.0f, false, &landed) && landed);
+    ds4_gpu_qwen_ios_bg_submit_stats(st);
+    TEST_ASSERT(st[0] > st0[0]);
+    ds4_gpu_qwen_ios_test_set_bg_gate(1);
+    ds4_gpu_qwen_ios_set_app_state(0);
+    /* active again: runs */
+    TEST_ASSERT(bg_gate_copy_batch(dst, src, 6.0f, true, &landed) && landed);
+    ds4_gpu_qwen_ios_test_set_bg_gate(-1);
+    ds4_gpu_tensor_free(src);
+    ds4_gpu_tensor_free(dst);
+}
+
 static void test_qwen_ios_vision_release_pages(void) {
     char path[] = "/tmp/ds4-vision-release-XXXXXX";
     const int fd = mkstemp(path);
@@ -25723,6 +25814,7 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_helper_end_reason();
     test_qwen_ios_helper_end_idempotent();
     test_qwen_ios_helper_background_503();
+    test_qwen_ios_bg_gate_metal();
     test_qwen_ios_vision_on_demand();
     test_qwen_ios_vision_scope();
     test_qwen_ios_vision_release_pages();

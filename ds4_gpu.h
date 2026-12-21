@@ -249,6 +249,14 @@ void ds4_gpu_qwen_ios_pause_decode_borrow(int paused);
  * GPU work parked on host events; 0 = active again. */
 void ds4_gpu_qwen_ios_set_suspended(int on);
 int ds4_gpu_qwen_ios_suspended(void);
+/* qwen_ios (app lifecycle, any thread): 0 active, 1 inactive (= set_suspended(1)),
+ * 2 background: no command buffer is committed once this returns (the gate;
+ * DS4_QWEN_IOS_BG_GATE=0 disables it), a cap that grows the cache waits for 0. */
+void ds4_gpu_qwen_ios_set_app_state(int state);
+int ds4_gpu_qwen_ios_in_background(void);
+/* commits / refused / exempt (handshake batches) while in the background, since start */
+void ds4_gpu_qwen_ios_bg_submit_stats(uint64_t out[3]);
+void ds4_gpu_qwen_ios_test_set_bg_gate(int on);
 /* qwen_ios (background KV save, inference thread idle): wait for committed
  * command buffers without committing any; 1 = the GPU is idle. */
 int ds4_gpu_qwen_ios_quiesce_host(void);

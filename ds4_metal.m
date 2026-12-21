@@ -1036,6 +1036,59 @@ static void qwen4_hs2_note_all_complete(void);
  * events (the handshakes fall back to the default path) and the queue
  * keepalive stops; set from any thread (ds4_gpu_qwen_ios_set_suspended). */
 static _Atomic int g_qwen_ios_suspended;
+/* qwen_ios (app lifecycle, background gate): set while the app is in the
+ * background (ds4_gpu_qwen_ios_set_app_state(2)).  Every command buffer
+ * commit goes through qwen_ios_commit, which refuses it while this is set
+ * (iOS refuses background GPU work; a refused batch can poison the session
+ * and the expert cache bookkeeping).  The flag and the commit are under one
+ * lock, so once set_app_state(2) returns no commit starts.  Waiting for
+ * buffers already committed is fine (no new submission).
+ * DS4_QWEN_IOS_BG_GATE=0 disables the gate (known-bad control);
+ * DS4_QWEN_IOS_DEBUG_BG_SUBMIT=1 logs each background commit / refusal and
+ * a summary per background period. */
+static _Atomic int g_qwen_ios_bg;
+static pthread_mutex_t g_qwen_ios_commit_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_qwen_ios_bg_commits, g_qwen_ios_bg_refused, g_qwen_ios_bg_exempt;      /* this period (commit_mu) */
+static uint64_t g_qwen_ios_bg_commits_total, g_qwen_ios_bg_refused_total, g_qwen_ios_bg_exempt_total;
+static __thread int g_qwen_ios_commit_exempt;   /* inference thread: a handshake batch whose waits are already queued */
+static int g_qwen_ios_bg_gate_test = -1;   /* tests: overrides the env (-1 = env) */
+static int qwen_ios_bg_gate_on(void) {
+    if (g_qwen_ios_bg_gate_test >= 0) return g_qwen_ios_bg_gate_test;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN_IOS_BG_GATE"); on = !(e && !strcmp(e, "0")); }
+    return on;
+}
+static int qwen_ios_bg_debug(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN_IOS_DEBUG_BG_SUBMIT"); on = e && !strcmp(e, "1"); }
+    return on;
+}
+/* The gate is closed (no new submission): background with the gate on. */
+static int qwen_ios_bg_gated(void) { return g_qwen_ios_bg && qwen_ios_bg_gate_on(); }
+/* Commit cb unless the app is in the background (returns 0: not committed,
+ * the caller drops it).  exempt: committed anyway (counted apart). */
+static int qwen_ios_commit(id<MTLCommandBuffer> cb, const char *where, int exempt) {
+    pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    const int bg = g_qwen_ios_bg;
+    exempt = exempt || g_qwen_ios_commit_exempt;
+    if (bg && !exempt && qwen_ios_bg_gate_on()) {
+        const uint64_t n = g_qwen_ios_bg_refused++;
+        g_qwen_ios_bg_refused_total++;
+        pthread_mutex_unlock(&g_qwen_ios_commit_mu);
+        if (n == 0 || qwen_ios_bg_debug())
+            fprintf(stderr, "ds4: qwen_ios background: %s not committed (app in background)\n", where ? where : "command buffer");
+        return 0;
+    }
+    [cb commit];
+    if (bg) {
+        if (exempt) { g_qwen_ios_bg_exempt++; g_qwen_ios_bg_exempt_total++; }
+        else { g_qwen_ios_bg_commits++; g_qwen_ios_bg_commits_total++; }
+    }
+    pthread_mutex_unlock(&g_qwen_ios_commit_mu);
+    if (bg && qwen_ios_bg_debug())
+        fprintf(stderr, "ds4: qwen_ios DEBUG background commit: %s%s\n", where ? where : "command buffer", exempt ? " (exempt)" : "");
+    return 1;
+}
 static _Atomic int g_qwen4_hs_reset_failed;
 /* handshake failures recorded while suspended (GPU work iOS refused in the
  * background) / while active (anything else: never cleared) */
@@ -1878,7 +1931,15 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
 
     const double t_commit = ds4_gpu_now_ms();
     ds4_rl_attach_cb(cb, g_rl_layer, 1);
-    [cb commit];
+    if (!qwen_ios_commit(cb, label, 0)) {
+        /* background: never runs; wait for what was committed before */
+        (void)ds4_gpu_wait_pending_command_buffers(label);
+        ds4_gpu_stream_expert_cache_note_owned_completed();
+        ds4_gpu_invalidate_completion_counters();
+        ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
+        [g_transient_buffers removeAllObjects];
+        return 0;
+    }
     ds4_rl_mark(16, g_rl_layer);
     int ok = ds4_gpu_wait_pending_command_buffers(label);
     if (!ds4_gpu_wait_command_buffer(cb, label)) {
@@ -3323,7 +3384,7 @@ static int ds4_gpu_warm_model_views(void) {
     }
     ds4_gpu_end_compute_encoder(cb, enc);
 
-    [cb commit];
+    if (!qwen_ios_commit(cb, "model warmup", 0)) return 0;
     [cb waitUntilCompleted];
 
     if (cb.status == MTLCommandBufferStatusError) {
@@ -10052,7 +10113,16 @@ int ds4_gpu_flush_commands(void) {
     g_batch_cb = nil;
     g_batch_has_work = NO;
     ds4_rl_attach_cb(cb, g_rl_layer, 0);
-    [cb commit];
+    if (!qwen_ios_commit(cb, "command batch", 0)) {
+        /* background: the batch never runs; no new one is opened (the
+         * forward fails and its session is dropped by the caller) */
+        ds4_gpu_stream_expert_cache_note_batch_committed();
+        (void)ds4_gpu_wait_pending_command_buffers("command batch");
+        ds4_gpu_invalidate_completion_counters();
+        ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
+        [g_transient_buffers removeAllObjects];
+        return 0;
+    }
     [g_pending_cbs addObject:cb];
     ds4_gpu_stream_expert_cache_note_batch_committed();
 
@@ -10749,10 +10819,16 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
         id<MTLCommandBuffer> cb = g_batch_cb;
         g_batch_cb = nil;
         g_batch_has_work = NO;
-        [cb commit];
+        const char *what = label ? label : "selected-id overlap";
+        if (!qwen_ios_commit(cb, what, 0)) {
+            ds4_gpu_stream_expert_cache_note_batch_committed();
+            (void)ds4_gpu_wait_pending_command_buffers(what);
+            ds4_gpu_invalidate_completion_counters();
+            [g_transient_buffers removeAllObjects];
+            return 0;
+        }
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
-        const char *what = label ? label : "selected-id overlap";
         const BOOL signaled =
             [g_selected_readback_event waitUntilSignaledValue:event_value timeoutMS:60000];
         [g_pending_cbs addObject:cb];
@@ -12049,7 +12125,7 @@ int ds4_gpu_warm_command_queue(void) {
         [enc setBytes:&iters length:sizeof(iters) atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
-        [cb commit];
+        if (!qwen_ios_commit(cb, "command queue warm", 0)) return 0;
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return 0;
     }
@@ -12088,7 +12164,7 @@ static void *ds4_gpu_queue_keepalive_thread(void *arg) {
             [enc setBytes:&iters length:sizeof(iters) atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
-            [cb commit];
+            (void)qwen_ios_commit(cb, "queue keepalive", 0);
         }
         for (uint64_t slept = 0; slept < period_ms && !g_queue_keepalive_stop; slept += 50)
             usleep(50000);
@@ -12157,7 +12233,13 @@ static int ds4_gpu_signal_batch_and_wait_event(const char *label) {
         const uint64_t value = ++g_selected_readback_event_value;
         [cb encodeSignalEvent:g_selected_readback_event value:value];
         g_batch_has_work = YES;
-        [cb commit];
+        if (!qwen_ios_commit(cb, label ? label : "selected-id readback", 0)) {
+            ds4_gpu_stream_expert_cache_note_batch_committed();
+            (void)ds4_gpu_wait_pending_command_buffers(label ? label : "selected-id readback");
+            ds4_gpu_invalidate_completion_counters();
+            [g_transient_buffers removeAllObjects];
+            return 0;
+        }
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
         const BOOL signaled = [g_selected_readback_event waitUntilSignaledValue:value timeoutMS:60000];
@@ -12260,6 +12342,13 @@ static int ds4_gpu_flash_attn_stage_profile_boundary(
 
 int ds4_gpu_synchronize(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
+    /* qwen_ios background: an open batch without work is dropped instead of
+     * committed (nothing to run); one with work is refused by the gate */
+    if (g_batch_cb && !g_batch_has_work && qwen_ios_bg_gated()) {
+        ds4_gpu_close_batch_encoder();
+        g_batch_cb = nil;
+        ds4_gpu_stream_expert_cache_note_batch_committed();   /* done once the pending ones are */
+    }
     if (g_batch_cb) return ds4_gpu_end_commands();
     ds4_gpu_parallel_ffn_reset_state(YES);
     if ([g_pending_cbs count] != 0) {
@@ -12267,6 +12356,13 @@ int ds4_gpu_synchronize(void) {
         [g_transient_buffers removeAllObjects];
         ds4_gpu_model_buffer_cache_maybe_evict("synchronize");
         return ok;
+    }
+    /* qwen_ios background: nothing is in flight (owned buffers are waited
+     * for when committed), so there is nothing to wait for; the empty
+     * command buffer below would be a background submission */
+    if (qwen_ios_bg_gated()) {
+        ds4_gpu_stream_expert_cache_note_pending_completed();
+        return 1;
     }
 
     id<MTLCommandBuffer> cb = ds4_gpu_new_command_buffer();
@@ -12282,6 +12378,10 @@ static void qwen_ios_reset_engine_state(void);
 void ds4_gpu_cleanup(void) {
     if (!g_initialized) return;
     ds4_gpu_queue_keepalive_stop_thread();
+    if (g_qwen_ios_bg_commits_total || g_qwen_ios_bg_exempt_total || qwen_ios_bg_debug())
+        fprintf(stderr, "ds4: qwen_ios background submit (total): commits=%llu refused=%llu exempt=%llu\n",
+                (unsigned long long)g_qwen_ios_bg_commits_total, (unsigned long long)g_qwen_ios_bg_refused_total,
+                (unsigned long long)g_qwen_ios_bg_exempt_total);
 
     @autoreleasepool {
         ds4_gpu_decode_pipeline_fast_cache_reset();
@@ -12289,8 +12389,7 @@ void ds4_gpu_cleanup(void) {
         (void)ds4_gpu_qwen4_hs_drain();
         if (g_batch_cb) {
             ds4_gpu_close_batch_encoder();
-            [g_batch_cb commit];
-            [g_batch_cb waitUntilCompleted];
+            if (qwen_ios_commit(g_batch_cb, "cleanup batch", 0)) [g_batch_cb waitUntilCompleted];
             g_batch_cb = nil;
             if (g_stream_expert_cache_batch_seq > g_stream_expert_cache_done_seq) {
                 g_stream_expert_cache_done_seq = g_stream_expert_cache_batch_seq;
@@ -55188,7 +55287,14 @@ static int qwen4_hs_encode(
     else ok = 0;   /* serviced (with the caller's tensor, still alive) and failed */
     /* Queue the job before committing: even a failed encode must be released. */
     g_qwen4_hs_count++;
+    /* qwen_ios: this batch holds GPU waits on host events of the job just
+     * queued; dropping it would leave the job's waiter blocked, so it is
+     * committed even if the app entered the background since this layer
+     * chose the handshake (handshakes are off once the app is inactive;
+     * counted as exempt) */
+    g_qwen_ios_commit_exempt = 1;
     if (!ds4_gpu_flush_commands()) ok = 0;
+    g_qwen_ios_commit_exempt = 0;
     if (!ok) (void)ds4_gpu_qwen4_hs_drain();
     else qwen4_hs_poll();
     g_qwen4_hs_stats.encode_ms += ds4_gpu_now_ms() - t_enc;
@@ -55485,8 +55591,7 @@ static int qwen4_hs2_wait_value(uint64_t v, id<MTLCommandBuffer> cb, const ds4_g
         id<MTLCommandBuffer> w = [wq commandBufferWithUnretainedReferences];
         if (w) {
             [w encodeWaitForEvent:ev value:v];
-            [w commit];
-            [w waitUntilCompleted];
+            if (qwen_ios_commit(w, "handshake2 watcher", 0)) [w waitUntilCompleted];
             if (ev.signaledValue >= v) return 1;
         }
     }
@@ -56026,8 +56131,15 @@ static int qwen4_hs2_encode(
     }
     /* Queue the job before committing: even a failed encode must be released. */
     g_qwen4_hs_count++;
+    /* qwen_ios: this batch holds GPU waits on host events of the job just
+     * queued; dropping it would leave the job's waiter blocked, so it is
+     * committed even if the app entered the background since this layer
+     * chose the handshake (handshakes are off once the app is inactive;
+     * counted as exempt) */
+    g_qwen_ios_commit_exempt = 1;
     if (!ds4_gpu_flush_commands()) ok = 0;
     else g_qwen4_hs2_committed = seq + 1u;
+    g_qwen_ios_commit_exempt = 0;
     if (!ok) (void)ds4_gpu_qwen4_hs_drain();
     else qwen4_hs_poll();
     g_qwen4_hs_stats.encode_ms += ds4_gpu_now_ms() - t_enc;
@@ -56047,6 +56159,58 @@ void ds4_gpu_qwen_ios_set_suspended(int on) {
 
 int ds4_gpu_qwen_ios_suspended(void) {
     return g_qwen_ios_suspended;
+}
+
+static void qwen_ios_bg_log_period(const char *when) {
+    pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    const uint64_t c = g_qwen_ios_bg_commits, r = g_qwen_ios_bg_refused, x = g_qwen_ios_bg_exempt;
+    pthread_mutex_unlock(&g_qwen_ios_commit_mu);
+    if (c || x || qwen_ios_bg_debug())
+        fprintf(stderr, "ds4: qwen_ios background submit (%s): commits=%llu refused=%llu exempt=%llu gate=%s\n",
+                when, (unsigned long long)c, (unsigned long long)r, (unsigned long long)x,
+                qwen_ios_bg_gate_on() ? "on" : "off (DS4_QWEN_IOS_BG_GATE=0)");
+}
+
+/* qwen_ios (app lifecycle).  Any thread.  0 active, 1 inactive (as
+ * set_suspended(1): nothing parked on host events, keepalive stops), 2
+ * background: in addition, no command buffer is committed from the moment
+ * this returns (qwen_ios_commit refuses it; the running forward fails at its
+ * next commit and the server drops that session) and a pending cap that
+ * grows the cache waits for the foreground.  Waiting for buffers committed
+ * before still works (no submission). */
+void ds4_gpu_qwen_ios_set_app_state(int state) {
+    if (state != 0) ds4_gpu_qwen_ios_set_suspended(1);   /* leaving the foreground: engine first */
+    pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    const int was_bg = g_qwen_ios_bg;
+    if (state == 2 && !was_bg) { g_qwen_ios_bg_commits = g_qwen_ios_bg_refused = g_qwen_ios_bg_exempt = 0; }
+    g_qwen_ios_bg = state == 2;
+    pthread_mutex_unlock(&g_qwen_ios_commit_mu);
+    if (was_bg && state != 2) qwen_ios_bg_log_period(state == 0 ? "until active" : "until inactive");
+    if (state == 0) {
+        ds4_gpu_qwen_ios_set_suspended(0);
+        /* a cap deferred in the background: wake the idle path */
+        void (*fn)(void) = g_qwen_ios_cap_notify;
+        if (fn && g_qwen_ios_cache_cap_request) fn();
+    }
+}
+
+int ds4_gpu_qwen_ios_in_background(void) {
+    return g_qwen_ios_bg;
+}
+
+/* out[0..2]: commits / refused / exempt while in the background, since the
+ * process started (tests). */
+void ds4_gpu_qwen_ios_bg_submit_stats(uint64_t out[3]) {
+    pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    out[0] = g_qwen_ios_bg_commits_total;
+    out[1] = g_qwen_ios_bg_refused_total;
+    out[2] = g_qwen_ios_bg_exempt_total;
+    pthread_mutex_unlock(&g_qwen_ios_commit_mu);
+}
+
+/* tests: 1 / 0 force the gate on / off, -1 back to DS4_QWEN_IOS_BG_GATE */
+void ds4_gpu_qwen_ios_test_set_bg_gate(int on) {
+    g_qwen_ios_bg_gate_test = on;
 }
 
 /* qwen_ios (background KV save): wait for every command buffer already
@@ -56645,9 +56809,33 @@ static int qwen_ios_test_fail(const char *env, int *left) {
  * failure re-arm with backoff, after QWEN_IOS_CAP_MAX_FAILURES drop it (one
  * log line; the app sees ds4_gpu_qwen_ios_cache_cap_applied() unchanged and
  * may re-send).  The caller restores its command batch. */
+/* qwen_ios background: a pending cap that would grow the cache (a lift, or
+ * more than the current cap, after the helper hold's clamp) waits for the
+ * foreground (ds4_gpu_qwen_ios_set_app_state(0) wakes the idle path); a
+ * shrink only frees memory and runs (its synchronize submits nothing in the
+ * background).  DS4_QWEN_IOS_BG_GATE=0 applies everything (known-bad). */
+static int qwen_ios_cap_deferred_bg(void) {
+    if (!qwen_ios_bg_gated()) return 0;
+    uint32_t req = g_qwen_ios_cache_cap_request;
+    if (!req) return 0;
+    const uint32_t hold = g_qwen_ios_helper_hold_cap;
+    if (hold && (req == UINT32_MAX || req > hold)) req = hold;
+    const uint32_t cap = g_qwen_ios_cache_cap;
+    return req == UINT32_MAX ? cap != 0 : (cap != 0 && req > cap);
+}
+
 static int qwen_ios_apply_cache_cap(void) {
     static int test_left = -1;
     if (g_qwen_ios_caps_disabled || qwen_ios_backing_off(&g_qwen_ios_cap_bo)) return 1;
+    if (qwen_ios_cap_deferred_bg()) {
+        static uint32_t logged;
+        const uint32_t r = g_qwen_ios_cache_cap_request;
+        if (logged != r) {
+            logged = r;
+            fprintf(stderr, "ds4: qwen_ios cache cap %u deferred: app in background (grows the cache; applied when active)\n", r);
+        }
+        return 1;
+    }
     const uint32_t req = __c11_atomic_exchange(&g_qwen_ios_cache_cap_request, 0u, __ATOMIC_SEQ_CST);
     if (!req) return 1;
     const int ok = !qwen_ios_test_fail("DS4_QWEN_IOS_TEST_CAP_FAIL", &test_left) && qwen_ios_apply_cache_cap_req(req);
@@ -56698,7 +56886,8 @@ static int qwen_ios_paused_borrow_release(const char *where) {
  * waiting worker never spins). */
 int ds4_gpu_qwen_ios_cap_pending(void) {
     if (!g_qwen_ios_engine_ready || g_qwen_ios_caps_disabled) return 0;
-    return (g_qwen_ios_cache_cap_request != 0 && !qwen_ios_backing_off(&g_qwen_ios_cap_bo)) ||
+    return (g_qwen_ios_cache_cap_request != 0 && !qwen_ios_backing_off(&g_qwen_ios_cap_bo) &&
+            !qwen_ios_cap_deferred_bg()) ||
            qwen_ios_borrow_release_due();
 }
 
