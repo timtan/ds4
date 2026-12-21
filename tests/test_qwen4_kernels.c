@@ -4492,6 +4492,12 @@ static void test_half_expert_tiles(arena_t *a, uint32_t T, uint32_t type, uint32
         for (uint32_t f = 0; f < F; f++) require_ok(mid[((uint64_t)t*NO+NS)*F+f] == sentinel,"half tile reserved mid slot");
         for (uint32_t e = 0; e < E; e++) require_ok(part[((uint64_t)t*NO+NS)*E+e] == sentinel,"half tile reserved down slot");
     }
+    /* DS4_CUDA_QWEN4_EXACT_MOE_PREFILL skips the half tiles: the same GEMMs then
+     * run on the TF32 register tiles with correction terms, so the reference
+     * keeps full precision instead of the half-rounded operands. */
+    const char *exact_env = getenv("DS4_CUDA_QWEN4_EXACT_MOE_PREFILL");
+    const bool exact = exact_env && exact_env[0] && strcmp(exact_env, "0") != 0;
+#define HALF_OR_EXACT(v) (exact ? (double)(v) : (double)(_Float16)(float)(v))
     const uint32_t samples[] = {0,1,31,32,63,64,127,128,1023,T-1};
     float got[sizeof(samples)/sizeof(samples[0])*NS*(E+F)];
     double ref[sizeof(got)/sizeof(got[0])];
@@ -4504,23 +4510,24 @@ static void test_half_expert_tiles(arena_t *a, uint32_t T, uint32_t type, uint32
             for (uint32_t f = 0; f < F; f++) {
                 double g = 0, u = 0;
                 for (uint32_t k = 0; k < E; k++) {
-                    double v = (_Float16)x[(uint64_t)t*E+k];
-                    g += (double)(_Float16)(float)gw[((uint64_t)e*F+f)*E+k]*v;
-                    u += (double)(_Float16)(float)uw[((uint64_t)e*F+f)*E+k]*v;
+                    double v = HALF_OR_EXACT(x[(uint64_t)t*E+k]);
+                    g += HALF_OR_EXACT(gw[((uint64_t)e*F+f)*E+k])*v;
+                    u += HALF_OR_EXACT(uw[((uint64_t)e*F+f)*E+k])*v;
                 }
                 got[n] = mid[((uint64_t)t*NO+s)*F+f]; ref[n++] = silu_d(g)*u;
             }
             for (uint32_t r = 0; r < E; r++) {
                 double v = 0;
                 for (uint32_t k = 0; k < F; k++)
-                    v += (double)(_Float16)(float)dw[((uint64_t)e*E+r)*DF+k]*
-                         (double)(_Float16)mid[((uint64_t)t*NO+s)*F+k];
+                    v += HALF_OR_EXACT(dw[((uint64_t)e*E+r)*DF+k])*
+                         HALF_OR_EXACT(mid[((uint64_t)t*NO+s)*F+k]);
                 got[n] = part[((uint64_t)t*NO+s)*E+r]; ref[n++] = v;
             }
         }
     }
     char name[96];
-    snprintf(name,sizeof(name),"half expert reference type=%u/%u T=%u F=%u",type,dtype,T,F);
+#undef HALF_OR_EXACT
+    snprintf(name,sizeof(name),"%s expert reference type=%u/%u T=%u F=%u",exact ? "exact" : "half",type,dtype,T,F);
     check_close(name,got,ref,n,3e-5);
     free(mid); free(part); free(sel); free(x); free(gw); free(uw); free(dw);
     ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(gl);
