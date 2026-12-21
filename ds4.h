@@ -593,6 +593,8 @@ int ds4_session_copy_logits(ds4_session *s, float *out, int cap);
 /* qwen_ios S1 test hooks (Qwen4 MTP; see ds4.c). */
 void ds4_session_test_qwen4_force_next(ds4_session *s, const int *next, int n);
 int ds4_session_test_qwen4_verify_rows(ds4_session *s, float *out, int cap_rows);
+/* Route/weight/gap test files whose path has "%d" now refer to case c. */
+void ds4_test_qwen4_route_case(int c);
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
 /* Pay the one-time first-submission GPU cost outside any measured window;
  * used by the TP worker right after session create (no-op on CPU/GLM). */

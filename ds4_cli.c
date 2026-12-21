@@ -1382,6 +1382,7 @@ static int run_qwen4_seq(ds4_engine *engine, const cli_config *cfg) {
             break;
         }
         const int n_steps = gen ? gen : ids.len - P;
+        ds4_test_qwen4_route_case(ncase);   /* "%d" in DS4_TEST_QWEN4_*ROUTE* paths = this case */
         ds4_session *s = NULL;
         char err[256] = {0};
         if (ds4_session_create(&s, engine, cfg->gen.ctx_size) != 0) {
