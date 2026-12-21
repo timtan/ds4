@@ -62068,14 +62068,23 @@ static bool qwen4_sel_stats_note(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t n
 
 static FILE *qwen4_test_sel_file(uint32_t pos);
 static int qwen4_test_cmp_i32(const void *a, const void *b);
-/* DS4_TEST_QWEN4_DUMP_SEL (see qwen4_test_sel_file): the decode row's selected blocks. */
+static bool qwen4_test_sync(void);
+static bool qwen4_test_resume(void);
+/* DS4_TEST_QWEN4_DUMP_SEL (see qwen4_test_sel_file): the selected blocks of a
+ * single sparse row (decode / one-row verify).  Rows of multi-row prefill
+ * chunks are not dumped on the GPU side.  Runs eagerly: Qwen4 CUDA graph
+ * capture covers the linear-attention layers only, never this attention core. */
 static bool qwen4_test_dump_sel(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t pos, uint32_t n_blocks) {
     FILE *df = qwen4_test_sel_file(pos);
     if (!df) return true;
     const uint32_t k = g->k_blocks;
     int32_t *sel = malloc((size_t)k * sizeof(*sel));
-    (void)ds4_gpu_synchronize();   /* return value = whether a batch was open (as in qwen4_sel_stats_note) */
-    if (!sel || !ds4_gpu_tensor_read(g->sel_blocks, 0, sel, (uint64_t)k * sizeof(*sel))) { free(sel); return false; }
+    if (!sel) return false;
+    if (!qwen4_test_sync() || !ds4_gpu_tensor_read(g->sel_blocks, 0, sel, (uint64_t)k * sizeof(*sel))) {
+        free(sel);
+        (void)qwen4_test_resume();
+        return false;
+    }
     uint32_t n = 0;
     for (uint32_t i = 0; i < k; i++) if (sel[i] >= 0 && (uint32_t)sel[i] < n_blocks) sel[n++] = sel[i];
     qsort(sel, n, sizeof(*sel), qwen4_test_cmp_i32);
@@ -62084,7 +62093,7 @@ static bool qwen4_test_dump_sel(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t po
     fputc('\n', df);
     fflush(df);
     free(sel);
-    return ds4_gpu_begin_commands() != 0;
+    return qwen4_test_resume();
 }
 
 static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
@@ -72702,13 +72711,15 @@ static void qwen4_ref_linear(const ds4_model *m, const ds4_layer_weights *l, uin
     free(o); free(a); free(b); free(z); free(conv); free(qkv);
 }
 
-/* QSA block selection for the query at `pos`: complete blocks of ratio
- * tokens ranked by relu-summed indexer scores, plus the incomplete tail. */
 /* qwen_ios test hook (long-context diagnosis): DS4_TEST_QWEN4_DUMP_SEL=<file>
  * appends one text line per sparse-attention selection at positions in
  * DS4_TEST_QWEN4_DUMP_SEL_POS=a-b: "<src> <pos> <layer> <n> <sorted block ids...>"
- * (src gpu = engine decode rows, cpu = the f32 reference, which also appends
- * "| <k-th score> <(k+1)-th score>").  Unset: nothing happens. */
+ * (src gpu = engine single-row decode/verify rows only; cpu = the f32
+ * reference, every sparse position, which also appends "| <k-th score>
+ * <(k+1)-th score>").  Not a bit-exact oracle: the engine's block keys are
+ * fp16, so a GPU/CPU difference only means something when that gap is
+ * large.  Use a fresh text file (not a DUMP_ROUTE file: that is binary).
+ * Unset: nothing happens. */
 static FILE *qwen4_test_sel_file(uint32_t pos) {
     static int init = 0;
     static FILE *f = NULL;
@@ -72720,7 +72731,10 @@ static FILE *qwen4_test_sel_file(uint32_t pos) {
             f = fopen(path, "a");
             if (!f) fprintf(stderr, "ds4: DS4_TEST_QWEN4_DUMP_SEL: cannot open %s\n", path);
             p0 = 0; p1 = UINT32_MAX;
-            if (r && sscanf(r, "%u-%u", &p0, &p1) != 2) { p0 = 0; p1 = UINT32_MAX; }
+            if (r && r[0] && sscanf(r, "%u-%u", &p0, &p1) != 2) {
+                fprintf(stderr, "ds4: DS4_TEST_QWEN4_DUMP_SEL_POS: expected a-b, got '%s'; dumping all positions\n", r);
+                p0 = 0; p1 = UINT32_MAX;
+            }
         }
     }
     return f && pos >= p0 && pos <= p1 ? f : NULL;
@@ -72731,6 +72745,8 @@ static int qwen4_test_cmp_i32(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/* QSA block selection for the query at `pos`: complete blocks of ratio
+ * tokens ranked by relu-summed indexer scores, plus the incomplete tail. */
 static uint32_t qwen4_ref_select(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                                  qwen4_ref_state *st, const float *x, uint32_t pos, int32_t *sel) {
     const uint32_t ratio = 4u, Di = DS4_N_INDEXER_HEAD_DIM, Hi = DS4_N_INDEXER_HEAD;

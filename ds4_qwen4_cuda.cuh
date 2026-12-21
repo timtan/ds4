@@ -1190,21 +1190,24 @@ __global__ __launch_bounds__(256) void matrix_q4_register(float *out, const floa
 }
 
 
-/* DS4_CUDA_QWEN4_EXACT_MOE_PREFILL=1 (qwen_ios): the routed-expert prefill GEMMs
- * skip the half tiles (weights and activations rounded to half without a
- * residual) and use the TF32 register tiles with their correction terms.
- * Default off.  On a ~2,300-token h2 prefill the worst logit error against the
- * f32 CPU reference fell from 0.099 to 0.022 (Metal: 0.045) for 11% less
- * prefill throughput; decode is unaffected.  qwen_ios uses it for every Spark
- * verification, hidden-state extraction and data-generation run. */
+/* DS4_CUDA_QWEN4_EXACT_MOE_PREFILL=1 (qwen_ios): the routed-expert GEMMs of
+ * multi-row batches (prefill, and verify batches above the 8-row MoE matrix
+ * threshold) skip the half tiles (weights and activations rounded to half
+ * without a residual) and use the TF32 register tiles with their correction
+ * terms — the path --quality has always taken.  Default off.  Not covered:
+ * single-row decode (moe_mv, never half), the shared expert and dense
+ * projections (their own TF32 / cuBLAS paths).  No effect under --quality,
+ * DS4_CUDA_NO_TF32 or without tensor-core tiles (already off the half tiles).
+ * On a ~2,300-token h2 prefill the worst logit error against the f32 CPU
+ * reference fell from 0.099 to 0.022 (Metal: 0.045) for 11% less prefill
+ * throughput.  qwen_ios uses it for every Spark verification, hidden-state
+ * extraction and data-generation run.  Read on every call (tests toggle it). */
 static bool qwen4_exact_moe_prefill(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("DS4_CUDA_QWEN4_EXACT_MOE_PREFILL");
-        on = e && e[0] && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "ds4: CUDA Qwen exact MoE prefill on (no half tiles)\n");
-    }
-    return on != 0;
+    const char *e = getenv("DS4_CUDA_QWEN4_EXACT_MOE_PREFILL");
+    const bool on = e && e[0] && strcmp(e, "0") != 0;
+    static std::atomic<int> said{0};
+    if (on && !said.exchange(1)) fprintf(stderr, "ds4: CUDA Qwen exact MoE prefill on (no half tiles)\n");
+    return on;
 }
 
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
