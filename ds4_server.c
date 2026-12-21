@@ -17397,6 +17397,13 @@ static server_config parse_options(int argc, char **argv) {
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-disk-dir")) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--model-sha256")) {
+            c.engine.model_sha256 = need_arg(&i, argc, argv, arg);
+            uint8_t sha[32];
+            if (!ds4_model_sha256_parse(c.engine.model_sha256, sha)) {
+                fprintf(stderr, "ds4-server: invalid --model-sha256: expected exactly 64 hex digits; refusing to start\n");
+                exit(2);
+            }
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
             c.kv_disk_space_mb = (uint64_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-min-tokens")) {
@@ -24574,10 +24581,16 @@ static void test_kv_cache_model_identity(void) {
     memcpy(kc.model_fp, fb, sizeof(fb));
     TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768) < 0);
     TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);
-    setenv("DS4_TEST_KV_IGNORE_MODEL_ID", "1", 1);   /* known-bad control */
+    /* known-bad control; restore the caller's value so a suite-wide
+     * DS4_TEST_KV_IGNORE_MODEL_ID=1 also fails the later identity tests */
+    const char *ign = getenv("DS4_TEST_KV_IGNORE_MODEL_ID");
+    char *ign_saved = ign ? xstrdup(ign) : NULL;
+    setenv("DS4_TEST_KV_IGNORE_MODEL_ID", "1", 1);
     TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "model A rendered prefix and tail", 0, 2, 32768) >= 0);
     TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "legacy rendered prefix and tail", 0, 2, 32768) < 0);
-    unsetenv("DS4_TEST_KV_IGNORE_MODEL_ID");
+    if (ign_saved) setenv("DS4_TEST_KV_IGNORE_MODEL_ID", ign_saved, 1);
+    else unsetenv("DS4_TEST_KV_IGNORE_MODEL_ID");
+    free(ign_saved);
 
     /* the v1 file is the first victim even though it is the newest */
     uint64_t total = 0;
@@ -24597,6 +24610,74 @@ static void test_kv_cache_model_identity(void) {
         unlink(path);
         free(path);
     }
+    rmdir(dir);
+}
+
+/* qwen_ios: the full-file sha256 override is part of the identity: the same
+ * override on the same sampled lane matches, another override is a
+ * reason=model-mismatch miss, and the override differs from sampled-only. */
+typedef struct { int mismatch; } test_kv_sha_log;
+
+static void test_kv_sha_log_fn(void *ud, ds4_kvstore_log_type type, const char *msg) {
+    (void)type;
+    test_kv_sha_log *l = ud;
+    if (msg && strstr(msg, "reason=model-mismatch")) l->mismatch++;
+}
+
+static void test_kv_cache_model_sha256_override(void) {
+    const char *sha_a = "beba6d0d5c437e007461231f27c5243411c08beeb90ccb82c80f9ebdaee2641f";
+    const char *sha_a_upper = "BEBA6D0D5C437E007461231F27C5243411C08BEEB90CCB82C80F9EBDAEE2641F";
+    const char *sha_b = "feb3f00865752b1b518851eb8e369a2a706ac78b0b5bd72034d6507aa11063e2";
+    const uint64_t lane[2] = {0x0123456789abcdefull, 0xfedcba9876543210ull};  /* one sampled file */
+    uint8_t fa[DS4_MODEL_FP_BYTES], fa2[DS4_MODEL_FP_BYTES], fb[DS4_MODEL_FP_BYTES], f0[DS4_MODEL_FP_BYTES];
+    TEST_ASSERT(ds4_model_identity_for_test(lane, sha_a, fa));
+    TEST_ASSERT(ds4_model_identity_for_test(lane, sha_a_upper, fa2));
+    TEST_ASSERT(ds4_model_identity_for_test(lane, sha_b, fb));
+    TEST_ASSERT(ds4_model_identity_for_test(lane, NULL, f0));
+    TEST_ASSERT(!memcmp(fa, fa2, sizeof(fa)));
+    TEST_ASSERT(memcmp(fa, fb, sizeof(fa)) != 0);
+    TEST_ASSERT(memcmp(fa, f0, sizeof(fa)) != 0);
+    uint8_t junk[DS4_MODEL_FP_BYTES];
+    TEST_ASSERT(!ds4_model_identity_for_test(lane, "beba6d0d", junk));              /* short */
+    TEST_ASSERT(!ds4_model_identity_for_test(lane, "", junk));
+    char bad[66];
+    snprintf(bad, sizeof(bad), "%.63sg", sha_a);                                     /* non-hex */
+    TEST_ASSERT(!ds4_model_identity_for_test(lane, bad, junk));
+    snprintf(bad, sizeof(bad), "%s0", sha_a);                                        /* 65 digits */
+    TEST_ASSERT(!ds4_model_identity_for_test(lane, bad, junk));
+
+    char tmpl[] = "/tmp/ds4-kv-model-sha-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    const char *text = "sha override rendered prefix";
+    test_kv_write_fp_file(dir, text, fa, 2, 100);
+
+    test_kv_sha_log log = {0};
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    kc.log = test_kv_sha_log_fn;
+    kc.log_ud = &log;
+    memcpy(kc.model_fp, fa2, sizeof(fa2));   /* same override (restart) -> load */
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "sha override rendered prefix and tail", 0, 2, 32768) >= 0);
+    TEST_ASSERT(log.mismatch == 0);
+    memcpy(kc.model_fp, fb, sizeof(fb));     /* other override, same file -> miss */
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "sha override rendered prefix and tail", 0, 2, 32768) < 0);
+    TEST_ASSERT(log.mismatch == 1);
+    memcpy(kc.model_fp, f0, sizeof(f0));     /* written with the override, read without -> miss */
+    TEST_ASSERT(ds4_kvstore_find_text_prefix(&kc, "sha override rendered prefix and tail", 0, 2, 32768) < 0);
+    TEST_ASSERT(log.mismatch == 2);
+
+    kv_cache_close(&kc);
+    char sha[41];
+    sha1_bytes_hex(text, strlen(text), sha);
+    char name[44];
+    snprintf(name, sizeof(name), "%.40s.kv", sha);
+    char *path = path_join(dir, name);
+    unlink(path);
+    free(path);
     rmdir(dir);
 }
 
@@ -26073,6 +26154,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
     test_kv_cache_model_identity();
+    test_kv_cache_model_sha256_override();
     test_kv_cache_lookup_rejects_stale_payload_abi();
     test_kv_cache_eviction_values_fresh_snapshots();
     test_kv_cache_eviction_prefers_anchor_reason();

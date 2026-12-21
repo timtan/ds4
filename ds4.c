@@ -45223,6 +45223,8 @@ typedef enum {
 struct ds4_engine {
     char *model_path;
     uint64_t model_fp_lane[2];   /* qwen_ios: ds4_engine_model_fingerprint */
+    uint8_t model_sha256[32];    /* qwen_ios: full-file sha256 override */
+    bool model_sha256_set;
     uint64_t ds41_session_bytes;
     uint64_t qwen4_session_bytes;
     ds4_model model;
@@ -76276,13 +76278,86 @@ static void engine_model_fp_fold(ds4_engine *e, const ds4_model *m, const char *
             (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6);
 }
 
-void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]) {
-    const uint64_t a = e ? model_fp_finish64(e->model_fp_lane[0] ^ model_fp_rotl(e->model_fp_lane[1], 17)) : 0;
-    const uint64_t b = e ? model_fp_finish64(e->model_fp_lane[1] + a) : 0;
+static void model_fp_bytes(const uint64_t lane[2], uint8_t out[DS4_MODEL_FP_BYTES]) {
+    const uint64_t a = lane ? model_fp_finish64(lane[0] ^ model_fp_rotl(lane[1], 17)) : 0;
+    const uint64_t b = lane ? model_fp_finish64(lane[1] + a) : 0;
     for (int i = 0; i < 8; i++) {
         out[i] = (uint8_t)(a >> (8 * i));
         out[8 + i] = (uint8_t)(b >> (8 * i));
     }
+}
+
+void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]) {
+    model_fp_bytes(e ? e->model_fp_lane : NULL, out);
+}
+
+/* qwen_ios: the full-file sha256 after the sampled fold.  A tag word first,
+ * so the lane cannot collide with a sampled-only identity by construction. */
+static void model_fp_fold_sha256(uint64_t h[2], const uint8_t sha[32]) {
+    model_fp_word(h, 0x7368613235362d69ull);   /* "sha256-i" */
+    model_fp_update(h, sha, 32);
+}
+
+bool ds4_model_sha256_parse(const char *hex, uint8_t out[32]) {
+    if (!hex || strlen(hex) != 64) return false;
+    for (int i = 0; i < 64; i++) {
+        const char c = hex[i];
+        int v;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+        else return false;
+        if (i & 1) out[i / 2] = (uint8_t)(out[i / 2] | v);
+        else out[i / 2] = (uint8_t)(v << 4);
+    }
+    return true;
+}
+
+bool ds4_model_identity_for_test(const uint64_t lane[2], const char *sha256_hex,
+                                 uint8_t out[DS4_MODEL_FP_BYTES]) {
+    uint64_t h[2] = {lane[0], lane[1]};
+    if (sha256_hex) {
+        uint8_t sha[32];
+        if (!ds4_model_sha256_parse(sha256_hex, sha)) return false;
+        model_fp_fold_sha256(h, sha);
+    }
+    model_fp_bytes(h, out);
+    return true;
+}
+
+/* qwen_ios: resolve the sha256 override (option, else environment).  Returns
+ * false (logged) on a value that is not 64 hex digits; empty = unset. */
+static bool engine_model_sha256_resolve(ds4_engine *e, const ds4_engine_options *opt) {
+    const char *src = "--model-sha256";
+    const char *v = opt->model_sha256;
+    if (!v || !v[0]) {
+        src = "DS4_MODEL_IDENTITY_SHA256";
+        v = getenv(src);
+    }
+    if (!v || !v[0]) return true;
+    if (!ds4_model_sha256_parse(v, e->model_sha256)) {
+        fprintf(stderr, "ds4: invalid %s: expected exactly 64 hex digits, got %zu characters; refusing to start\n",
+                src, strlen(v));
+        return false;
+    }
+    e->model_sha256_set = true;
+    return true;
+}
+
+/* qwen_ios: after the main model's sampled fold; logs the identity source once. */
+static void engine_model_fp_fold_sha256(ds4_engine *e) {
+    if (!e->model_sha256_set) {
+        ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity: sampled only\n");
+        return;
+    }
+    model_fp_fold_sha256(e->model_fp_lane, e->model_sha256);
+    uint8_t fp[DS4_MODEL_FP_BYTES];
+    ds4_engine_model_fingerprint(e, fp);
+    char hex[2 * DS4_MODEL_FP_BYTES + 1], sha12[13];
+    for (int i = 0; i < DS4_MODEL_FP_BYTES; i++) snprintf(hex + 2 * i, 3, "%02x", fp[i]);
+    for (int i = 0; i < 6; i++) snprintf(sha12 + 2 * i, 3, "%02x", e->model_sha256[i]);
+    ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity: sampled+sha256 %s\n", sha12);
+    ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity %s after sha256\n", hex);
 }
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
@@ -76320,6 +76395,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->ssd_streaming_full_layers_set = opt->ssd_streaming_full_layers_set;
     e->distributed = opt->distributed;
     e->power_percent = opt->power_percent > 0 ? opt->power_percent : 100;
+    if (!engine_model_sha256_resolve(e, opt)) {
+        free(e);
+        *out = NULL;
+        return 1;
+    }
     const bool external_vision = opt->vision_path && opt->vision_path[0];
     if (external_vision) {
         if (opt->backend != DS4_BACKEND_METAL &&
@@ -76442,6 +76522,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     engine_model_fp_fold(e, &e->model, "model");
+    engine_model_fp_fold_sha256(e);
     if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
                         "The split model reads n-grams from disk by default.\n");

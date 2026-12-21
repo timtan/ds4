@@ -198,6 +198,11 @@ typedef struct {
      * (ds4_engine_qwen_ios_vision_release).  Only with Qwen4 + Metal SSD
      * streaming and a loaded encoder (ds4_engine_qwen_ios_vision_on_demand). */
     bool qwen_ios_vision_on_demand;
+    /* qwen_ios: the model file's full sha256 as 64 hex digits, folded into the
+     * KV model identity (ds4_engine_model_fingerprint).  NULL / empty = the
+     * DS4_MODEL_IDENTITY_SHA256 environment variable; both unset / empty =
+     * sampled identity only.  Anything else than 64 hex digits fails the open. */
+    const char *model_sha256;
     bool first_token_test;
     bool metal_graph_test;
     bool load_slice;
@@ -340,9 +345,19 @@ int ds4_engine_model_id(ds4_engine *e);
  * quantizations of one architecture (same routed bits) share it; this one is
  * a 128-bit hash of the file size, the whole GGUF directory (metadata + tensor
  * names / shapes / types / offsets) and fixed samples of tensor data, plus the
- * same for a separate --mtp-model file.  Computed once at load. */
+ * same for a separate --mtp-model file.  Computed once at load.
+ * With ds4_engine_options.model_sha256 (or DS4_MODEL_IDENTITY_SHA256) the 32
+ * bytes of the model file's full sha256 are folded in after the main model's
+ * sampled fold, so two files that differ only outside the samples differ. */
 #define DS4_MODEL_FP_BYTES 16
 void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]);
+/* qwen_ios: parse exactly 64 hex digits (either case) into 32 bytes. */
+bool ds4_model_sha256_parse(const char *hex, uint8_t out[32]);
+/* qwen_ios test hook: the identity an engine whose sampled folds left `lane`
+ * would report, with `sha256_hex` folded in as at load (NULL = sampled only).
+ * The engine's own code path; false when sha256_hex is not 64 hex digits. */
+bool ds4_model_identity_for_test(const uint64_t lane[2], const char *sha256_hex,
+                                 uint8_t out[DS4_MODEL_FP_BYTES]);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
