@@ -64902,6 +64902,12 @@ struct ds4_session {
     float *qwen4_verify_logits;
     uint64_t qwen4_spec_cycles;
     uint64_t qwen4_spec_accepted;
+    /* qwen_ios S1 test hooks (default off, zeroed by calloc): teacher tokens
+     * a verify accepts instead of the target argmax, and the row count of the
+     * last spec cycle's verify pass (0 = plain eval). */
+    int qwen4_test_force[2];
+    int qwen4_test_force_n;
+    uint32_t qwen4_test_last_rows;
 #endif
     uint32_t glm_dense_cache_len;
     /* GLM MTP speculative state.  parent is the token that conditioned the
@@ -80396,6 +80402,26 @@ static bool qwen4_spec_force_accept(void) {
     return getenv("DS4_QWEN4_SPEC_FORCE_ACCEPT") != NULL;
 }
 
+/* qwen_ios S1 known-bads (test-only, default off):
+ *   DS4_TEST_QWEN4_INJECT_DRAFT=1         every MTP draft becomes draft+1 (a wrong drafter)
+ *   DS4_TEST_QWEN4_INJECT_VERIFY_LOGIT=x  adds x to the odd-id logits of every verify row */
+static int qwen4_test_draft(int d) {
+    static int inject = -1;
+    if (inject < 0) inject = getenv("DS4_TEST_QWEN4_INJECT_DRAFT") != NULL;
+    return inject && d >= 0 ? (int)(((uint32_t)d + 1u) % DS4_N_VOCAB) : d;
+}
+
+static float qwen4_test_verify_logit(void) {
+    static int init;
+    static float v;
+    if (!init) {
+        const char *e = getenv("DS4_TEST_QWEN4_INJECT_VERIFY_LOGIT");
+        v = e && e[0] ? strtof(e, NULL) : 0.0f;
+        init = 1;
+    }
+    return v;
+}
+
 /* draft the token after `parent` from row `row` of the last forward, at idx */
 static void qwen4_session_draft(ds4_session *s, uint32_t row, int parent, uint32_t idx) {
     int d = -1;
@@ -80533,13 +80559,14 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         if (qwen4_spec_trace()) {
             fprintf(stderr, "ds4: spec pos %u token %d plain\n", pos, first_token);
         }
+        s->qwen4_test_last_rows = 0;
         accepted[0] = first_token;
         return 1;
     }
     s->glm_mtp_have = 0;
     s->glm_mtp_have2 = false;
-    const int d = s->glm_mtp_draft;
-    const int d2 = deep ? s->glm_mtp_draft2 : -1;
+    const int d = qwen4_test_draft(s->glm_mtp_draft);
+    const int d2 = deep ? qwen4_test_draft(s->glm_mtp_draft2) : -1;
     const int toks[3] = { first_token, d, d2 };
     const uint32_t T = deep ? 3u : 2u;
     /* Three verifier rows plus the logits before the block, for exact rewinds. */
@@ -80578,16 +80605,24 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         return -1;
     }
     s->qwen4_spec_cycles++;
+    s->qwen4_test_last_rows = T;
+    if (qwen4_test_verify_logit() != 0.0f) {
+        for (uint32_t r = 0; r < T; r++)
+            for (uint32_t i = 1; i < V; i += 2) rows[(size_t)r * V + i] += qwen4_test_verify_logit();
+    }
     s->qwen4_rewound = false;
     token_vec_push(&s->checkpoint, first_token);
     s->checkpoint_valid = true;
     s->mtp_draft_valid = false;
     const float *target = session_sampling_logits(s, rows, toks, 1);
-    bool accept = !match_sample && (sample_argmax(target, V) == d || qwen4_spec_force_accept());
+    const bool forced = s->qwen4_test_force_n > 0;   /* S1 teacher forcing */
+    bool accept = !match_sample && (forced ? d == s->qwen4_test_force[0]
+                                           : (sample_argmax(target, V) == d || qwen4_spec_force_accept()));
     bool accept2 = false;
     if (deep) {
         const float *second = session_sampling_logits(s, rows + V, toks, 2);
-        accept2 = accept && (sample_argmax(second, V) == d2 || qwen4_spec_force_accept());
+        accept2 = accept && (forced ? s->qwen4_test_force_n > 1 && d2 == s->qwen4_test_force[1]
+                                    : (sample_argmax(second, V) == d2 || qwen4_spec_force_accept()));
     }
     int replacement = -1, next_parent = -1;
     if (match_sample) {
@@ -83096,6 +83131,34 @@ int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
     out->logit = s->logits[token];
     out->logprob = isfinite(out->logit) ? (float)((double)out->logit - logsum) : DS4_NEG_INF;
     return 1;
+}
+
+/* qwen_ios S1 test hooks (Qwen4 MTP). force_next: the next spec cycle(s)
+ * accept a draft iff it equals next[0] (and the chained draft next[1]) —
+ * teacher-forced verify; n = 0 restores argmax acceptance. verify_rows:
+ * copies the rows of the last spec cycle's verify pass and returns their
+ * count (0 when that cycle ran a plain one-token eval). */
+void ds4_session_test_qwen4_force_next(ds4_session *s, const int *next, int n) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (!s) return;
+    s->qwen4_test_force_n = n < 0 ? 0 : (n > 2 ? 2 : n);
+    for (int i = 0; i < s->qwen4_test_force_n; i++) s->qwen4_test_force[i] = next[i];
+#else
+    (void)s; (void)next; (void)n;
+#endif
+}
+
+int ds4_session_test_qwen4_verify_rows(ds4_session *s, float *out, int cap_rows) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (!s || !s->qwen4_verify_logits || s->qwen4_test_last_rows == 0) return 0;
+    const int n = (int)s->qwen4_test_last_rows;
+    if (!out || cap_rows < n) return -1;
+    memcpy(out, s->qwen4_verify_logits, (size_t)n * DS4_N_VOCAB * sizeof(float));
+    return n;
+#else
+    (void)s; (void)out; (void)cap_rows;
+    return 0;
+#endif
 }
 
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {

@@ -1326,8 +1326,174 @@ static int run_qwen4_tf(ds4_engine *engine, const cli_config *cfg) {
     return rc;
 }
 
+/* qwen_ios S1 MTP check (test-only; off unless DS4_TEST_QWEN4_SEQ is set).
+ * Runs several sequences through the production session API, one fresh
+ * session each, and records the logits that pick every token:
+ *   DS4_TEST_QWEN4_SEQ=<file>      one case per line: "P:id,id,..." — sync the
+ *                                  first P ids (the prompt) like a generation
+ *   DS4_TEST_QWEN4_SEQ_OUT=<file>  [rows][vocab] f32, all cases in order
+ *   DS4_TEST_QWEN4_SEQ_GEN=N       free greedy: generate N tokens after the
+ *                                  prompt (ids past P are ignored, EOS too)
+ *   otherwise teacher forcing: feed ids P..n-1 one by one.
+ * With --mtp each step goes through ds4_session_eval_speculative_argmax; in
+ * teacher-forced mode the verify accepts a draft iff it equals the next
+ * teacher token (ds4_session_test_qwen4_force_next), so on a model's own
+ * greedy trajectory the passes are those of the free run.  Per case prints
+ *   seq <i> pos p0,p1,..   (position whose next-token logits each row holds)
+ *   seq <i> kind s,p,a,b,..(s = prompt sync, p = plain eval, a/b/c = verify row 0/1/2)
+ *   seq <i> ids t0,t1,..   (generated or teacher tokens after the prompt)
+ *   seq <i> spec cycles C accepted A */
+static int run_qwen4_seq(ds4_engine *engine, const cli_config *cfg) {
+    const char *path = getenv("DS4_TEST_QWEN4_SEQ");
+    const char *out_path = getenv("DS4_TEST_QWEN4_SEQ_OUT");
+    const char *gen_env = getenv("DS4_TEST_QWEN4_SEQ_GEN");
+    const int gen = gen_env && gen_env[0] ? atoi(gen_env) : 0;
+    const bool mtp = ds4_engine_mtp_draft_tokens(engine) > 1;   /* same test as run_generation */
+    FILE *in = path ? fopen(path, "r") : NULL;
+    FILE *of = out_path ? fopen(out_path, "wb") : NULL;
+    if (!in || !of) {
+        fprintf(stderr, "ds4: DS4_TEST_QWEN4_SEQ needs a readable case file and DS4_TEST_QWEN4_SEQ_OUT\n");
+        if (in) fclose(in);
+        if (of) fclose(of);
+        return 1;
+    }
+    const int V = 1 << 19;
+    float *row = malloc((size_t)V * sizeof(float));
+    float *vrows = malloc((size_t)4 * V * sizeof(float));
+    size_t cap_line = 1 << 22;
+    char *line = malloc(cap_line);
+    int rc = 0, ncase = 0, last_vocab = 0;
+    while (rc == 0 && fgets(line, (int)cap_line, in)) {
+        ds4_tokens ids = {0};
+        char *p = line;
+        const int P = (int)strtol(p, &p, 10);
+        if (*p == ':') p++;
+        while (*p) {
+            char *end;
+            const long v = strtol(p, &end, 10);
+            if (end == p) { p++; continue; }
+            ds4_tokens_push(&ids, (int)v);
+            p = end;
+        }
+        if (P < 1 || P > ids.len || (!gen && P >= ids.len)) {
+            fprintf(stderr, "ds4: DS4_TEST_QWEN4_SEQ case %d: bad prompt length %d (%d ids)\n", ncase, P, ids.len);
+            ds4_tokens_free(&ids);
+            rc = 1;
+            break;
+        }
+        const int n_steps = gen ? gen : ids.len - P;
+        ds4_session *s = NULL;
+        char err[256] = {0};
+        if (ds4_session_create(&s, engine, cfg->gen.ctx_size) != 0) {
+            fprintf(stderr, "ds4: DS4_TEST_QWEN4_SEQ needs a graph session backend\n");
+            ds4_tokens_free(&ids);
+            rc = 1;
+            break;
+        }
+        ds4_tokens pre = {0};
+        for (int j = 0; j < P; j++) ds4_tokens_push(&pre, ids.v[j]);
+        rc = ds4_session_sync(s, &pre, err, sizeof(err));
+        /* greedy picks like the CLI: argmax after the presence penalty
+         * (0 unless --nothink / --presence-penalty) */
+        ds4_session_begin_sampling(s, cfg->gen.sampling.presence_penalty);
+        uint64_t rng = 1;
+        ds4_tokens_free(&pre);
+        int *pos = malloc(((size_t)n_steps + 4) * sizeof(int));
+        char *kind = malloc((size_t)n_steps + 4);
+        int *toks = malloc(((size_t)n_steps + 4) * sizeof(int));
+        int nrow = 0, ntok = 0, cycles = 0, acc = 0;
+        int vocab = 0;
+        if (rc == 0) {
+            vocab = ds4_session_copy_logits(s, row, V);
+            rc = vocab > 0 && fwrite(row, sizeof(float), (size_t)vocab, of) == (size_t)vocab ? 0 : 1;
+            pos[nrow] = P - 1; kind[nrow++] = 's';
+        }
+        /* ntok tokens committed after the prompt; logits rows cover positions P-1 .. P+ntok-1 */
+        while (rc == 0 && ntok < n_steps) {
+            const int tok = gen ? ds4_session_sample(s, 0.0f, 0, 1.0f, 0.0f, &rng) : ids.v[P + ntok];
+            toks[ntok] = tok;
+            if (ntok + 1 == n_steps) { ntok++; break; }   /* last token needs no forward */
+            int accepted[4] = {0};
+            int n = 1;
+            if (mtp) {
+                int next[2];
+                int nf = 0;
+                if (!gen) for (; nf < 2 && P + ntok + 1 + nf < ids.len; nf++) next[nf] = ids.v[P + ntok + 1 + nf];
+                ds4_session_test_qwen4_force_next(s, next, nf);
+                if (!gen && nf == 0) {   /* teacher ends here: plain eval */
+                    rc = ds4_session_eval(s, tok, err, sizeof(err));
+                    accepted[0] = tok;
+                } else {
+                    /* never commit past the last needed row: n <= n_steps - 1 - ntok */
+                    const int cap = n_steps - 1 - ntok > 3 ? 3 : n_steps - 1 - ntok;
+                    n = ds4_session_eval_speculative_argmax(s, tok, cap, -1, accepted, cap, err, sizeof(err));
+                    if (n <= 0) rc = 1;
+                }
+                ds4_session_test_qwen4_force_next(s, NULL, 0);
+            } else {
+                rc = ds4_session_eval(s, tok, err, sizeof(err));
+                accepted[0] = tok;
+            }
+            if (rc != 0) break;
+            for (int k = 0; k < n; k++) ds4_session_note_output(s, accepted[k]);
+            const int nv = mtp ? ds4_session_test_qwen4_verify_rows(s, vrows, 4) : 0;
+            if (nv < 0) { rc = 1; break; }
+            if (nv > 0) cycles++, acc += n - 1;
+            for (int k = 0; k < n && rc == 0; k++) {
+                if (k > 0) {
+                    if (!gen && accepted[k] != ids.v[P + ntok + k]) {
+                        fprintf(stderr, "ds4: DS4_TEST_QWEN4_SEQ case %d: committed %d, teacher %d\n",
+                                ncase, accepted[k], ids.v[P + ntok + k]);
+                        rc = 1;
+                        break;
+                    }
+                    toks[ntok + k] = accepted[k];
+                }
+                const float *src;
+                if (nv > 0) src = vrows + (size_t)k * (size_t)vocab;   /* rows are packed at the model vocab */
+                else { vocab = ds4_session_copy_logits(s, row, V); src = row; }
+                if (nv > 0 && k == n - 1) {   /* the committed state's logits are this row */
+                    ds4_session_copy_logits(s, row, V);
+                    if (memcmp(row, src, (size_t)vocab * sizeof(float)) != 0) {
+                        fprintf(stderr, "ds4: DS4_TEST_QWEN4_SEQ case %d: verify row %d differs from session logits\n", ncase, k);
+                        rc = 1;
+                        break;
+                    }
+                }
+                if (fwrite(src, sizeof(float), (size_t)vocab, of) != (size_t)vocab) { rc = 1; break; }
+                pos[nrow] = P + ntok + k;
+                kind[nrow++] = nv > 0 ? (char)('a' + k) : 'p';
+            }
+            ntok += n;
+        }
+        if (rc == 0) {
+            last_vocab = vocab;
+            printf("seq %d pos ", ncase);
+            for (int i = 0; i < nrow; i++) printf("%s%d", i ? "," : "", pos[i]);
+            printf("\nseq %d kind ", ncase);
+            for (int i = 0; i < nrow; i++) printf("%s%c", i ? "," : "", kind[i]);
+            printf("\nseq %d ids ", ncase);
+            for (int i = 0; i < ntok; i++) printf("%s%d", i ? "," : "", toks[i]);
+            printf("\nseq %d spec cycles %d accepted %d\n", ncase, cycles, acc);
+            fflush(stdout);
+        } else {
+            fprintf(stderr, "ds4: DS4_TEST_QWEN4_SEQ case %d failed: %s\n", ncase, err);
+        }
+        free(pos); free(kind); free(toks);
+        ds4_session_free(s);
+        ds4_tokens_free(&ids);
+        ncase++;
+    }
+    if (rc == 0) printf("seq_vocab: %d\nseq_cases: %d\n", last_vocab, ncase);
+    fclose(in);
+    if (fclose(of) != 0) rc = 1;
+    free(line); free(row); free(vrows);
+    return rc;
+}
+
 static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     if (getenv("DS4_TEST_QWEN4_TF")) return run_qwen4_tf(engine, cfg);
+    if (getenv("DS4_TEST_QWEN4_SEQ")) return run_qwen4_seq(engine, cfg);
     ds4_tokens prompt = {0};
     build_prompt(engine, &cfg->gen, &prompt);
 

@@ -590,6 +590,9 @@ uint64_t ds4_test_ds41_batch_count(void);
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k);
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out);
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap);
+/* qwen_ios S1 test hooks (Qwen4 MTP; see ds4.c). */
+void ds4_session_test_qwen4_force_next(ds4_session *s, const int *next, int n);
+int ds4_session_test_qwen4_verify_rows(ds4_session *s, float *out, int cap_rows);
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
 /* Pay the one-time first-submission GPU cost outside any measured window;
  * used by the TP worker right after session create (no-op on CPU/GLM). */
