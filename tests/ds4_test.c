@@ -7453,6 +7453,56 @@ static void test_qwen_ios_reopen(void) {
 }
 #endif
 
+/* qwen_ios S1 MTP: the FORCE_ROUTE_WEIGHTS loader accepts a parallel file and
+ * rejects one record too many, a record cut in half, and a pos/layer mismatch
+ * without reading past its buffer. */
+static void test_qwen_ios_route_weights(void) {
+    enum { N = 3 };
+    const int K = ds4_test_qwen4_route_k(), W = 2 + K;
+    int32_t *route = calloc((size_t)N * W, sizeof(int32_t)), *wrec = calloc((size_t)(N + 1) * W, sizeof(int32_t));
+    TEST_ASSERT(route && wrec);
+    for (int i = 0; i < N + 1; i++) {
+        wrec[i * W] = i; wrec[i * W + 1] = 7;
+        for (int k = 0; k < K; k++) { const float v = 0.125f * (float)(i + k); memcpy(&wrec[i * W + 2 + k], &v, 4); }
+        if (i < N) { route[i * W] = i; route[i * W + 1] = 7; for (int k = 0; k < K; k++) route[i * W + 2 + k] = k; }
+    }
+    char path[] = "/tmp/ds4-test-routew-XXXXXX";
+    const int fd = mkstemp(path);
+    TEST_ASSERT(fd >= 0);
+    close(fd);
+    char err[512];
+    const size_t rs = W * sizeof(int32_t);
+    struct { size_t bytes; int ok; const char *what; } cases[] = {
+        { N * rs, 1, "parallel" },
+        { (N + 1) * rs, 0, "one record too long" },
+        { N * rs - rs / 2, 0, "truncated mid-record" },
+        { 0, 0, "empty" },
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        FILE *f = fopen(path, "wb");
+        TEST_ASSERT(f != NULL);
+        TEST_ASSERT(fwrite(wrec, 1, cases[c].bytes, f) == cases[c].bytes);
+        fclose(f);
+        err[0] = 0;
+        float *w = ds4_test_qwen4_load_route_weights(path, route, N, err, sizeof(err));
+        TEST_ASSERT((w != NULL) == cases[c].ok);
+        if (w) TEST_ASSERT(w[(N - 1) * K + 1] == 0.125f * (float)(N - 1 + 1));
+        else TEST_ASSERT(err[0] != 0);
+        free(w);
+    }
+    /* order mismatch: record 1 claims layer 8 */
+    wrec[1 * W + 1] = 8;
+    FILE *f = fopen(path, "wb");
+    TEST_ASSERT(f != NULL);
+    TEST_ASSERT(fwrite(wrec, rs, N, f) == N);
+    fclose(f);
+    TEST_ASSERT(ds4_test_qwen4_load_route_weights(path, route, N, err, sizeof(err)) == NULL);
+    TEST_ASSERT(strstr(err, "record 1") != NULL);
+    unlink(path);
+    free(route);
+    free(wrec);
+}
+
 static void test_server_unit_group(void) {
     ds4_server_unit_tests_run();
 }
@@ -7491,6 +7541,7 @@ static const ds4_test_entry test_entries[] = {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     {"--qwen-ios-reopen", "qwen-ios-reopen", "qwen_ios: open/close models in one process gives the address space back", test_qwen_ios_reopen},
 #endif
+    {"--qwen-ios-route-weights", "qwen-ios-route-weights", "qwen_ios: FORCE_ROUTE_WEIGHTS loader rejects wrong-size files", test_qwen_ios_route_weights},
     {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 };
 

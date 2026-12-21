@@ -595,6 +595,11 @@ void ds4_session_test_qwen4_force_next(ds4_session *s, const int *next, int n);
 int ds4_session_test_qwen4_verify_rows(ds4_session *s, float *out, int cap_rows);
 /* Route/weight/gap test files whose path has "%d" now refer to case c. */
 void ds4_test_qwen4_route_case(int c);
+/* Load a DS4_TEST_QWEN4_DUMP_ROUTE_WEIGHTS file parallel to n_route route
+ * records ({pos, layer, ids[k]} int32); NULL + err on any mismatch. */
+int ds4_test_qwen4_route_k(void);   /* ids per route record */
+float *ds4_test_qwen4_load_route_weights(const char *path, const int32_t *route, uint64_t n_route,
+                                         char *err, size_t errlen);
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
 /* Pay the one-time first-submission GPU cost outside any measured window;
  * used by the TP worker right after session create (no-op on CPU/GLM). */

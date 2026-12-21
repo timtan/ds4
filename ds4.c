@@ -62471,28 +62471,10 @@ static void qwen4_test_load_force_route(void) {
          * the forced rows take the reference's exact ids, order and weights
          * instead of renormalizing this run's router softmax on the host. */
         if (qwen4_test_case_path(getenv("DS4_TEST_QWEN4_FORCE_ROUTE_WEIGHTS"), fw, sizeof(fw))) {
-            const uint64_t K = DS4_N_EXPERT_USED, rs = (2u + K) * sizeof(int32_t);
-            FILE *f = fopen(fw, "rb");
-            if (!f) { fprintf(stderr, "ds4: DS4_TEST_QWEN4_FORCE_ROUTE_WEIGHTS: cannot open %s\n", fw); exit(1); }
-            int32_t *w = xmalloc((size_t)(g_qwen4_test.n_route * rs + 1));
-            const size_t got = fread(w, rs, g_qwen4_test.n_route + 1, f);
-            fclose(f);
-            if (got != g_qwen4_test.n_route) {
-                fprintf(stderr, "ds4: DS4_TEST_QWEN4_FORCE_ROUTE_WEIGHTS: %zu records, route has %llu\n",
-                        got, (unsigned long long)g_qwen4_test.n_route);
-                exit(1);
-            }
-            g_qwen4_test.route_w = xmalloc((size_t)(g_qwen4_test.n_route * K * sizeof(float)));
-            for (uint64_t i = 0; i < g_qwen4_test.n_route; i++) {
-                const int32_t *r = g_qwen4_test.route + i * (2u + K), *q = w + i * (2u + K);
-                if (q[0] != r[0] || q[1] != r[1]) {
-                    fprintf(stderr, "ds4: DS4_TEST_QWEN4_FORCE_ROUTE_WEIGHTS: record %llu is pos %d layer %d, route has pos %d layer %d\n",
-                            (unsigned long long)i, q[0], q[1], r[0], r[1]);
-                    exit(1);
-                }
-                memcpy(g_qwen4_test.route_w + i * K, q + 2, K * sizeof(float));
-            }
-            free(w);
+            char err[512];
+            g_qwen4_test.route_w = ds4_test_qwen4_load_route_weights(fw, g_qwen4_test.route, g_qwen4_test.n_route,
+                                                                     err, sizeof(err));
+            if (!g_qwen4_test.route_w) { fprintf(stderr, "ds4: DS4_TEST_QWEN4_FORCE_ROUTE_WEIGHTS: %s\n", err); exit(1); }
         }
     }
 }
@@ -83273,6 +83255,60 @@ int ds4_session_test_qwen4_verify_rows(ds4_session *s, float *out, int cap_rows)
     (void)s; (void)out; (void)cap_rows;
     return 0;
 #endif
+}
+
+/* qwen_ios S1 MTP: read a DS4_TEST_QWEN4_DUMP_ROUTE_WEIGHTS file, records
+ * {i32 pos, i32 layer, f32 w[k]}, that must be parallel to the n_route
+ * FORCE_ROUTE records (same count, same pos/layer per record).  Sizes the file
+ * first and reads exactly n records; returns malloc'd [n_route][k] weights, or
+ * NULL with err set (wrong size, partial record, count or order mismatch). */
+int ds4_test_qwen4_route_k(void) { return (int)DS4_N_EXPERT_USED; }
+
+float *ds4_test_qwen4_load_route_weights(const char *path, const int32_t *route, uint64_t n_route,
+                                         char *err, size_t errlen) {
+    const uint64_t K = DS4_N_EXPERT_USED, rs = (2u + K) * sizeof(int32_t);
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) { snprintf(err, errlen, "cannot open %s", path ? path : "(null)"); return NULL; }
+    long bytes = -1;
+    if (fseek(f, 0, SEEK_END) == 0) bytes = ftell(f);
+    if (bytes < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        snprintf(err, errlen, "cannot size %s", path);
+        return NULL;
+    }
+    if ((uint64_t)bytes % rs != 0) {
+        fclose(f);
+        snprintf(err, errlen, "%s has %ld bytes, not a multiple of the %llu-byte record (truncated?)", path, bytes,
+                 (unsigned long long)rs);
+        return NULL;
+    }
+    if ((uint64_t)bytes / rs != n_route || n_route == 0) {
+        fclose(f);
+        snprintf(err, errlen, "%s has %llu records, route has %llu", path, (unsigned long long)((uint64_t)bytes / rs),
+                 (unsigned long long)n_route);
+        return NULL;
+    }
+    int32_t *w = malloc((size_t)(n_route * rs));
+    float *out = malloc((size_t)(n_route * K * sizeof(float)));
+    const bool read_ok = w && out && fread(w, rs, n_route, f) == n_route;
+    fclose(f);
+    if (!read_ok) {
+        free(w); free(out);
+        snprintf(err, errlen, "short read of %s", path);
+        return NULL;
+    }
+    for (uint64_t i = 0; i < n_route; i++) {
+        const int32_t *r = route + i * (2u + K), *q = w + i * (2u + K);
+        if (q[0] != r[0] || q[1] != r[1]) {
+            snprintf(err, errlen, "record %llu is pos %d layer %d, route has pos %d layer %d",
+                     (unsigned long long)i, q[0], q[1], r[0], r[1]);
+            free(w); free(out);
+            return NULL;
+        }
+        memcpy(out + i * K, q + 2, K * sizeof(float));
+    }
+    free(w);
+    return out;
 }
 
 void ds4_test_qwen4_route_case(int c) {
