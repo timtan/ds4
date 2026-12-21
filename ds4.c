@@ -76353,7 +76353,7 @@ static bool engine_model_sha256_resolve(ds4_engine *e, const ds4_engine_options 
     if (r == 1 && env && env[0] && strcasecmp(env, opt->model_sha256))
         fprintf(stderr, "ds4: warning: --model-sha256 overrides a different DS4_MODEL_IDENTITY_SHA256\n");
     e->model_sha256_set = r > 0;
-    e->model_sha256_src = r == 1 ? "flag" : "env";
+    e->model_sha256_src = r == 1 ? "flag" : r == 2 ? "env" : NULL;
     return true;
 }
 
