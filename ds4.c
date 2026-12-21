@@ -45225,6 +45225,7 @@ struct ds4_engine {
     uint64_t model_fp_lane[2];   /* qwen_ios: ds4_engine_model_fingerprint */
     uint8_t model_sha256[32];    /* qwen_ios: full-file sha256 override */
     bool model_sha256_set;
+    const char *model_sha256_src;   /* "flag" / "env" */
     uint64_t ds41_session_bytes;
     uint64_t qwen4_session_bytes;
     ds4_model model;
@@ -76325,22 +76326,34 @@ bool ds4_model_identity_for_test(const uint64_t lane[2], const char *sha256_hex,
     return true;
 }
 
-/* qwen_ios: resolve the sha256 override (option, else environment).  Returns
- * false (logged) on a value that is not 64 hex digits; empty = unset. */
-static bool engine_model_sha256_resolve(ds4_engine *e, const ds4_engine_options *opt) {
-    const char *src = "--model-sha256";
-    const char *v = opt->model_sha256;
-    if (!v || !v[0]) {
-        src = "DS4_MODEL_IDENTITY_SHA256";
-        v = getenv(src);
+int ds4_model_identity_resolve(const char *flag, const char *env, uint8_t out[32],
+                               char *err, size_t err_len) {
+    const char *src = flag ? "--model-sha256" : "DS4_MODEL_IDENTITY_SHA256";
+    const char *v = flag ? flag : env;
+    if (!flag && (!v || !v[0])) return 0;   /* env unset or empty = none */
+    if (!ds4_model_sha256_parse(v, out)) {
+        if (err && err_len)
+            snprintf(err, err_len, "invalid %s: expected exactly 64 hex digits, got %zu characters",
+                     src, strlen(v));
+        return -1;
     }
-    if (!v || !v[0]) return true;
-    if (!ds4_model_sha256_parse(v, e->model_sha256)) {
-        fprintf(stderr, "ds4: invalid %s: expected exactly 64 hex digits, got %zu characters; refusing to start\n",
-                src, strlen(v));
+    return flag ? 1 : 2;
+}
+
+/* qwen_ios: resolve the sha256 override (option, else environment).  Returns
+ * false (logged) on an invalid value. */
+static bool engine_model_sha256_resolve(ds4_engine *e, const ds4_engine_options *opt) {
+    const char *env = getenv("DS4_MODEL_IDENTITY_SHA256");
+    char err[160];
+    const int r = ds4_model_identity_resolve(opt->model_sha256, env, e->model_sha256, err, sizeof(err));
+    if (r < 0) {
+        fprintf(stderr, "ds4: %s; refusing to start\n", err);
         return false;
     }
-    e->model_sha256_set = true;
+    if (r == 1 && env && env[0] && strcasecmp(env, opt->model_sha256))
+        fprintf(stderr, "ds4: warning: --model-sha256 overrides a different DS4_MODEL_IDENTITY_SHA256\n");
+    e->model_sha256_set = r > 0;
+    e->model_sha256_src = r == 1 ? "flag" : "env";
     return true;
 }
 
@@ -76356,7 +76369,8 @@ static void engine_model_fp_fold_sha256(ds4_engine *e) {
     char hex[2 * DS4_MODEL_FP_BYTES + 1], sha12[13];
     for (int i = 0; i < DS4_MODEL_FP_BYTES; i++) snprintf(hex + 2 * i, 3, "%02x", fp[i]);
     for (int i = 0; i < 6; i++) snprintf(sha12 + 2 * i, 3, "%02x", e->model_sha256[i]);
-    ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity: sampled+sha256 %s\n", sha12);
+    ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity: sampled+sha256 %s (from %s)\n",
+            sha12, e->model_sha256_src);
     ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity %s after sha256\n", hex);
 }
 

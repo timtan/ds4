@@ -9,7 +9,9 @@
 #include <stdio.h>
 
 /* qwen_ios KVC v2: the v1 48-byte header + the 16-byte model identity
- * (ds4_engine_model_fingerprint) at bytes 48..63.  v1 files carry no identity
+ * (ds4_engine_model_fingerprint; with DS4_MODEL_IDENTITY_SHA256 /
+ * --model-sha256 it also covers the file's full sha256) at bytes 48..63.
+ * v1 files carry no identity
  * and are never loaded (any model); they still count against the budget and
  * are the first eviction victims. */
 #define DS4_KVSTORE_FIXED_HEADER 64u

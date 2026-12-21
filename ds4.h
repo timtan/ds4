@@ -198,11 +198,6 @@ typedef struct {
      * (ds4_engine_qwen_ios_vision_release).  Only with Qwen4 + Metal SSD
      * streaming and a loaded encoder (ds4_engine_qwen_ios_vision_on_demand). */
     bool qwen_ios_vision_on_demand;
-    /* qwen_ios: the model file's full sha256 as 64 hex digits, folded into the
-     * KV model identity (ds4_engine_model_fingerprint).  NULL / empty = the
-     * DS4_MODEL_IDENTITY_SHA256 environment variable; both unset / empty =
-     * sampled identity only.  Anything else than 64 hex digits fails the open. */
-    const char *model_sha256;
     bool first_token_test;
     bool metal_graph_test;
     bool load_slice;
@@ -211,6 +206,12 @@ typedef struct {
     bool load_output;
     ds4_distributed_options distributed;
     ds4_tp_options tp;
+    /* qwen_ios: the model file's full sha256 as 64 hex digits, folded into the
+     * KV model identity (ds4_engine_model_fingerprint).  Not verified against
+     * the file: the caller vouches for it.  NULL = the DS4_MODEL_IDENTITY_SHA256
+     * environment variable (unset or empty = sampled identity only); a non-NULL
+     * value (even empty) must be 64 hex digits or the open fails. */
+    const char *model_sha256;
 } ds4_engine_options;
 
 typedef struct {
@@ -353,6 +354,11 @@ int ds4_engine_model_id(ds4_engine *e);
 void ds4_engine_model_fingerprint(ds4_engine *e, uint8_t out[DS4_MODEL_FP_BYTES]);
 /* qwen_ios: parse exactly 64 hex digits (either case) into 32 bytes. */
 bool ds4_model_sha256_parse(const char *hex, uint8_t out[32]);
+/* qwen_ios: which sha256 override an engine open uses: `flag` (the option;
+ * NULL = not given) wins over `env`; returns 0 = none, 1 = flag, 2 = env, and
+ * -1 (err filled) on a value that is not 64 hex digits or an empty flag. */
+int ds4_model_identity_resolve(const char *flag, const char *env, uint8_t out[32],
+                               char *err, size_t err_len);
 /* qwen_ios test hook: the identity an engine whose sampled folds left `lane`
  * would report, with `sha256_hex` folded in as at load (NULL = sampled only).
  * The engine's own code path; false when sha256_hex is not 64 hex digits. */

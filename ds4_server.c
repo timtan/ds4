@@ -17400,8 +17400,9 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--model-sha256")) {
             c.engine.model_sha256 = need_arg(&i, argc, argv, arg);
             uint8_t sha[32];
-            if (!ds4_model_sha256_parse(c.engine.model_sha256, sha)) {
-                fprintf(stderr, "ds4-server: invalid --model-sha256: expected exactly 64 hex digits; refusing to start\n");
+            char err[160];
+            if (ds4_model_identity_resolve(c.engine.model_sha256, NULL, sha, err, sizeof(err)) < 0) {
+                fprintf(stderr, "ds4-server: %s; refusing to start\n", err);
                 exit(2);
             }
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
@@ -24634,6 +24635,12 @@ static void test_kv_cache_model_sha256_override(void) {
     TEST_ASSERT(ds4_model_identity_for_test(lane, sha_a_upper, fa2));
     TEST_ASSERT(ds4_model_identity_for_test(lane, sha_b, fb));
     TEST_ASSERT(ds4_model_identity_for_test(lane, NULL, f0));
+    /* pinned: f0 is the e480f35 finish of this lane (computed independently);
+     * a change to the fold, finish or tag word invalidates checkpoints on disk */
+    static const uint8_t f0_pin[DS4_MODEL_FP_BYTES] = {0x5a,0xad,0xe0,0xea,0xb8,0x97,0x6b,0xbe,0x89,0x77,0xbc,0x92,0x9c,0x41,0x9b,0x21};
+    static const uint8_t fa_pin[DS4_MODEL_FP_BYTES] = {0x88,0x66,0xe5,0x8c,0x65,0xf8,0xb1,0x41,0x6c,0xca,0x01,0xf7,0xe2,0x25,0x50,0x04};
+    TEST_ASSERT(!memcmp(f0, f0_pin, sizeof(f0)));
+    TEST_ASSERT(!memcmp(fa, fa_pin, sizeof(fa)));
     TEST_ASSERT(!memcmp(fa, fa2, sizeof(fa)));
     TEST_ASSERT(memcmp(fa, fb, sizeof(fa)) != 0);
     TEST_ASSERT(memcmp(fa, f0, sizeof(fa)) != 0);
@@ -24645,6 +24652,20 @@ static void test_kv_cache_model_sha256_override(void) {
     TEST_ASSERT(!ds4_model_identity_for_test(lane, bad, junk));
     snprintf(bad, sizeof(bad), "%s0", sha_a);                                        /* 65 digits */
     TEST_ASSERT(!ds4_model_identity_for_test(lane, bad, junk));
+
+    /* resolve: the flag wins over the environment; an empty environment is
+     * unset; an empty or malformed flag, or a malformed environment, refuses */
+    uint8_t rsha[32];
+    char err[160];
+    TEST_ASSERT(ds4_model_identity_resolve(NULL, NULL, rsha, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_model_identity_resolve(NULL, "", rsha, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_model_identity_resolve(NULL, sha_b, rsha, err, sizeof(err)) == 2 && rsha[0] == 0xfe);
+    TEST_ASSERT(ds4_model_identity_resolve(sha_a, sha_b, rsha, err, sizeof(err)) == 1 && rsha[0] == 0xbe);
+    TEST_ASSERT(ds4_model_identity_resolve("", sha_b, rsha, err, sizeof(err)) < 0);
+    TEST_ASSERT(ds4_model_identity_resolve(NULL, "beba6d0d", rsha, err, sizeof(err)) < 0);
+    TEST_ASSERT(strstr(err, "DS4_MODEL_IDENTITY_SHA256") && strstr(err, "got 8 characters"));
+    TEST_ASSERT(ds4_model_identity_resolve("xyz", NULL, rsha, err, sizeof(err)) < 0);
+    TEST_ASSERT(strstr(err, "--model-sha256") != NULL);
 
     char tmpl[] = "/tmp/ds4-kv-model-sha-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
