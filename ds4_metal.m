@@ -1112,6 +1112,24 @@ static int qwen_ios_commit(id<MTLCommandBuffer> cb, const char *where, int exemp
         fprintf(stderr, "ds4: qwen_ios DEBUG background commit: %s%s\n", where ? where : "command buffer", exempt ? " (exempt)" : "");
     return 1;
 }
+/* Command buffers that failed while the app was not active (state 1 or 2):
+ * iOS refuses GPU work once the app is leaving the foreground, possibly
+ * before didEnterBackground runs.  With the gate's refusals this tells the
+ * server that a job failed because of the lifecycle (answered as a background
+ * stop), not because of a fault.  A failure whose error is iOS's
+ * BackgroundExecutionNotPermitted counts even if the state was still 0. */
+static _Atomic uint64_t g_qwen_ios_lifecycle_failures;
+/* test hook (with DS4_TEST_QWEN_IOS_BG_FAIL=1): buffers also fail while the
+ * app is active (ds4_gpu_qwen_ios_test_fail_active; a foreground fault) */
+static _Atomic int g_qwen_ios_test_fail_active;
+void ds4_gpu_qwen_ios_test_fail_active(int on) { g_qwen_ios_test_fail_active = on != 0; }
+static void qwen_ios_note_cb_failure(id<MTLCommandBuffer> cb, int test_fail) {
+    const char *d = (!test_fail && cb.error) ? [[cb.error localizedDescription] UTF8String] : NULL;
+    const char *d2 = (!test_fail && cb.error) ? [[cb.error description] UTF8String] : NULL;
+    if (g_qwen_ios_suspended || (d && strstr(d, "BackgroundExecutionNotPermitted")) ||
+        (d2 && strstr(d2, "BackgroundExecutionNotPermitted")))
+        g_qwen_ios_lifecycle_failures++;
+}
 static _Atomic int g_qwen4_hs_reset_failed;
 /* handshake failures recorded while suspended (GPU work iOS refused in the
  * background) / while active (anything else: never cleared) */
@@ -1727,7 +1745,7 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
      * failed while the app is suspended (iOS refusing background GPU work) */
     static int bg_fail = -1;
     if (bg_fail < 0) bg_fail = getenv("DS4_TEST_QWEN_IOS_BG_FAIL") != NULL;
-    const bool test_fail = bg_fail && g_qwen_ios_suspended;
+    const bool test_fail = bg_fail && (g_qwen_ios_suspended || g_qwen_ios_test_fail_active);
     if (getenv("DS4_METAL_CB_TIMES")) {
         static double prev_gpu_end;
         static uint64_t n_printed, n_seen;
@@ -1755,6 +1773,7 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
         }
     }
     if (cb.status == MTLCommandBufferStatusError || test_fail) {
+        qwen_ios_note_cb_failure(cb, test_fail);
         fprintf(stderr, "ds4: Metal %s failed: %s\n",
                 label, test_fail ? "test: app suspended" : [[cb.error localizedDescription] UTF8String]);
         ds4_gpu_invalidate_completion_counters();
@@ -10862,6 +10881,7 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
             return 0;
         }
         if (cb.status == MTLCommandBufferStatusError) {
+            qwen_ios_note_cb_failure(cb, 0);
             fprintf(stderr, "ds4: Metal %s failed: %s\n",
                     what,
                     [[cb.error localizedDescription] UTF8String]);
@@ -12275,6 +12295,7 @@ static int ds4_gpu_signal_batch_and_wait_event(const char *label) {
             return 0;
         }
         if (cb.status == MTLCommandBufferStatusError) {
+            qwen_ios_note_cb_failure(cb, 0);
             fprintf(stderr, "ds4: Metal %s failed: %s\n",
                     label ? label : "selected-id readback",
                     [[cb.error localizedDescription] UTF8String]);
@@ -55213,7 +55234,7 @@ static void qwen4_hs_poll(void) {
  * them) may be used again. */
 static void qwen4_hs_set_failed(void) {
     g_qwen4_hs_failed = 1;
-    if (g_qwen_ios_suspended) g_qwen4_hs_failed_bg = 1;
+    if (g_qwen_ios_suspended) { g_qwen4_hs_failed_bg = 1; g_qwen_ios_lifecycle_failures++; }
     else g_qwen4_hs_failed_fg = 1;   /* permanent until the engine is reopened in-process (qwen_ios_reset_engine_state) */
 }
 
@@ -56231,6 +56252,15 @@ int ds4_gpu_qwen_ios_in_background(void) {
 
 /* Session work refused by the gate since the process started: a job whose
  * window saw it grow must not keep its session (ds4-server drops it). */
+/* Lifecycle failures since start: work refused by the gate + command buffers
+ * that failed while the app was not active (see qwen_ios_note_cb_failure). */
+uint64_t ds4_gpu_qwen_ios_lifecycle_failures(void) {
+    pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    const uint64_t n = g_qwen_ios_bg_refused_total;
+    pthread_mutex_unlock(&g_qwen_ios_commit_mu);
+    return n + g_qwen_ios_lifecycle_failures;
+}
+
 uint64_t ds4_gpu_qwen_ios_bg_refused_total(void) {
     pthread_mutex_lock(&g_qwen_ios_commit_mu);
     const uint64_t n = g_qwen_ios_bg_refused_total;

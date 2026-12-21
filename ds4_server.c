@@ -10754,6 +10754,7 @@ struct job {
     request req;
     bool done;
     bool cancelled;
+    uint64_t lifecycle0;   /* qwen_ios: ds4_gpu_qwen_ios_lifecycle_failures() when the job started */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
@@ -10784,6 +10785,10 @@ static server *g_app_server;   /* guarded by g_app_mu: the single-worker server 
  * there in between is already answered as a background stop. */
 int ds4_gpu_qwen_ios_in_background(void) __attribute__((weak));
 uint64_t ds4_gpu_qwen_ios_bg_refused_total(void) __attribute__((weak));
+uint64_t ds4_gpu_qwen_ios_lifecycle_failures(void) __attribute__((weak));
+static uint64_t lifecycle_failures_now(void) {
+    return ds4_gpu_qwen_ios_lifecycle_failures ? ds4_gpu_qwen_ios_lifecycle_failures() : 0;
+}
 static bool app_backgrounded(void) {
     return g_app_state >= 2 || (ds4_gpu_qwen_ios_in_background && ds4_gpu_qwen_ios_in_background());
 }
@@ -10847,6 +10852,12 @@ static void worker_release(void) {
     pthread_cond_broadcast(&g_app_cv);
     pthread_mutex_unlock(&g_app_mu);
 }
+
+/* qwen_ios: the job's GPU work failed because of the app lifecycle (refused
+ * by the background gate, or failed while the app was inactive / in the
+ * background, as iOS refuses it before didEnterBackground): its failure is
+ * answered as a background stop, not as an error. */
+static bool job_lifecycle_failed(const job *j);
 
 /* Prefill polls this: a background stop interrupts it like a client cancel. */
 static bool job_cancelled_or_backgrounded(void *ud) {
@@ -14554,7 +14565,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 trace_event(s, trace_id, "cancelled during prefill");
                 return;
             }
-            if (app_backgrounded()) {
+            if (app_backgrounded() || job_lifecycle_failed(j)) {
                 request_live_state_clear(s, slot);
                 trace_event(s, trace_id, "prefill stopped: app in background");
                 send_background_prefill_stop(s, j, &progress, ctx_span);
@@ -14594,8 +14605,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             trace_event(s, trace_id, "cancelled during prefill");
             return;
         }
-        if (app_backgrounded()) {
-            /* the interrupted session is rebuilt by the next request */
+        if (app_backgrounded() || job_lifecycle_failed(j)) {
+            /* the interrupted session is rebuilt by the next request (also
+             * a prefill whose GPU work iOS refused while the app was only
+             * inactive: answered the same way, not as a failure) */
             request_live_state_clear(s, slot);
             trace_event(s, trace_id, "prefill stopped: app in background");
             send_background_prefill_stop(s, j, &progress, ctx_span);
@@ -15161,7 +15174,8 @@ decode_again:
      * answer; finish "background" tells the client why it stopped.  Only an
      * answer that ran out of steps or failed in the background is relabelled;
      * one that reached its stop token keeps "stop". */
-    if (app_backgrounded() && !g_stop_requested && (decode_failed || !strcmp(finish, "length"))) {
+    if (!g_stop_requested && ((app_backgrounded() && (decode_failed || !strcmp(finish, "length"))) ||
+                              (decode_failed && job_lifecycle_failed(j)))) {
         if (decode_failed) {
             server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s decode failed in background (%s): ending as a background stop, session dropped",
                        ctx_span, err);
@@ -15650,6 +15664,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (ds4_gpu_qwen_ios_cache_counters) ds4_gpu_qwen_ios_cache_counters(&h0, &m0);
     const double tj0 = now_sec();
     const uint64_t refused0 = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
+    j->lifecycle0 = lifecycle_failures_now();
     ds4_session_set_cancel(slot->session, job_cancelled_or_backgrounded, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_session_set_cancel(slot->session, NULL, NULL);
@@ -15678,6 +15693,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (slot->running == j) slot->running = NULL;
     pthread_cond_broadcast(&s->model_cv);
     pthread_mutex_unlock(&s->model_mu);
+}
+
+static bool job_lifecycle_failed(const job *j) {
+    return j && lifecycle_failures_now() != j->lifecycle0;
 }
 
 static bool live_state_contains_all(const live_tool_state *state,
@@ -16402,7 +16421,23 @@ static void app_bg_test_cap(void) {
 /* DS4_TEST_APP_BG_INACTIVE_MS=<ms>: stay inactive (state 1) that long before
  * the background (iOS can revoke the GPU before didEnterBackground runs;
  * with DS4_TEST_QWEN_IOS_BG_FAIL=1 the buffers then fail as refused). */
+void ds4_gpu_qwen_ios_test_fail_active(int on) __attribute__((weak));
+/* DS4_TEST_APP_BG_STAY_ACTIVE=1 (known-bad control for the lifecycle
+ * classification): the cycle does not change the app state; with
+ * DS4_TEST_QWEN_IOS_BG_FAIL=1 the buffers fail for DS4_TEST_APP_BG_INACTIVE_MS
+ * while the app stays active (a foreground fault): the job must keep its
+ * error answer (500 / finish error), not become a background stop. */
 static void app_bg_test_cycle(int bg_ms, int wait_ms) {
+    const char *stay = getenv("DS4_TEST_APP_BG_STAY_ACTIVE");
+    if (stay && !strcmp(stay, "1") && ds4_gpu_qwen_ios_test_fail_active) {
+        const char *ms = getenv("DS4_TEST_APP_BG_INACTIVE_MS");
+        ds4_gpu_qwen_ios_test_fail_active(1);
+        fprintf(stderr, "ds4-server: test app stays active; GPU work fails (foreground fault)\n");
+        usleep((useconds_t)(ms && atoi(ms) > 0 ? atoi(ms) : 600) * 1000u);
+        ds4_gpu_qwen_ios_test_fail_active(0);
+        fprintf(stderr, "ds4-server: test app active again\n");
+        return;
+    }
     ds4_server_app_state(1, 0);
     const char *ims = getenv("DS4_TEST_APP_BG_INACTIVE_MS");
     if (ims && atoi(ims) > 0) usleep((useconds_t)atoi(ims) * 1000u);

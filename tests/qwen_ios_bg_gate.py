@@ -37,7 +37,10 @@ while inactive) -> persist; kill -9; a fresh process on the same KV dir answers
 turn 2 == baseline (the saved entry, if any, must not hold positions whose GPU
 work failed).  Then one byte range of the saved payload is corrupted: the next
 fresh process must reject it or answer differently (the comparison catches a
-bad entry).
+bad entry).  Turn 2, refused while only inactive, must be answered 503 "app
+in background" (a lifecycle stop, not 500 "prefill failed").  Known-bad
+(bgfail-active): the same failing buffers with the app state left at 0
+(DS4_TEST_APP_BG_STAY_ACTIVE=1, a foreground fault) must still get 500.
 
 Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
@@ -338,6 +341,37 @@ def run_hsrace(args, tmp, base):
     return r
 
 
+def run_bgfail_active(args, tmp):
+    """Known-bad for the lifecycle classification: the same failing buffers
+    (DS4_TEST_QWEN_IOS_BG_FAIL=1) while the app stays ACTIVE
+    (DS4_TEST_APP_BG_STAY_ACTIVE=1, state 0 throughout) are a foreground fault:
+    the prefill must still be answered 500 "prefill failed", not 503."""
+    env = {"DS4_LOCK_FILE": str(tmp / "fa.lock"), "DS4_TEST_APP_BG": "sig,300", "DS4_TEST_QWEN_IOS_BG_FAIL": "1",
+           "DS4_TEST_APP_BG_INACTIVE_MS": "600", "DS4_TEST_APP_BG_STAY_ACTIVE": "1"}
+    srv = Server(args.server, args.model, tmp / "bgfail-active.log", env)
+    r = {"case": "bgfail-active"}
+    try:
+        start = srv.mark()
+        out = {}
+        th = threading.Thread(target=lambda: out.setdefault("r", request(srv.url, PROMPTS["prefill"], 16)))
+        th.start()
+        bg_during(srv, r"prompt start", 1.0, start)
+        th.join()
+        srv.wait_log(r"test app active again", start=start)
+        log = srv.text()[start:]
+        r["status"] = out["r"][0]
+        r["body"] = str(out["r"][3])[:120]
+        r["failed_buffers"] = "test: app suspended" in log
+        r["prefill_failed_body"] = "prefill failed" in r["body"]
+        r["prefill_stopped_log"] = "prefill stopped: app in background" in log
+        r["ok"] = (r["failed_buffers"] and r["status"] == 500 and r["prefill_failed_body"]
+                   and not r["prefill_stopped_log"])
+    finally:
+        srv.stop()
+    print(json.dumps({"bgfail_active": r}), flush=True)
+    return r
+
+
 def kv_files(d: Path):
     return sorted(p for p in d.glob("*.kv"))
 
@@ -362,8 +396,10 @@ def run_bgfail(args, tmp, base):
         bg_during(srv, r"prompt start", 1.0, start)
         th.join()
         r["t2_status"] = out["r"][0]
+        r["t2_body"] = str(out["r"][3])[:120]
         srv.wait_log(r"test app active again", start=start)
         log = srv.text()[start:]
+        r["t2_prefill_stopped_log"] = "prefill stopped: app in background" in log
         r["refused_by_ios_sim"] = "test: app suspended" in log
         m = re.search(r"app background kv save: (\S+) tokens=(\d+)", log)
         r["bg_save"] = m.group(0) if m else None
@@ -419,7 +455,9 @@ def run_bgfail(args, tmp, base):
             srv.stop()
     else:
         r["corrupt_caught"] = None   # the reload used no entry: nothing to corrupt (reported)
-    r["ok"] = bool(r["t1_equal"] and r["refused_by_ios_sim"] and r["reload_equal"] and r["commits"] == 0)
+    # refused while only inactive (iOS before didEnterBackground): answered as a background stop
+    r["ok"] = bool(r["t1_equal"] and r["refused_by_ios_sim"] and r["reload_equal"] and r["commits"] == 0
+                   and r["t2_status"] == 503 and "app in background" in r["t2_body"] and r["t2_prefill_stopped_log"])
     print(json.dumps({"bgfail": r}), flush=True)
     return r
 
@@ -460,6 +498,9 @@ def main():
         bf = run_bgfail(a, tmp, base)
         summary["bgfail"] = bf
         ok = ok and bf["ok"] and bf.get("corrupt_caught") is not False
+        fa = run_bgfail_active(a, tmp)
+        summary["bgfail_active"] = fa
+        ok = ok and fa["ok"]
     summary["pass"] = ok
     print(json.dumps(summary, indent=1))
     sys.exit(0 if ok else 1)
