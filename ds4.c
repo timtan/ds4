@@ -62066,6 +62066,27 @@ static bool qwen4_sel_stats_note(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t n
     return true;
 }
 
+static FILE *qwen4_test_sel_file(uint32_t pos);
+static int qwen4_test_cmp_i32(const void *a, const void *b);
+/* DS4_TEST_QWEN4_DUMP_SEL (see qwen4_test_sel_file): the decode row's selected blocks. */
+static bool qwen4_test_dump_sel(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t pos, uint32_t n_blocks) {
+    FILE *df = qwen4_test_sel_file(pos);
+    if (!df) return true;
+    const uint32_t k = g->k_blocks;
+    int32_t *sel = malloc((size_t)k * sizeof(*sel));
+    (void)ds4_gpu_synchronize();   /* return value = whether a batch was open (as in qwen4_sel_stats_note) */
+    if (!sel || !ds4_gpu_tensor_read(g->sel_blocks, 0, sel, (uint64_t)k * sizeof(*sel))) { free(sel); return false; }
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < k; i++) if (sel[i] >= 0 && (uint32_t)sel[i] < n_blocks) sel[n++] = sel[i];
+    qsort(sel, n, sizeof(*sel), qwen4_test_cmp_i32);
+    fprintf(df, "gpu %u %u %u", pos, il, n);
+    for (uint32_t i = 0; i < n; i++) fprintf(df, " %d", sel[i]);
+    fputc('\n', df);
+    fflush(df);
+    free(sel);
+    return ds4_gpu_begin_commands() != 0;
+}
+
 static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
                                        ds4_gpu_tensor *q_rows, ds4_gpu_tensor *gate_rows,
                                        ds4_gpu_tensor *iqn_rows, ds4_gpu_tensor *o_rows,
@@ -62099,6 +62120,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
         ds4_gpu_qwen4_idx_expand_tensor(g->sel_tokens, g->n_sel, g->sel_blocks, n_sparse, g->k_blocks, ratio,
                                         sp0, g->sel_stride) &&
         (n_sparse != 1u || qwen4_sel_stats_note(g, il, n_blocks_after)) &&
+        (n_sparse != 1u || qwen4_test_dump_sel(g, il, sp0, n_blocks_after)) &&
         qwen4_kvp_sparse(g, il, o, q, gate, n_sparse, sp0, cT, n_blocks_after);
     ds4_gpu_tensor_free(iqn);
     ds4_gpu_tensor_free(o);
@@ -72682,6 +72704,33 @@ static void qwen4_ref_linear(const ds4_model *m, const ds4_layer_weights *l, uin
 
 /* QSA block selection for the query at `pos`: complete blocks of ratio
  * tokens ranked by relu-summed indexer scores, plus the incomplete tail. */
+/* qwen_ios test hook (long-context diagnosis): DS4_TEST_QWEN4_DUMP_SEL=<file>
+ * appends one text line per sparse-attention selection at positions in
+ * DS4_TEST_QWEN4_DUMP_SEL_POS=a-b: "<src> <pos> <layer> <n> <sorted block ids...>"
+ * (src gpu = engine decode rows, cpu = the f32 reference, which also appends
+ * "| <k-th score> <(k+1)-th score>").  Unset: nothing happens. */
+static FILE *qwen4_test_sel_file(uint32_t pos) {
+    static int init = 0;
+    static FILE *f = NULL;
+    static uint32_t p0 = 0, p1 = 0;
+    if (!init) {
+        init = 1;
+        const char *path = getenv("DS4_TEST_QWEN4_DUMP_SEL"), *r = getenv("DS4_TEST_QWEN4_DUMP_SEL_POS");
+        if (path && path[0]) {
+            f = fopen(path, "a");
+            if (!f) fprintf(stderr, "ds4: DS4_TEST_QWEN4_DUMP_SEL: cannot open %s\n", path);
+            p0 = 0; p1 = UINT32_MAX;
+            if (r && sscanf(r, "%u-%u", &p0, &p1) != 2) { p0 = 0; p1 = UINT32_MAX; }
+        }
+    }
+    return f && pos >= p0 && pos <= p1 ? f : NULL;
+}
+
+static int qwen4_test_cmp_i32(const void *a, const void *b) {
+    const int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+    return (x > y) - (x < y);
+}
+
 static uint32_t qwen4_ref_select(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                                  qwen4_ref_state *st, const float *x, uint32_t pos, int32_t *sel) {
     const uint32_t ratio = 4u, Di = DS4_N_INDEXER_HEAD_DIM, Hi = DS4_N_INDEXER_HEAD;
@@ -72736,6 +72785,18 @@ static uint32_t qwen4_ref_select(const ds4_model *m, const ds4_layer_weights *l,
             if (best < 0 || score[b] > score[best]) best = (int)b;
         }
         taken[best] = true;
+    }
+    FILE *df = qwen4_test_sel_file(pos);
+    if (df) {
+        float kth = INFINITY, next = -INFINITY;
+        for (uint32_t b = 0; b < n_blocks; b++) {
+            if (taken[b] && score[b] < kth) kth = score[b];
+            if (!taken[b] && score[b] > next) next = score[b];
+        }
+        fprintf(df, "cpu %u %u %u", pos, il, k_blocks);
+        for (uint32_t b = 0; b < n_blocks; b++) if (taken[b]) fprintf(df, " %u", b);
+        fprintf(df, " | %.9g %.9g\n", (double)kth, (double)next);
+        fflush(df);
     }
     for (uint32_t b = 0; b < n_blocks; b++) {
         if (!taken[b]) continue;
