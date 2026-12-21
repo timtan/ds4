@@ -1190,6 +1190,23 @@ __global__ __launch_bounds__(256) void matrix_q4_register(float *out, const floa
 }
 
 
+/* DS4_CUDA_QWEN4_EXACT_MOE_PREFILL=1 (qwen_ios): the routed-expert prefill GEMMs
+ * skip the half tiles (weights and activations rounded to half without a
+ * residual) and use the TF32 register tiles with their correction terms.
+ * Default off.  On a ~2,300-token h2 prefill the worst logit error against the
+ * f32 CPU reference fell from 0.099 to 0.022 (Metal: 0.045) for 11% less
+ * prefill throughput; decode is unaffected.  qwen_ios uses it for every Spark
+ * verification, hidden-state extraction and data-generation run. */
+static bool qwen4_exact_moe_prefill(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DS4_CUDA_QWEN4_EXACT_MOE_PREFILL");
+        on = e && e[0] && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "ds4: CUDA Qwen exact MoE prefill on (no half tiles)\n");
+    }
+    return on != 0;
+}
+
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
@@ -1197,7 +1214,8 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
-        if (lists && !g_quality_mode && (type == 16 || type == 18 || type == 10 || type == 12 || type == 39)) {
+        if (lists && !g_quality_mode && !qwen4_exact_moe_prefill() &&
+            (type == 16 || type == 18 || type == 10 || type == 12 || type == 39)) {
             /* The 35B routes eight slots over 256 experts. At 1536 tokens
              * and up, 64x64 tiles balance token padding and weight reuse. */
             const bool q4_35b = type == 12 && NE == 256 && NS == 8;
