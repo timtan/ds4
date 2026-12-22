@@ -86,6 +86,7 @@ APP_ENV = {
     "DS4_QWEN4_DECODE_BORROW": "1", "DS4_QWEN4_EXPERT_NOCACHE": "1", "DS4_QWEN4_EVENT_HANDSHAKE": "2",
     "DS4_METAL_STREAMING_EXPERT_SLAB_MB": "256",
 }
+CTX = 16384   # --app-config: 131072 with KV paging (pool 4096), as QwenEngine.m launches the app engine
 FILLER = ("The archive keeps a ledger of shipments, each with a origin port, a destination, a cargo class and a "
           "short remark written by the clerk on duty.")
 
@@ -106,7 +107,7 @@ class Server:
         self.log_path = Path(log_path)
         self.log = open(self.log_path, "w")
         self.cmd = [str(binary), "-m", str(model), "--ssd-streaming", "--ssd-streaming-cache-experts", "3900",
-                    "--prefill-chunk", "512", "-c", "16384", "-n", "8192", "--host", "127.0.0.1",
+                    "--prefill-chunk", "512", "-c", str(CTX), "-n", "8192", "--host", "127.0.0.1",
                     "--port", str(self.port), "--mtp", "--mtp-draft", "1",
                     "--helper-session", "8192", "--helper-on-demand", *extra]
         self.proc = subprocess.Popen(self.cmd, stdout=self.log, stderr=subprocess.STDOUT,
@@ -529,25 +530,47 @@ def run_bgfail(args, tmp, base):
 
 
 CS_N = 48
+CS_PROMPT = PROMPTS["prefill"]   # ~5.6K tokens; --cs-lines N makes it N filler lines (~37 tokens each)
 
 
 def cs_prompt():
-    # ~5.6K tokens: 11 chunks of 512 (the kv-disk cold store splits the prefill at 4096)
-    return PROMPTS["prefill"]
+    return CS_PROMPT
 
 
-def cs_baseline(args, tmp):
-    srv = Server(args.server, args.model, tmp / "cs-baseline.log", {"DS4_LOCK_FILE": str(tmp / "csb.lock")})
+def cs_baseline(args, tmp, msgs, tag="cs-baseline"):
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock")})
     try:
-        st, text, _, _ = request(srv.url, cs_prompt(), CS_N)
+        st, text, _, _ = request(srv.url, msgs, CS_N)
         assert st == 200, st
         return text
     finally:
         srv.stop()
 
 
-def run_chunksave(args, tmp, base_text, mode, k):
-    """One background-chunk-save scenario.  mode: gate | bgfail | bad | badstate | off."""
+def tail_prompt(args, tmp):
+    """A prompt whose length is k*512 + 2, so its last prefill chunk is 2 tokens and runs the
+    expert handshakes (hs2 only serves batches of <= 3 rows).  Probed on one server
+    (usage.prompt_tokens), padded with " ok" words."""
+    srv = Server(args.server, args.model, tmp / "tail-probe.log", {"DS4_LOCK_FILE": str(tmp / "tp.lock")})
+    try:
+        pad = 0
+        for _ in range(6):
+            msgs = [SYS, {"role": "user", "content": long_text(40, "T") + " ok" * pad + "\n\nSummarize in one line."}]
+            st, _, _, j = request(srv.url, msgs, 1)
+            n = j["usage"]["prompt_tokens"]
+            if n % 512 == 2:
+                return msgs, n
+            pad += (2 - n % 512) % 512 if n % 512 <= 2 else 514 - n % 512
+        raise AssertionError("could not build a k*512+2 prompt")
+    finally:
+        srv.stop()
+
+
+def run_chunksave(args, tmp, base_text, mode, k, msgs=None):
+    """One background-chunk-save scenario.  mode: gate | bgfail | bad | badstate | off |
+    hstail (the app enters the background at the first handshake flush, in a final chunk of
+    2 tokens: DS4_TEST_QWEN_IOS_HS_REFUSE=1; k = the full chunks before it)."""
+    msgs = msgs or cs_prompt()
     tag = f"cs-{mode}-{k}"
     kv = tmp / f"{tag}-kv"
     kv.mkdir()
@@ -561,24 +584,32 @@ def run_chunksave(args, tmp, base_text, mode, k):
         env["DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD"] = "state"
     elif mode == "off":
         env["DS4_QWEN_IOS_BG_CHUNK_SAVE"] = "0"
-    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "4096")
+    elif mode == "hstail":
+        env["DS4_TEST_QWEN_IOS_HS_REFUSE"] = "1"
+    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "16384")
     want = k * 512
-    r = {"case": tag, "want_tokens": want}
+    r = {"case": tag, "want_tokens": want, "ctx": CTX}
     srv = Server(args.server, args.model, tmp / f"{tag}.log", env, extra)
     try:
         start = srv.mark()
         out = {}
-        th = threading.Thread(target=lambda: out.setdefault("r", request(srv.url, cs_prompt(), CS_N)))
+        t0 = time.time()
+        th = threading.Thread(target=lambda: out.setdefault("r", request(srv.url, msgs, CS_N)))
         th.start()
-        # chunk k done (progress "prefill chunk <k*512>/"): wait ~1/3 of the last chunk's time, then background
-        ms = srv.wait_log(rf"prefill chunk {want}/\d+", start=start, timeout=1800)
-        t_done = time.time()
-        prev = srv.wait_log(rf"prefill chunk {want - 512}/\d+", start=start, timeout=5) if k > 1 else None
-        m = re.search(r"chunk=([\d.]+) t/s", ms[0].group(0) + srv.text()[start + ms[0].end():][:200])
-        chunk_s = 512.0 / float(m.group(1)) if m and float(m.group(1)) > 0 else 6.0
-        time.sleep(max(0.3, chunk_s / 3.0) - (time.time() - t_done))
-        srv.background()
-        th.join()
+        chunk_s = 0.0
+        if mode == "hstail":
+            th.join()   # the hook put the app in the background at the tail chunk's first flush
+            r["answer_s"] = round(time.time() - t0, 1)
+            srv.background()   # the app's lifecycle around it: persist, then active again
+        else:
+            # chunk k done (progress "prefill chunk <k*512>/"): wait ~1/3 of a chunk, then background
+            ms = srv.wait_log(rf"prefill chunk {want}/\d+", start=start, timeout=3600)
+            t_done = time.time()
+            m = re.search(r"chunk=([\d.]+) t/s", ms[0].group(0) + srv.text()[start + ms[0].end():][:200])
+            chunk_s = 512.0 / float(m.group(1)) if m and float(m.group(1)) > 0 else 6.0
+            time.sleep(max(0.3, chunk_s / 3.0 - (time.time() - t_done)))
+            srv.background()
+            th.join()
         st, _, _, body = out["r"]
         r["status"], r["body"] = st, str(body)[:80]
         srv.wait_log(r"test app active again", start=start)
@@ -588,41 +619,62 @@ def run_chunksave(args, tmp, base_text, mode, k):
         mi = re.search(r"prefill chunk at (\d+) \((\d+) tokens\) interrupted by the app lifecycle; "
                        r"session kept at the last completed chunk \((\d+) tokens\)", log)
         r["engine_rollback"] = [int(mi.group(1)), int(mi.group(3))] if mi else None
+        mp = re.search(r"KV paging at the rollback: block writes so far (\d+), offline blocks (\d+); "
+                       r"blocks at/after the boundary: (\d+) resident, (\d+) stored", log)
+        r["paging_at_rollback"] = [int(x) for x in mp.groups()] if mp else None
+        r["paging_on"] = "KV paging on:" in srv.text()
         mk = re.search(r"session kept at (\d+) tokens \(last completed prefill chunk\)", log)
         r["server_kept"] = int(mk.group(1)) if mk else None
         r["dropped"] = "session dropped" in log
+        r["quiesce_refused"] = "GPU not idle, session not kept" in log
+        r["hs_refused"] = "DS4_TEST_QWEN_IOS_HS_REFUSE" in log
         ms_ = re.search(r"app background kv save: (\S+) tokens=(\d+)", log)
         r["bg_save"] = [ms_.group(1), int(ms_.group(2))] if ms_ else None
         progress = [int(x) for x in re.findall(r"prefill chunk (\d+)/\d+", log)]
+        totals = [int(x) for x in re.findall(r"prefill chunk \d+/(\d+)", log)]
         r["last_progress"] = max(progress) if progress else 0
+        r["prompt_tokens"] = max(totals) if totals else 0
         shutil.copytree(kv, tmp / f"{tag}-kv-after")   # the store as the background save left it
         # the same prompt in the same process: resumes from the kept boundary
-        st2, text2, _, _ = request(srv.url, cs_prompt(), CS_N)
-        log2 = srv.text()[start:]
+        st2, text2, _, _ = request(srv.url, msgs, CS_N)
         r["inproc_equal"] = st2 == 200 and text2 == base_text
     finally:
         srv.kill()   # iOS terminates the suspended app
     # fresh process on the store the background save left
     kv2 = tmp / f"{tag}-kv-after"
-    srv = Server(args.server, args.model, tmp / f"{tag}-reload.log", {"DS4_LOCK_FILE": str(tmp / f"{tag}-r.lock")},
-                 ("--kv-disk-dir", str(kv2), "--kv-disk-space-mb", "4096"))
+    srv = Server(args.server, args.model, tmp / f"{tag}-reload.log",
+                 {"DS4_LOCK_FILE": str(tmp / f"{tag}-r.lock"), "DS4_QWEN4_KV_PAGE_STATS": "1"},
+                 ("--kv-disk-dir", str(kv2), "--kv-disk-space-mb", "16384"))
     try:
-        st3, text3, _, _ = request(srv.url, cs_prompt(), CS_N)
+        st3, text3, _, _ = request(srv.url, msgs, CS_N)
         mh = re.search(r"kv cache hit text[^\n]* tokens=(\d+)", srv.text())
         r["reload_hit_tokens"] = int(mh.group(1)) if mh else None
         r["reload_equal"] = st3 == 200 and text3 == base_text
         r["reload_text"] = text3[:60]
     finally:
         srv.stop()
-    r["ok"] = bool(
-        r["status"] == 503 and "app in background" in r["body"]
-        and r["commits"] + r["exempt"] == 0
-        and (r["refused"] >= 1 if mode != "bgfail" else True)
-        and r["last_progress"] == want
-        and r["engine_rollback"] == [want, want] and r["server_kept"] == want and not r["dropped"]
-        and r["bg_save"] == ["stored", want]
-        and r["reload_hit_tokens"] == want
-        and r["inproc_equal"] and r["reload_equal"])
+    common = (r["status"] == 503 and "app in background" in r["body"] and r["commits"] + r["exempt"] == 0
+              and r["inproc_equal"] and r["reload_equal"])
+    if mode == "hstail":
+        # no hang; the tail chunk's work was refused (the hook); either the old drop (nothing new
+        # stored) or a rollback to exactly k*512 that is stored and reloads at k*512
+        kept_ok = (r["engine_rollback"] == [want, want] and r["server_kept"] == want and not r["dropped"]
+                   and r["bg_save"] == ["stored", want] and r["reload_hit_tokens"] == want)
+        drop_ok = (r["engine_rollback"] is None and r["server_kept"] is None
+                   and (r["bg_save"] is None or r["bg_save"][0] != "stored")
+                   and r["reload_hit_tokens"] in (None,) + tuple(range(0, want + 1, 2048)))
+        r["outcome"] = "kept" if kept_ok else "dropped" if drop_ok else "bad"
+        r["ok"] = bool(common and r["hs_refused"] and r["answer_s"] < 120 and r["prompt_tokens"] == want + 2
+                       and (kept_ok or drop_ok))
+    else:
+        r["ok"] = bool(
+            common and (r["refused"] >= 1 if mode != "bgfail" else True)
+            and r["last_progress"] == want
+            and r["engine_rollback"] == [want, want] and r["server_kept"] == want and not r["dropped"]
+            and r["bg_save"] == ["stored", want]
+            and r["reload_hit_tokens"] == want
+            # paged runs: blocks had been written to the page file before the rollback
+            and (not r["paging_on"] or (r["paging_at_rollback"] is not None and r["paging_at_rollback"][0] > 0)))
     print(json.dumps({"chunksave": r}), flush=True)
     return r
 
@@ -638,16 +690,33 @@ def main():
     ap.add_argument("--no-gate", action="store_true", help="skip the gate-on cases")
     ap.add_argument("--chunksave", action="store_true", help="background chunk save scenarios only")
     ap.add_argument("--chunksave-runs", default="gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3")
+    ap.add_argument("--cs-lines", type=int, default=0, help="chunksave prompt: this many filler lines (~37 tokens each)")
+    ap.add_argument("--app-config", action="store_true",
+                    help="-c 131072 + DS4_QWEN4_KV_POOL_BLOCKS=4096 (the app engine above 16K context)")
+    ap.add_argument("--hstail", action="store_true", help="chunksave: background in a final chunk of 2 tokens")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
     print(f"logs in {tmp}", flush=True)
+    if a.app_config:
+        global CTX, CS_PROMPT
+        CTX = 131072
+        APP_ENV["DS4_QWEN4_KV_POOL_BLOCKS"] = "4096"
+    if a.cs_lines:
+        CS_PROMPT = [SYS, {"role": "user", "content": long_text(a.cs_lines, "P") + "\n\nSummarize the ledger in one sentence."}]
     if a.chunksave:
-        base_text = cs_baseline(a, tmp)
-        print(json.dumps({"cs_baseline": base_text[:60]}), flush=True)
-        summary = {"logs": str(tmp), "chunksave": []}
+        summary = {"logs": str(tmp), "ctx": CTX, "chunksave": []}
         ok = True
-        for spec in a.chunksave_runs.split(","):
+        if a.hstail:
+            msgs, n = tail_prompt(a, tmp)
+            base_text = cs_baseline(a, tmp, msgs, "cs-tail-baseline")
+            r = run_chunksave(a, tmp, base_text, "hstail", n // 512, msgs)
+            summary["chunksave"].append(r)
+            ok = r["ok"]
+        else:
+            base_text = cs_baseline(a, tmp, cs_prompt())
+            print(json.dumps({"cs_baseline": base_text[:60]}), flush=True)
+        for spec in ([] if a.hstail else a.chunksave_runs.split(",")):
             mode, k = spec.split(":")
             r = run_chunksave(a, tmp, base_text, mode, int(k))
             summary["chunksave"].append(r)

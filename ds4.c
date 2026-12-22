@@ -81972,6 +81972,36 @@ static bool qwen4_chunk_lifecycle_stop(ds4_session *s, const qwen4_chunk_mark *m
     s->qwen4_interrupted_at = s->checkpoint_valid ? s->checkpoint.len : 0;
     fprintf(stderr, "ds4: qwen_ios background: prefill chunk at %d (%u tokens) interrupted by the app lifecycle; "
             "session kept at the last completed chunk (%d tokens)\n", boundary, chunk, s->checkpoint.len);
+    /* E4: blocks wholly at or past the boundary hold only the dropped chunk's
+     * rows; the chunk may even have written some to the page file (a later
+     * dispatch of the same chunk evicted them).  Mark them never stored
+     * (QKVP_NEW): a later miss maps them zeroed, exactly as before the chunk,
+     * instead of reading the dropped rows back.  A resident one keeps its slot
+     * and is rewritten by the next chunk from the boundary before any read
+     * (attention is causal; block keys exist for complete blocks only).  The
+     * block holding an unaligned boundary keeps its stored rows below it; its
+     * rows past it are rewritten the same way.  A payload carries rows below
+     * the checkpoint only. */
+    uint64_t pw = 0; uint32_t past_res = 0, past_disk = 0, offline = 0; bool paged = false;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        qwen4_kv_pager *p = g->kvp[il];
+        if (!p) continue;
+        paged = true;
+        pw += p->writes;
+        offline += p->n_offline;
+        for (uint32_t b = ((uint32_t)s->checkpoint.len + QKVP_TOKENS - 1u) / QKVP_TOKENS; b < p->n_blocks; b++) {
+            if (p->blk_slot[b] >= 0) past_res++;
+            if (p->blk_state[b] != QKVP_DISK) continue;
+            past_disk++;
+            if (bad == 1) continue;   /* known-bad: the half chunk is claimed */
+            if (p->blk_slot[b] < 0) p->n_offline--;
+            p->blk_state[b] = QKVP_NEW;
+        }
+    }
+    if (paged)
+        fprintf(stderr, "ds4: qwen_ios background: KV paging at the rollback: block writes so far %llu, offline blocks %u; "
+                "blocks at/after the boundary: %u resident, %u stored (all layers; stored ones reset to new)\n",
+                (unsigned long long)pw, offline, past_res, past_disk);
     snprintf(err, errlen, "interrupted");
     return true;
 }
