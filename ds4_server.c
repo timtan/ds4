@@ -14608,6 +14608,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_session_set_display_progress(slot->session, NULL, NULL);
         kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                          cold_store_len);
+        /* A kept session deliberately skips kv_cache_discard_failed_disk_entry:
+         * the disk entry this request loaded is good and stays, and
+         * continued_last_store_tokens is left as is (at worst a continued
+         * store is missed, never a wrong one stored).  Same in the cold-prefix
+         * sync above. */
         const int kept = bg_prefill_kept(s, slot, j, lc_sync0);
         if (!kept) kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);

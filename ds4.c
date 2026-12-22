@@ -81833,8 +81833,11 @@ int ds4_session_sync_multimodal(
  * copies it back: the session then holds exactly the state after the last
  * completed chunk, with its checkpoint at that boundary, and the server can
  * keep it (and the background KV save can store it) instead of dropping it.
- * No GPU work is submitted for either copy.  Needs the MTP snapshot set
- * (allocated with --mtp); without it nothing changes.
+ * No GPU work is submitted for either copy.  The rollback needs the MTP
+ * snapshot set (allocated with --mtp): without it a chunk whose work failed
+ * still drops the session as before.  A cancel that lands between chunks
+ * keeps the boundary with or without it (every chunk so far completed and
+ * pos == checkpoint length; nothing to roll back).
  * DS4_QWEN_IOS_BG_CHUNK_SAVE=0 turns it off (the session is dropped as
  * before).  DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD (known-bad, tests only):
  * 1 keeps the half-processed chunk (no restore, the checkpoint includes the
@@ -81941,6 +81944,9 @@ static bool qwen4_chunk_lifecycle_stop(ds4_session *s, const qwen4_chunk_mark *m
                                        const ds4_tokens *prompt, int boundary, uint32_t chunk,
                                        char *err, size_t errlen) {
     if (!mk->valid || ds4_gpu_qwen_ios_lifecycle_failures() == mk->lifecycle0) return false;
+    /* A chunk of <= 3 rows runs the hs2 expert handshakes: after a refused
+     * handshake flush a job stays queued, so this quiesce always fails and
+     * such a tail chunk always drops the session (the old handling). */
     if (!ds4_gpu_qwen_ios_quiesce_host()) {
         fprintf(stderr, "ds4: qwen_ios background: prefill chunk at %d interrupted; GPU not idle, session not kept\n",
                 boundary);

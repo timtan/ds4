@@ -569,7 +569,10 @@ def tail_prompt(args, tmp):
 def run_chunksave(args, tmp, base_text, mode, k, msgs=None):
     """One background-chunk-save scenario.  mode: gate | bgfail | bad | badstate | off |
     hstail (the app enters the background at the first handshake flush, in a final chunk of
-    2 tokens: DS4_TEST_QWEN_IOS_HS_REFUSE=1; k = the full chunks before it)."""
+    2 tokens: DS4_TEST_QWEN_IOS_HS_REFUSE=1; k = the full chunks before it).  A refused
+    handshake flush leaves a job queued, so the engine cannot show the GPU idle and the tail
+    chunk always drops the session (old handling): hstail checks that drop is clean (503, no
+    hang, nothing stored, answers == baseline).  The "kept" branch below is only tolerated."""
     msgs = msgs or cs_prompt()
     tag = f"cs-{mode}-{k}"
     kv = tmp / f"{tag}-kv"
