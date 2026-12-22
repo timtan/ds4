@@ -64996,6 +64996,11 @@ struct ds4_session {
     int qwen4_slot;   /* -1 when the session holds private recurrent state */
     bool qwen4_rewound;
     float *qwen4_verify_logits;
+    /* qwen_ios background chunk save: the logits at the current prefill
+     * chunk's start (host copy), and the boundary a prefill interrupted by
+     * the app lifecycle stopped at (0 = none; see ds4_session_interrupted_at) */
+    float *qwen4_chunk_logits;
+    int qwen4_interrupted_at;
     uint64_t qwen4_spec_cycles;
     uint64_t qwen4_spec_accepted;
     /* qwen_ios S1 test hooks (default off, zeroed by calloc): teacher tokens
@@ -79767,6 +79772,7 @@ void ds4_session_free(ds4_session *s) {
                         100.0 * (double)s->qwen4_spec_accepted / (double)s->qwen4_spec_cycles);
             }
             free(s->qwen4_verify_logits);
+            free(s->qwen4_chunk_logits);
             if (s->qwen4_slot >= 0 && s->engine) {
                 s->engine->qwen4_pool_used &= ~(UINT64_C(1) << s->qwen4_slot);
             }
@@ -81813,11 +81819,185 @@ int ds4_session_sync_multimodal(
     return rc;
 }
 
+#ifdef DS4_HAS_QWEN4_METAL
+/* qwen_ios background chunk save.  A prefill chunk whose GPU work the app
+ * lifecycle refused (the background gate) or failed (iOS, while inactive)
+ * leaves the recurrent state (GDN states, conv / PLE histories, the MTP
+ * tail row) partly advanced: those are overwritten in place.  Everything
+ * else the chunk touches is addressed by position >= the chunk start (K/V
+ * rows and pages, indexer keys, block keys of blocks it completes, MTP K/V
+ * rows) and is ignored or rewritten from there.  So each chunk start copies
+ * the in-place state into the verifier snapshot set (host memcpy: the
+ * buffers are shared storage and the GPU is idle between chunks) together
+ * with the host fields and the logits, and a lifecycle-interrupted chunk
+ * copies it back: the session then holds exactly the state after the last
+ * completed chunk, with its checkpoint at that boundary, and the server can
+ * keep it (and the background KV save can store it) instead of dropping it.
+ * No GPU work is submitted for either copy.  Needs the MTP snapshot set
+ * (allocated with --mtp); without it nothing changes.
+ * DS4_QWEN_IOS_BG_CHUNK_SAVE=0 turns it off (the session is dropped as
+ * before).  DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD (known-bad, tests only):
+ * 1 keeps the half-processed chunk (no restore, the checkpoint includes the
+ * chunk's tokens); "state" restores the position and checkpoint but not the
+ * recurrent buffers.  DS4_QWEN_IOS_BG_CHUNK_SAVE_TRACE=1 logs each snapshot. */
+typedef struct {
+    bool valid;
+    uint64_t lifecycle0;
+    uint32_t pos, mtp_pos, mtp_tail_pos, mtp_last_rows;
+    int32_t mrope_delta;
+    int mtp_tail_next_token;
+    bool mtp_tail_valid, mtp_tail_cached;
+    int ple_prev[DS4_MAX_PLE_NGRAM];
+} qwen4_chunk_mark;
+
+static int qwen4_bg_chunk_save_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DS4_QWEN_IOS_BG_CHUNK_SAVE");
+        on = !(e && !strcmp(e, "0"));
+    }
+    return on;
+}
+
+/* 0 none, 1 keep the half-processed chunk, 2 skip only the state restore */
+static int qwen4_bg_chunk_save_bad(void) {
+    static int bad = -1;
+    if (bad < 0) {
+        const char *e = getenv("DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD");
+        bad = !e || !e[0] || !strcmp(e, "0") ? 0 : !strcmp(e, "state") ? 2 : 1;
+        if (bad) fprintf(stderr, "ds4: qwen_ios TEST: background chunk save known-bad (%s)\n",
+                         bad == 1 ? "half-processed chunk kept" : "recurrent state not restored");
+    }
+    return bad;
+}
+
+/* Copy the in-place recurrent state between the live buffers and the
+ * verifier snapshot set on the host (to_snap: live -> snapshot). */
+static uint64_t qwen4_chunk_state_memcpy(ds4_qwen4_gpu_graph *g, bool to_snap) {
+    const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
+    const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+    const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
+    const uint64_t hist_bytes = (uint64_t)(DS4_N_LIN_CONV - 1u) * conv_dim * sizeof(float);
+    const uint64_t ple_bytes = (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * DS4_N_EMBD * DS4_N_HC * sizeof(float);
+    const uint64_t tail_bytes = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
+    uint64_t total = 0;
+#define QWEN4_CHUNK_CPY(live_, snap_, n_) do { \
+        void *l_ = ds4_gpu_tensor_contents(live_), *p_ = ds4_gpu_tensor_contents(snap_); \
+        if (to_snap) memcpy(p_, l_, (size_t)(n_)); else memcpy(l_, p_, (size_t)(n_)); \
+        total += (n_); } while (0)
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!g->snap_lin_state[il]) continue;
+        QWEN4_CHUNK_CPY(g->layer_lin_state[il], g->snap_lin_state[il], state_bytes);
+        QWEN4_CHUNK_CPY(g->layer_lin_hist[il], g->snap_lin_hist[il], hist_bytes);
+    }
+    QWEN4_CHUNK_CPY(g->ple_hist, g->snap_ple_hist, ple_bytes);
+    if (g->mtp_tail_R) QWEN4_CHUNK_CPY(g->mtp_tail_R, g->snap_tail_R, tail_bytes);
+#undef QWEN4_CHUNK_CPY
+    return total;
+}
+
+/* At a chunk start: snapshot the state at this boundary.  The verifier
+ * snapshot it overwrites no longer matches it (snap_valid cleared). */
+static bool qwen4_chunk_mark_take(ds4_session *s, qwen4_chunk_mark *mk) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    mk->valid = false;
+    if (!qwen4_bg_chunk_save_on() || !g->snap_ple_hist || !g->snap_tail_R ||
+        (g->mtp_tail_R == NULL) != (g->snap_tail_R == NULL)) return false;
+    if (!s->qwen4_chunk_logits) {
+        s->qwen4_chunk_logits = malloc((size_t)DS4_N_VOCAB * sizeof(float));
+        if (!s->qwen4_chunk_logits) return false;
+    }
+    /* waits for committed work only (none is expected between chunks) */
+    if (!ds4_gpu_qwen_ios_quiesce_host()) return false;
+    static int trace = -1;
+    if (trace < 0) { const char *e = getenv("DS4_QWEN_IOS_BG_CHUNK_SAVE_TRACE"); trace = e && !strcmp(e, "1"); }
+    const double t0 = trace ? now_sec() : 0.0;
+    const uint64_t bytes = qwen4_chunk_state_memcpy(g, true);
+    memcpy(s->qwen4_chunk_logits, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    g->snap_valid = false;
+    mk->lifecycle0 = ds4_gpu_qwen_ios_lifecycle_failures();
+    mk->pos = g->pos;
+    mk->mtp_pos = g->mtp_pos;
+    mk->mtp_tail_pos = g->mtp_tail_pos;
+    mk->mtp_last_rows = g->mtp_last_rows;
+    mk->mrope_delta = g->mrope_delta;
+    mk->mtp_tail_next_token = g->mtp_tail_next_token;
+    mk->mtp_tail_valid = g->mtp_tail_valid;
+    mk->mtp_tail_cached = g->mtp_tail_cached;
+    memcpy(mk->ple_prev, g->ple_prev, sizeof(mk->ple_prev));
+    mk->valid = true;
+    if (trace) fprintf(stderr, "ds4: qwen_ios chunk snapshot pos=%u bytes=%llu (%.2f MiB + logits %.2f MiB) %.3f ms\n",
+                       g->pos, (unsigned long long)bytes, bytes / 1048576.0,
+                       (double)DS4_N_VOCAB * sizeof(float) / 1048576.0, 1e3 * (now_sec() - t0));
+    return true;
+}
+
+/* The chunk that started at boundary (prompt->v + boundary, chunk tokens)
+ * ended (failed or not) with lifecycle failures since its mark: put the
+ * session back at the boundary.  False: no mark, a genuine fault (no
+ * lifecycle failure), or the GPU could not be shown idle -> the caller
+ * keeps its old handling (the session is dropped). */
+static bool qwen4_chunk_lifecycle_stop(ds4_session *s, const qwen4_chunk_mark *mk,
+                                       const ds4_tokens *prompt, int boundary, uint32_t chunk,
+                                       char *err, size_t errlen) {
+    if (!mk->valid || ds4_gpu_qwen_ios_lifecycle_failures() == mk->lifecycle0) return false;
+    if (!ds4_gpu_qwen_ios_quiesce_host()) {
+        fprintf(stderr, "ds4: qwen_ios background: prefill chunk at %d interrupted; GPU not idle, session not kept\n",
+                boundary);
+        return false;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const int bad = qwen4_bg_chunk_save_bad();
+    if (bad == 1) {
+        /* known-bad: claim the half-processed chunk */
+        for (uint32_t j = 0; j < chunk; j++) token_vec_push(&s->checkpoint, prompt->v[boundary + (int)j]);
+        g->pos = (uint32_t)s->checkpoint.len;
+    } else {
+        if (bad != 2) qwen4_chunk_state_memcpy(g, false);
+        g->pos = mk->pos;
+        g->mtp_pos = mk->mtp_pos;
+        g->mtp_tail_pos = mk->mtp_tail_pos;
+        g->mtp_last_rows = mk->mtp_last_rows;
+        g->mrope_delta = mk->mrope_delta;
+        g->mtp_tail_next_token = mk->mtp_tail_next_token;
+        g->mtp_tail_valid = mk->mtp_tail_valid;
+        g->mtp_tail_cached = mk->mtp_tail_cached;
+        memcpy(g->ple_prev, mk->ple_prev, sizeof(g->ple_prev));
+        memcpy(s->logits, s->qwen4_chunk_logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    }
+    g->snap_valid = false;
+    s->checkpoint_valid = s->checkpoint.len > 0;
+    s->qwen4_rewound = false;
+    s->mtp_draft_valid = false;
+    s->qwen4_interrupted_at = s->checkpoint_valid ? s->checkpoint.len : 0;
+    fprintf(stderr, "ds4: qwen_ios background: prefill chunk at %d (%u tokens) interrupted by the app lifecycle; "
+            "session kept at the last completed chunk (%d tokens)\n", boundary, chunk, s->checkpoint.len);
+    snprintf(err, errlen, "interrupted");
+    return true;
+}
+#endif
+
+int ds4_session_interrupted_at(ds4_session *s) {
+#ifdef DS4_HAS_QWEN4_GPU
+    /* only while the session still is that boundary */
+    if (!s || s->qwen4_interrupted_at <= 0 || !ds4_session_is_qwen4(s) || !s->checkpoint_valid ||
+        s->checkpoint.len != s->qwen4_interrupted_at || s->qwen4_rewound ||
+        s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) return 0;
+    return s->qwen4_interrupted_at;
+#else
+    (void)s;
+    return 0;
+#endif
+}
+
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt) {
         snprintf(err, errlen, "missing session or prompt");
         return 1;
     }
+#ifdef DS4_HAS_QWEN4_GPU
+    s->qwen4_interrupted_at = 0;
+#endif
     if (prompt->len <= 0) {
         snprintf(err, errlen, "empty prompt");
         return 1;
@@ -81900,15 +82080,32 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         }
         bool prefetch_ready = false;
         int prefill_rc = 0;
+#ifdef DS4_HAS_QWEN4_METAL
+        /* qwen_ios background chunk save (see qwen4_chunk_mark_take) */
+        const uint64_t sync_lc0 = ds4_gpu_qwen_ios_lifecycle_failures();
+        qwen4_chunk_mark chunk_mark = {0};
+#endif
         for (int i = start; i < prompt->len;) {
             if (ds4_session_cancelled(s)) {
                 snprintf(err, errlen, "interrupted");
                 s->checkpoint_valid = s->checkpoint.len > 0;
                 prefill_rc = DS4_SESSION_SYNC_INTERRUPTED;
+#ifdef DS4_HAS_QWEN4_METAL
+                /* stopped between chunks: every chunk so far completed */
+                if (qwen4_bg_chunk_save_on() && s->checkpoint_valid &&
+                    ds4_gpu_qwen_ios_lifecycle_failures() == sync_lc0)
+                    s->qwen4_interrupted_at = s->checkpoint.len;
+#endif
                 break;
             }
             uint32_t chunk = (uint32_t)(prompt->len - i);
             if (chunk > s->qwen4_graph.cap_tokens) chunk = s->qwen4_graph.cap_tokens;
+#ifdef DS4_HAS_QWEN4_METAL
+            chunk_mark.valid = false;
+            if (i > 0 && s->checkpoint_valid && s->checkpoint.len == i &&
+                s->qwen4_graph.pos == (uint32_t)i)
+                (void)qwen4_chunk_mark_take(s, &chunk_mark);
+#endif
             /* Progress callbacks may persist this frontier, and cancellation
              * may leave it as the live session. Every completed chunk needs
              * its own logits as well as recurrent/KV state. */
@@ -81958,6 +82155,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 snprintf(err, errlen, "Qwen3.8 prefill failed at token %d", i);
                 s->checkpoint_valid = false;
                 prefill_rc = 1;
+#ifdef DS4_HAS_QWEN4_METAL
+                if (qwen4_chunk_lifecycle_stop(s, &chunk_mark, prompt, i, chunk, err, errlen))
+                    prefill_rc = DS4_SESSION_SYNC_INTERRUPTED;
+#endif
                 break;
             }
             if (s->qwen4_graph.mtp_R) {
@@ -81983,8 +82184,21 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                     }
                     row += n;
                 }
+#ifdef DS4_HAS_QWEN4_METAL
+                if (prefill_rc && qwen4_chunk_lifecycle_stop(s, &chunk_mark, prompt, i, chunk, err, errlen))
+                    prefill_rc = DS4_SESSION_SYNC_INTERRUPTED;
+#endif
                 if (prefill_rc) break;
             }
+#ifdef DS4_HAS_QWEN4_METAL
+            /* the chunk reported success, but lifecycle failures happened in
+             * its window: do not trust it, go back to its start */
+            if (chunk_mark.valid && ds4_gpu_qwen_ios_lifecycle_failures() != chunk_mark.lifecycle0 &&
+                qwen4_chunk_lifecycle_stop(s, &chunk_mark, prompt, i, chunk, err, errlen)) {
+                prefill_rc = DS4_SESSION_SYNC_INTERRUPTED;
+                break;
+            }
+#endif
             for (uint32_t j = 0; j < chunk; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
             i += (int)chunk;
             s->checkpoint_valid = true;
@@ -92591,6 +92805,9 @@ void ds4_session_invalidate(ds4_session *s) {
     s->checkpoint_valid = false;
     s->checkpoint.len = 0;
     s->mtp_draft_valid = false;
+#ifdef DS4_HAS_QWEN4_GPU
+    s->qwen4_interrupted_at = 0;
+#endif
     free(s->checkpoint_images);
     s->checkpoint_images = NULL;
     s->checkpoint_image_count = 0;

@@ -668,6 +668,12 @@ int ds4_session_tp_dspark_draft(ds4_session *s, int token, int pos,
  * Logits are valid only at the block start; otherwise replay before sampling. */
 int ds4_session_restore_speculative_prefix(ds4_session *s, int pos);
 void ds4_session_invalidate(ds4_session *s);
+/* qwen_ios background chunk save: after a sync that returned
+ * DS4_SESSION_SYNC_INTERRUPTED, the token count of the consistent boundary
+ * the session was left at (the last completed prefill chunk, also when a
+ * chunk's GPU work was refused or failed because of the app lifecycle and
+ * its state was rolled back); 0 if none (the old handling applies). */
+int ds4_session_interrupted_at(ds4_session *s);
 /* Try a recent speculative rewind, including valid next-token logits. False
  * means the caller must use ordinary rewind/sync before continuing; a failed
  * restore may have invalidated the checkpoint. */

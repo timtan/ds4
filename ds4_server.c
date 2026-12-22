@@ -10755,6 +10755,11 @@ struct job {
     bool done;
     bool cancelled;
     uint64_t lifecycle0;   /* qwen_ios: ds4_gpu_qwen_ios_lifecycle_failures() when the job started */
+    /* qwen_ios background chunk save: the prefill stopped by the app lifecycle
+     * left the session at this many tokens (0 = none), with the gate's refused
+     * total at that moment (see bg_prefill_kept) */
+    int bg_kept_tokens;
+    uint64_t bg_kept_refused;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
@@ -10858,6 +10863,7 @@ static void worker_release(void) {
  * background, as iOS refuses it before didEnterBackground): its failure is
  * answered as a background stop, not as an error. */
 static bool job_lifecycle_failed(const job *j);
+static int bg_prefill_kept(server *s, server_slot *slot, job *j, uint64_t lc_sync0);
 
 /* Prefill polls this: a background stop interrupts it like a client cancel. */
 static bool job_cancelled_or_backgrounded(void *ud) {
@@ -14551,6 +14557,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     {
         ds4_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
+        const uint64_t lc_sync0 = lifecycle_failures_now();
         if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
@@ -14558,7 +14565,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             ds4_session_set_display_progress(slot->session, NULL, NULL);
             kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                              cold_store_len);
-            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+            const int kept = bg_prefill_kept(s, slot, j, lc_sync0);
+            if (!kept) kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
             free(disk_cache_path);
             if (job_cancelled(j)) {
                 request_live_state_clear(s, slot);
@@ -14568,6 +14576,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             if (app_backgrounded() || job_lifecycle_failed(j)) {
                 request_live_state_clear(s, slot);
                 trace_event(s, trace_id, "prefill stopped: app in background");
+                if (kept) server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s session kept at %d tokens (last completed prefill chunk)", ctx_span, kept);
                 send_background_prefill_stop(s, j, &progress, ctx_span);
                 return;
             }
@@ -14587,6 +14596,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_tokens_free(&prefix);
     }
 
+    const uint64_t lc_sync0 = lifecycle_failures_now();
     int prompt_sync_rc = multimodal ?
         server_session_sync_multimodal(s, slot, prompt_for_sync,
                                        j->req.images, j->req.image_count,
@@ -14598,7 +14608,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_session_set_display_progress(slot->session, NULL, NULL);
         kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                          cold_store_len);
-        kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+        const int kept = bg_prefill_kept(s, slot, j, lc_sync0);
+        if (!kept) kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
         if (job_cancelled(j)) {
             request_live_state_clear(s, slot);
@@ -14608,9 +14619,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         if (app_backgrounded() || job_lifecycle_failed(j)) {
             /* the interrupted session is rebuilt by the next request (also
              * a prefill whose GPU work iOS refused while the app was only
-             * inactive: answered the same way, not as a failure) */
+             * inactive: answered the same way, not as a failure), or
+             * continues from the last completed chunk when it was kept */
             request_live_state_clear(s, slot);
             trace_event(s, trace_id, "prefill stopped: app in background");
+            if (kept) server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s session kept at %d tokens (last completed prefill chunk)", ctx_span, kept);
             send_background_prefill_stop(s, j, &progress, ctx_span);
             return;
         }
@@ -15676,11 +15689,21 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (ds4_gpu_qwen_ios_bg_refused_total && ds4_gpu_qwen_ios_bg_refused_total() != refused0) {
         pthread_mutex_lock(&s->inference_mu);
         const int had = ds4_session_tokens(slot->session) ? ds4_session_tokens(slot->session)->len : 0;
-        ds4_session_invalidate(slot->session);
+        /* background chunk save: the refusals all came before the prefill
+         * stopped, and the session still is the boundary it was rolled back
+         * to (bg_prefill_kept) */
+        const bool keep = j->bg_kept_tokens > 0 &&
+                          ds4_gpu_qwen_ios_bg_refused_total() == j->bg_kept_refused &&
+                          ds4_session_interrupted_at(slot->session) == j->bg_kept_tokens;
+        if (!keep) ds4_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
         request_live_state_clear(s, slot);
-        server_log(DS4_LOG_DEFAULT, "ds4-server: slot=%d%s: GPU work refused in the background during this job; session dropped (%d tokens)",
-                   slot->id, slot == s->helper ? " (helper)" : "", had);
+        if (keep)
+            server_log(DS4_LOG_DEFAULT, "ds4-server: slot=%d%s: GPU work refused in the background during this job; session kept at the last completed prefill chunk (%d tokens)",
+                       slot->id, slot == s->helper ? " (helper)" : "", had);
+        else
+            server_log(DS4_LOG_DEFAULT, "ds4-server: slot=%d%s: GPU work refused in the background during this job; session dropped (%d tokens)",
+                       slot->id, slot == s->helper ? " (helper)" : "", had);
     }
     if (ds4_gpu_qwen_ios_cache_counters) {
         ds4_gpu_qwen_ios_cache_counters(&h1, &m1);
@@ -15708,6 +15731,27 @@ static void generate_job(server *s, server_slot *slot, job *j) {
  * (503 / finish "background" instead of 500 / "error") is affected. */
 static bool job_lifecycle_failed(const job *j) {
     return j && lifecycle_failures_now() != j->lifecycle0;
+}
+
+/* qwen_ios background chunk save.  A prefill the app lifecycle stopped
+ * (background, or GPU work refused / failed while not active) whose session
+ * the engine left at a consistent boundary (ds4_session_interrupted_at: the
+ * last completed prefill chunk, rolled back if a chunk's work was refused
+ * or failed) keeps that session instead of dropping it, so the background
+ * KV save can store it.  Only when the job saw no lifecycle failure before
+ * this sync (lc_sync0).  The client still gets 503 "app in background".
+ * Returns the kept token count, 0 = the old handling (session dropped).
+ * DS4_QWEN_IOS_BG_CHUNK_SAVE=0 (ds4.c) never reports a boundary. */
+static int bg_prefill_kept(server *s, server_slot *slot, job *j, uint64_t lc_sync0) {
+    if (!j || job_cancelled(j) || !(app_backgrounded() || job_lifecycle_failed(j))) return 0;
+    if (lc_sync0 != j->lifecycle0) return 0;
+    pthread_mutex_lock(&s->inference_mu);
+    const int at = ds4_session_interrupted_at(slot->session);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (at <= 0) return 0;
+    j->bg_kept_tokens = at;
+    j->bg_kept_refused = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
+    return at;
 }
 
 static bool live_state_contains_all(const live_tool_state *state,

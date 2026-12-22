@@ -35,15 +35,32 @@ fails while inactive / background, as iOS) + DS4_TEST_APP_BG_INACTIVE_MS
 turn, then a long second turn backgrounded mid-prefill (its batches are refused
 while inactive) -> persist; kill -9; a fresh process on the same KV dir answers
 turn 2 == baseline (the saved entry, if any, must not hold positions whose GPU
-work failed).  Then one byte range of the saved payload is corrupted: the next
+work failed).  With the background chunk save, turn 2 fails in its first chunk
+and the session kept is turn 1's live session: then the new entry must equal
+(payload bytes) a plain background save of turn 1's live session in a fresh
+process, and turn 2 from it == turn 2 from that reference store.  Then one byte range of the saved payload is corrupted: the next
 fresh process must reject it or answer differently (the comparison catches a
 bad entry).  Turn 2, refused while only inactive, must be answered 503 "app
 in background" (a lifecycle stop, not 500 "prefill failed").  Known-bad
 (bgfail-active): the same failing buffers with the app state left at 0
 (DS4_TEST_APP_BG_STAY_ACTIVE=1, a foreground fault) must still get 500.
 
+Background chunk save (--chunksave): a long prompt (11 chunks of 512) is
+backgrounded after chunk k completed, mid chunk k+1 (SIGUSR1; "gate": refused
+by the gate, "bgfail": DS4_TEST_QWEN_IOS_BG_FAIL=1 + inactive 600 ms, the
+chunk's buffers fail).  The engine must roll that chunk back and the server
+keep the session at exactly k*512 tokens ("session kept at N"), answer 503,
+and the background KV save store N tokens.  The same prompt again in the same
+process (resumed from N) and in a fresh process on a copy of the store (log:
+"kv cache hit ... tokens=N") must answer == a fresh process without kv-disk.
+Known-bad (each must FAIL that check): DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD=1
+(half-processed chunk kept: stored length != k*512), =state (recurrent state
+not rolled back: different answer), DS4_QWEN_IOS_BG_CHUNK_SAVE=0 (switch off:
+nothing kept, no load at k*512).
+
 Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
+       [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
 Exit 0 = every requested check passed (known-bad: the gate-off run failed as
 it must).  A JSON summary is printed last.
 """
@@ -376,6 +393,42 @@ def kv_files(d: Path):
     return sorted(p for p in d.glob("*.kv"))
 
 
+def same_entry(a: Path, b: Path) -> bool:
+    """Two KV store files with the same payload: equal except the header's
+    created / last-used timestamps (bytes 24..39)."""
+    da, db = a.read_bytes(), b.read_bytes()
+    return len(da) == len(db) and da[:24] == db[:24] and da[40:] == db[40:]
+
+
+def bgfail_live_reference(args, tmp, base):
+    """The store the background chunk save is expected to leave: turn 1 in a
+    fresh process, then a plain background cycle (no turn 2) that persists
+    turn 1's live session.  Returns (store dir, turn-2 answer of a fresh
+    process on it)."""
+    kv = tmp / "kv-live-ref"
+    kv.mkdir()
+    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "4096")
+    srv = Server(args.server, args.model, tmp / "bgfail-liveref.log",
+                 {"DS4_LOCK_FILE": str(tmp / "f4.lock"), "DS4_TEST_APP_BG": "sig,300"}, extra)
+    try:
+        a1 = request(srv.url, PROMPTS["t1"], N_CMP["t1"])[1]
+        assert a1 == base["t1"]
+        srv.wait_log(r"kv cache stored tokens=\d+ trimmed=\d+ reason=cold")
+        start = srv.mark()
+        srv.background()
+        srv.wait_log(r"test app active again", start=start)
+    finally:
+        srv.kill()
+    run = tmp / "kv-live-ref-run"
+    shutil.copytree(kv, run)
+    srv = Server(args.server, args.model, tmp / "bgfail-liveref-t2.log", {"DS4_LOCK_FILE": str(tmp / "f5.lock")},
+                 ("--kv-disk-dir", str(run), "--kv-disk-space-mb", "4096"))
+    try:
+        return kv, request(srv.url, t2_messages(a1), 48)[1]
+    finally:
+        srv.stop()
+
+
 def run_bgfail(args, tmp, base):
     kv, snap = tmp / "kv", tmp / "kv-before-t2"
     kv.mkdir(exist_ok=True)
@@ -422,11 +475,23 @@ def run_bgfail(args, tmp, base):
     finally:
         srv.stop()
     r["ref_t2"] = ref_t2[:60]
+    # background chunk save: turn 2 failed in its first chunk, so the session kept is turn 1's live
+    # state (its checkpoint, the boundary of that chunk) and the background save stores it.  Its
+    # reference is then fork-main's own background save of that same live session (no turn 2):
+    # the entry must be the same payload and a fresh process on either answers turn 2 the same.
+    # Without a new entry (DS4_QWEN_IOS_BG_CHUNK_SAVE=0) the reference is the store before turn 2.
+    live_ref = None
+    if r["kv_new_or_changed"]:
+        live_dir, live_t2 = bgfail_live_reference(args, tmp, base)
+        r["live_ref_t2"] = live_t2[:60]
+        r["kept_entry_same"] = all((live_dir / n).exists() and same_entry(after / n, live_dir / n)
+                                   for n in r["kv_new_or_changed"])
+        live_ref = live_t2
     # fresh process on the store the refused turn left: turn 2 == reference
     srv = Server(args.server, args.model, tmp / "bgfail-reload.log", {"DS4_LOCK_FILE": str(tmp / "f2.lock")}, extra)
     try:
         st, a2, _, _ = request(srv.url, t2_messages(a1), 48)
-        r["reload_equal"] = st == 200 and a2 == ref_t2
+        r["reload_equal"] = st == 200 and a2 == (ref_t2 if live_ref is None else live_ref)
         m = re.findall(r"kv cache (?:hit|restored|loaded)[^\n]*", srv.text())
         r["reload_log"] = m[:3]
     finally:
@@ -449,7 +514,7 @@ def run_bgfail(args, tmp, base):
             st, a2c, _, _ = request(srv.url, t2_messages(a1), 48)
             log = srv.text()
             r["corrupt_rejected"] = bool(re.search(r"kv cache[^\n]*(reject|invalid|corrupt|failed|mismatch)", log))
-            r["corrupt_differs"] = a2c != ref_t2
+            r["corrupt_differs"] = a2c != (ref_t2 if live_ref is None else live_ref)
             r["corrupt_caught"] = r["corrupt_rejected"] or r["corrupt_differs"]
         finally:
             srv.stop()
@@ -457,8 +522,108 @@ def run_bgfail(args, tmp, base):
         r["corrupt_caught"] = None   # the reload used no entry: nothing to corrupt (reported)
     # refused while only inactive (iOS before didEnterBackground): answered as a background stop
     r["ok"] = bool(r["t1_equal"] and r["refused_by_ios_sim"] and r["reload_equal"] and r["commits"] + r["exempt"] == 0
+                   and r.get("kept_entry_same", True)
                    and r["t2_status"] == 503 and "app in background" in r["t2_body"] and r["t2_prefill_stopped_log"])
     print(json.dumps({"bgfail": r}), flush=True)
+    return r
+
+
+CS_N = 48
+
+
+def cs_prompt():
+    # ~5.6K tokens: 11 chunks of 512 (the kv-disk cold store splits the prefill at 4096)
+    return PROMPTS["prefill"]
+
+
+def cs_baseline(args, tmp):
+    srv = Server(args.server, args.model, tmp / "cs-baseline.log", {"DS4_LOCK_FILE": str(tmp / "csb.lock")})
+    try:
+        st, text, _, _ = request(srv.url, cs_prompt(), CS_N)
+        assert st == 200, st
+        return text
+    finally:
+        srv.stop()
+
+
+def run_chunksave(args, tmp, base_text, mode, k):
+    """One background-chunk-save scenario.  mode: gate | bgfail | bad | badstate | off."""
+    tag = f"cs-{mode}-{k}"
+    kv = tmp / f"{tag}-kv"
+    kv.mkdir()
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_APP_BG": "sig,300",
+           "DS4_QWEN_IOS_DEBUG_BG_SUBMIT": "1"}
+    if mode == "bgfail":
+        env.update({"DS4_TEST_QWEN_IOS_BG_FAIL": "1", "DS4_TEST_APP_BG_INACTIVE_MS": "600"})
+    elif mode == "bad":
+        env["DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD"] = "1"
+    elif mode == "badstate":
+        env["DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD"] = "state"
+    elif mode == "off":
+        env["DS4_QWEN_IOS_BG_CHUNK_SAVE"] = "0"
+    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "4096")
+    want = k * 512
+    r = {"case": tag, "want_tokens": want}
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env, extra)
+    try:
+        start = srv.mark()
+        out = {}
+        th = threading.Thread(target=lambda: out.setdefault("r", request(srv.url, cs_prompt(), CS_N)))
+        th.start()
+        # chunk k done (progress "prefill chunk <k*512>/"): wait ~1/3 of the last chunk's time, then background
+        ms = srv.wait_log(rf"prefill chunk {want}/\d+", start=start, timeout=1800)
+        t_done = time.time()
+        prev = srv.wait_log(rf"prefill chunk {want - 512}/\d+", start=start, timeout=5) if k > 1 else None
+        m = re.search(r"chunk=([\d.]+) t/s", ms[0].group(0) + srv.text()[start + ms[0].end():][:200])
+        chunk_s = 512.0 / float(m.group(1)) if m and float(m.group(1)) > 0 else 6.0
+        time.sleep(max(0.3, chunk_s / 3.0) - (time.time() - t_done))
+        srv.background()
+        th.join()
+        st, _, _, body = out["r"]
+        r["status"], r["body"] = st, str(body)[:80]
+        srv.wait_log(r"test app active again", start=start)
+        log = srv.text()[start:]
+        r.update(period(srv, start))
+        r["chunk_s"] = round(chunk_s, 2)
+        mi = re.search(r"prefill chunk at (\d+) \((\d+) tokens\) interrupted by the app lifecycle; "
+                       r"session kept at the last completed chunk \((\d+) tokens\)", log)
+        r["engine_rollback"] = [int(mi.group(1)), int(mi.group(3))] if mi else None
+        mk = re.search(r"session kept at (\d+) tokens \(last completed prefill chunk\)", log)
+        r["server_kept"] = int(mk.group(1)) if mk else None
+        r["dropped"] = "session dropped" in log
+        ms_ = re.search(r"app background kv save: (\S+) tokens=(\d+)", log)
+        r["bg_save"] = [ms_.group(1), int(ms_.group(2))] if ms_ else None
+        progress = [int(x) for x in re.findall(r"prefill chunk (\d+)/\d+", log)]
+        r["last_progress"] = max(progress) if progress else 0
+        shutil.copytree(kv, tmp / f"{tag}-kv-after")   # the store as the background save left it
+        # the same prompt in the same process: resumes from the kept boundary
+        st2, text2, _, _ = request(srv.url, cs_prompt(), CS_N)
+        log2 = srv.text()[start:]
+        r["inproc_equal"] = st2 == 200 and text2 == base_text
+    finally:
+        srv.kill()   # iOS terminates the suspended app
+    # fresh process on the store the background save left
+    kv2 = tmp / f"{tag}-kv-after"
+    srv = Server(args.server, args.model, tmp / f"{tag}-reload.log", {"DS4_LOCK_FILE": str(tmp / f"{tag}-r.lock")},
+                 ("--kv-disk-dir", str(kv2), "--kv-disk-space-mb", "4096"))
+    try:
+        st3, text3, _, _ = request(srv.url, cs_prompt(), CS_N)
+        mh = re.search(r"kv cache hit text[^\n]* tokens=(\d+)", srv.text())
+        r["reload_hit_tokens"] = int(mh.group(1)) if mh else None
+        r["reload_equal"] = st3 == 200 and text3 == base_text
+        r["reload_text"] = text3[:60]
+    finally:
+        srv.stop()
+    r["ok"] = bool(
+        r["status"] == 503 and "app in background" in r["body"]
+        and r["commits"] + r["exempt"] == 0
+        and (r["refused"] >= 1 if mode != "bgfail" else True)
+        and r["last_progress"] == want
+        and r["engine_rollback"] == [want, want] and r["server_kept"] == want and not r["dropped"]
+        and r["bg_save"] == ["stored", want]
+        and r["reload_hit_tokens"] == want
+        and r["inproc_equal"] and r["reload_equal"])
+    print(json.dumps({"chunksave": r}), flush=True)
     return r
 
 
@@ -471,10 +636,26 @@ def main():
     ap.add_argument("--bgfail", action="store_true")
     ap.add_argument("--hsrace", action="store_true")
     ap.add_argument("--no-gate", action="store_true", help="skip the gate-on cases")
+    ap.add_argument("--chunksave", action="store_true", help="background chunk save scenarios only")
+    ap.add_argument("--chunksave-runs", default="gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
     print(f"logs in {tmp}", flush=True)
+    if a.chunksave:
+        base_text = cs_baseline(a, tmp)
+        print(json.dumps({"cs_baseline": base_text[:60]}), flush=True)
+        summary = {"logs": str(tmp), "chunksave": []}
+        ok = True
+        for spec in a.chunksave_runs.split(","):
+            mode, k = spec.split(":")
+            r = run_chunksave(a, tmp, base_text, mode, int(k))
+            summary["chunksave"].append(r)
+            # good runs must pass; each known-bad must fail
+            ok = ok and (r["ok"] if mode in ("gate", "bgfail") else not r["ok"])
+        summary["pass"] = ok
+        print(json.dumps(summary, indent=1))
+        sys.exit(0 if ok else 1)
     base = run_baseline(a, tmp)
     print(json.dumps({"baseline": {k: v[:60] for k, v in base.items()}}), flush=True)
     summary = {"logs": str(tmp)}
