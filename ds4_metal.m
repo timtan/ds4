@@ -19298,9 +19298,19 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
         /* clear_layer skips inflight entries, then resets its count. Finish
          * any submitted prefix before releasing payloads or changing counts. */
         if (before_read_called) (void)ds4_gpu_synchronize();
-        if (gate_up_ready) {
+        static int keep_leak = -1;   /* known-bad (tests): the old leak */
+        if (keep_leak < 0) keep_leak = getenv("DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK") != NULL;
+        if (gate_up_ready || !keep_leak) {
             /* These reservations never became cache entries, so clear_layer
-             * cannot recycle them. No CPU/GPU reader remains after the drain. */
+             * cannot recycle them. No CPU/GPU reader remains after the drain.
+             * qwen_ios: also without gate_up_ready -- a before_read whose GPU
+             * prefix the background gate refused (or a failed read) used to
+             * leak every slot reserved for this layer's misses: the class then
+             * ran out of slab slots below its entry budget, the next load got
+             * a non-slab buffer, and a later hs2 decode failed on it ("expert
+             * service failed").  Nothing reads a reservation without
+             * gate_up_ready before the payloads are installed.
+             * DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK=1 keeps the old leak. */
             for (uint32_t i = n_installed; i < n_loads; i++) {
                 uint32_t slot = 0;
                 if (gate_bufs[i] == up_bufs[i] && gate_bufs[i] == down_bufs[i] &&
