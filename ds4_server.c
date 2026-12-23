@@ -16222,6 +16222,15 @@ static bool helper_on_demand_begin(server *s) {
     if (nocap && !strcmp(nocap, "1")) why = "no cap (DS4_QWEN_IOS_HELPER_NO_CAP=1)";
     else if (!helper_cap_api()) why = "no cap API";
     else {
+        /* test hook: DS4_QWEN_IOS_TEST_CAP_AT_HELPER_BEGIN=<cap> queues an app
+         * cap (the memory guard's) just before the first helper begin */
+        static bool test_cap_sent;
+        const char *tc = getenv("DS4_QWEN_IOS_TEST_CAP_AT_HELPER_BEGIN");
+        if (tc && !test_cap_sent) {
+            test_cap_sent = true;
+            fprintf(stderr, "ds4-server: TEST app cap request %s at helper begin\n", tc);
+            ds4_gpu_qwen_ios_request_cache_cap((uint32_t)strtoul(tc, NULL, 10));
+        }
         if (ds4_gpu_qwen_ios_cap_request_pending()) (void)ds4_gpu_qwen_ios_apply_pending_cap();
         if (ds4_gpu_qwen_ios_cap_request_pending()) why = "an app cap request is still pending";
         else {
