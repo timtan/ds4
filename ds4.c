@@ -72997,12 +72997,17 @@ static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, 
  *                                    the reference's k-th choice and the
  *                                    engine's replacement (default 0.002).
  * A difference larger than the gap keeps the reference's own choice, so a
- * real routing bug still shows.  Overrides are counted and printed. */
+ * real routing bug still shows.  Overrides are counted and printed.
+ *   DS4_TEST_QWEN4_REF_NOISE=<a>     known-bad for the harness's tie cap: the
+ *                                    reference's own choice and the gap use
+ *                                    logits + a deterministic offset in
+ *                                    [-a, a]; expert weights stay unperturbed. */
 static struct {
     int init;
     int32_t *rec;
     uint64_t n_rec;
     float tie;
+    float noise;
     uint32_t cur_pos;
     int cur_layer;
     uint64_t overrides, refused;
@@ -73014,6 +73019,8 @@ static const int32_t *qwen4_ref_route_for(uint32_t pos, int layer) {
         g_qwen4_ref_route.tie = 0.002f;
         const char *t = getenv("DS4_TEST_QWEN4_REF_TIE");
         if (t && t[0]) g_qwen4_ref_route.tie = (float)atof(t);
+        const char *nz = getenv("DS4_TEST_QWEN4_REF_NOISE");
+        if (nz && nz[0]) g_qwen4_ref_route.noise = (float)atof(nz);
         const char *p = getenv("DS4_TEST_QWEN4_REF_ROUTE");
         if (p && p[0]) {
             g_qwen4_ref_route.rec = qwen4_test_load_route(p, "DS4_TEST_QWEN4_REF_ROUTE", &g_qwen4_ref_route.n_rec);
@@ -73043,6 +73050,16 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
     for (uint32_t e = 0; e < NE; e++) if (logits[e] > mx) mx = logits[e];
     for (uint32_t e = 0; e < NE; e++) { prob[e] = exp((double)logits[e] - mx); sum += prob[e]; }
     for (uint32_t e = 0; e < NE; e++) prob[e] /= sum;
+    const int32_t *eng = qwen4_ref_route_for(g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
+    if (g_qwen4_ref_route.noise != 0.0f) {
+        /* prob (the expert weights) is already computed from the true logits;
+         * from here on logits only decide the choice and the tie gap. */
+        for (uint32_t e = 0; e < NE; e++) {
+            uint32_t h = g_qwen4_ref_route.cur_pos * 2654435761u ^ (uint32_t)g_qwen4_ref_route.cur_layer * 40503u ^ e * 2246822519u;
+            h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
+            logits[e] += g_qwen4_ref_route.noise * ((float)(h & 0xffff) / 32767.5f - 1.0f);
+        }
+    }
     int sel[DS4_MAX_EXPERT_USED];
     double wsum = 0.0;
     for (uint32_t i = 0; i < K; i++) {
@@ -73050,13 +73067,13 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
         for (uint32_t e = 0; e < NE; e++) {
             bool used = false;
             for (uint32_t j = 0; j < i; j++) used |= sel[j] == (int)e;
-            if (!used && (best < 0 || prob[e] > prob[best])) best = (int)e;
+            if (!used && (best < 0 || (g_qwen4_ref_route.noise != 0.0f ? logits[e] > logits[best]
+                                                                        : prob[e] > prob[best]))) best = (int)e;
         }
         if (best < 0) ds4_die("Qwen3.8 router selected more experts than available");
         sel[i] = best;
         wsum += prob[best];
     }
-    const int32_t *eng = qwen4_ref_route_for(g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer);
     if (eng) {
         /* engine set vs reference set: accept the engine's only if every
          * expert it adds is within the tie gap of the reference's k-th logit */
@@ -73079,11 +73096,11 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
             wsum = 0.0;
             for (uint32_t i = 0; i < K; i++) { sel[i] = eng[i]; wsum += prob[sel[i]]; }
             g_qwen4_ref_route.overrides++;
-            fprintf(stderr, "ds4: CPU reference follows engine routing: pos %u layer %d gap %.5f\n",
+            fprintf(stderr, "ds4: CPU reference follows engine routing: pos %u layer %d gap %.7f\n",
                     g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer, (double)worst_gap);
         } else if (differs) {
             g_qwen4_ref_route.refused++;
-            fprintf(stderr, "ds4: CPU reference keeps its routing (gap > tie): pos %u layer %d gap %.5f\n",
+            fprintf(stderr, "ds4: CPU reference keeps its routing (gap > tie): pos %u layer %d gap %.7f\n",
                     g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer, (double)worst_gap);
         }
     }
