@@ -62693,6 +62693,35 @@ static bool qwen4_test_route_dump(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t 
     /* DS4_TEST_QWEN4_DUMP_ROUTE_GAP=<file>: {i32 pos, i32 layer, f32 gap}, the
      * router-logit gap between this row's 8th and 9th expert (a near-tie when
      * small), parallel to the route file. */
+    /* qwen_ios R8: DS4_TEST_QWEN4_DUMP_OWN=<file>: {i32 pos, i32 layer,
+     * i32 own_top8[k], f32 gap} from this row's raw router logits, i.e. the
+     * device's own choice even when FORCE_ROUTE replaced it. */
+    {
+        static int oinit; static const char *opath;
+        if (!oinit) { oinit = 1; opath = getenv("DS4_TEST_QWEN4_DUMP_OWN"); if (opath && !opath[0]) opath = NULL; }
+        if (ok && opath && qwen4_test_case_path(opath, buf, sizeof(buf))) {
+            float *lg = xmalloc((size_t)T * NE * sizeof(float));
+            ok = ds4_gpu_tensor_read(g->router, 0, lg, (uint64_t)T * NE * sizeof(float));
+            FILE *fo = ok ? fopen(buf, "ab") : NULL;
+            ok = fo != NULL;
+            for (uint32_t t = 0; ok && t < T; t++) {
+                float top[DS4_MAX_EXPERT_USED + 1]; int32_t ti[DS4_MAX_EXPERT_USED + 1]; uint32_t n = 0;
+                for (uint32_t e = 0; e < NE; e++) {
+                    const float v = lg[(uint64_t)t * NE + e];
+                    if (n == K + 1 && v <= top[K]) continue;
+                    uint32_t j = n < K + 1 ? n++ : K;
+                    while (j > 0 && top[j - 1] < v) { top[j] = top[j - 1]; ti[j] = ti[j - 1]; j--; }
+                    top[j] = v; ti[j] = (int32_t)e;
+                }
+                const int32_t hdr[2] = {(int32_t)(g->pos + t), (int32_t)il};
+                const float gap = top[K - 1] - top[K];
+                ok = fwrite(hdr, sizeof(hdr), 1, fo) == 1 && fwrite(ti, sizeof(int32_t), K, fo) == K &&
+                     fwrite(&gap, sizeof(gap), 1, fo) == 1;
+            }
+            if (fo && fclose(fo) != 0) ok = false;
+            free(lg);
+        }
+    }
     if (ok && qwen4_test_case_path(gpath, buf, sizeof(buf))) {
         float *lg = xmalloc((size_t)T * NE * sizeof(float));
         ok = ds4_gpu_tensor_read(g->router, 0, lg, (uint64_t)T * NE * sizeof(float));
@@ -73145,6 +73174,29 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
             g_qwen4_ref_route.refused++;
             fprintf(stderr, "ds4: CPU reference keeps its routing (gap > tie): pos %u layer %d gap %.5f\n",
                     g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer, (double)worst_gap);
+        }
+    }
+    /* qwen_ios R8: DS4_TEST_QWEN4_REF_DUMP_ROUTE=<file> appends {i32 pos,
+     * i32 layer, i32 sel[k], f32 own 8th-9th gap} for every reference MoE row
+     * (sel = the set used, after any REF_ROUTE following). */
+    {
+        static int init; static const char *rp;
+        if (!init) { init = 1; rp = getenv("DS4_TEST_QWEN4_REF_DUMP_ROUTE"); if (rp && !rp[0]) rp = NULL; }
+        if (rp && g_qwen4_ref_route.cur_layer >= 0) {
+            float top[DS4_MAX_EXPERT_USED + 1]; uint32_t n = 0;
+            for (uint32_t e = 0; e < NE; e++) {
+                const float v = logits[e];
+                if (n == K + 1 && v <= top[K]) continue;
+                uint32_t j = n < K + 1 ? n++ : K;
+                while (j > 0 && top[j - 1] < v) { top[j] = top[j - 1]; j--; }
+                top[j] = v;
+            }
+            const float gap = top[K - 1] - top[K];
+            const int32_t hdr[2] = {(int32_t)g_qwen4_ref_route.cur_pos, g_qwen4_ref_route.cur_layer};
+            int32_t ids[DS4_MAX_EXPERT_USED];
+            for (uint32_t i = 0; i < K; i++) ids[i] = sel[i];
+            FILE *f = fopen(rp, "ab");
+            if (f) { fwrite(hdr, sizeof(hdr), 1, f); fwrite(ids, sizeof(int32_t), K, f); fwrite(&gap, sizeof(gap), 1, f); fclose(f); }
         }
     }
     for (uint32_t d = 0; d < E; d++) out[d] = 0.0f;
