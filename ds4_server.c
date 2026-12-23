@@ -16500,19 +16500,20 @@ static void app_bg_test_cap(void) {
     pthread_mutex_unlock(&g_app_mu);
 }
 
-int ds4_server_app_trim_cache(uint32_t cap_experts, int timeout_ms);
+int ds4_server_app_trim_cache(uint32_t cap_experts, int timeout_ms, int unlock_statics,
+                              uint64_t *unlocked, double *fp_cache_mib);
 uint64_t ds4_gpu_qwen_ios_static_weights_lock(int on) __attribute__((weak));
 void ds4_gpu_qwen_ios_static_weights_evict_probe(uint64_t *before, uint64_t *after) __attribute__((weak));
 /* test hook (background trim, as the app's QWENIOS_BG_TRIM=1 does):
  * DS4_TEST_APP_BG_TRIM=1 | norelock | evict -- after the background KV save,
- * cap the expert cache at DS4_TEST_APP_BG_TRIM_CAP (default 800, the app's
- * floor) and munlock the static weights; when active again, mlock them again
- * (not with "norelock", the known-bad) and lift the cap (the app hands it to
- * its memory guard, which grows it).  "evict" also probes whether the
- * unlocked static pages can leave memory at all (Mac: madvise + msync
- * invalidate; resident bytes before / after).
- * DS4_TEST_APP_BG_TRIM_PAUSE_MS=<ms>: sleep between the cap and the munlock
- * (a test kills the process there: "paused before munlock"). */
+ * ds4_server_app_trim_cache: cap the expert cache at DS4_TEST_APP_BG_TRIM_CAP
+ * (default 800, the app's floor) and munlock the static weights in the same
+ * engine hold; when active again, mlock them again (not with "norelock", the
+ * known-bad) and lift the cap (the app hands it to its memory guard, which
+ * grows it).  "evict" also probes whether the unlocked static pages can leave
+ * memory at all (Mac: madvise + msync invalidate; resident before / after).
+ * DS4_TEST_APP_BG_TRIM_PAUSE_MS=<ms> (read by ds4_server_app_trim_cache):
+ * sleep between the cap and the munlock (a test kills the process there). */
 static const char *app_bg_test_trim_mode(void) {
     const char *e = getenv("DS4_TEST_APP_BG_TRIM");
     return e && *e && strcmp(e, "0") ? e : NULL;
@@ -16524,13 +16525,8 @@ static int app_bg_test_trim(double t_bg) {
     const uint32_t cap = c && *c ? (uint32_t)strtoul(c, NULL, 10) : 800u;
     const double t0 = now_sec();
     const double fp0 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
-    const int rc = ds4_server_app_trim_cache(cap, 2000);
-    const char *p = getenv("DS4_TEST_APP_BG_TRIM_PAUSE_MS");
-    if (p && atoi(p) > 0) {
-        fprintf(stderr, "ds4-server: test app background trim: paused before munlock (%d ms)\n", atoi(p));
-        usleep((useconds_t)atoi(p) * 1000u);
-    }
-    const uint64_t unlocked = ds4_gpu_qwen_ios_static_weights_lock ? ds4_gpu_qwen_ios_static_weights_lock(0) : 0;
+    uint64_t unlocked = 0;
+    const int rc = ds4_server_app_trim_cache(cap, 2000, 1, &unlocked, NULL);
     const double fp1 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
     fprintf(stderr, "ds4-server: test app background trim done: cache rc=%d statics unlocked %.2f GiB "
             "phys_footprint %.0f -> %.0f MiB trim %.1f ms (save + trim %.1f ms)\n",
@@ -16757,19 +16753,35 @@ int ds4_server_app_persist_kv(void) {
 uint32_t ds4_gpu_qwen_ios_cache_slots(void) __attribute__((weak));
 double ds4_gpu_qwen_ios_footprint_mib(void) __attribute__((weak));
 
+uint64_t ds4_gpu_qwen_ios_static_weights_lock(int on) __attribute__((weak));
+int ds4_gpu_qwen_ios_quiesce_host(void) __attribute__((weak));
+
 /* qwen_ios background trim.  Called by the app, off the main thread, after
- * ds4_server_app_persist_kv (the app is in the background, the worker idle):
- * cap the expert cache at cap_experts (0 = the engine's floor) and apply it
- * now.  A shrink releases whole slabs / slot ranges without committing GPU
- * work, so it runs in the background (the bg gate defers only growth).  The
- * idle cap path does not run in the background (the worker may not claim the
- * engine there), so this holds the engine like the KV save and applies under
- * inference_mu, retrying while the engine backs off, up to timeout_ms.
- * The app later hands the cap back to its memory guard, which grows the cache
- * through the normal path once active.  Returns 1 applied (the applied cap
- * <= the request), 0 not applied in time / no cap API, -1 not allowed now
- * (not backgrounded, worker busy, a save running, batched / multi-slot). */
-int ds4_server_app_trim_cache(uint32_t cap_experts, int timeout_ms) {
+ * ds4_server_app_persist_kv (the app is in the background, the worker idle).
+ * Everything runs inside one engine hold (g_app_saving, like the KV save):
+ *   1. cap the expert cache at cap_experts (0 = the engine's floor) and apply
+ *      it now.  A shrink releases whole slabs / slot ranges without
+ *      committing GPU work, so it runs in the background (the bg gate defers
+ *      only growth).  The idle cap path does not run in the background (the
+ *      worker may not claim the engine there), so this applies under
+ *      inference_mu, retrying while the engine backs off, up to timeout_ms.
+ *   2. unlock_statics: munlock the static weights, only after its own proof
+ *      that the GPU is idle (ds4_gpu_qwen_ios_quiesce_host, under
+ *      inference_mu; also when step 1 changed nothing because the cap was
+ *      already at the floor) and only while still in the background.
+ * The app re-locks them and hands the cap back to its memory guard once
+ * active.  Out (optional): *unlocked = bytes munlocked, *fp_cache_mib =
+ * phys_footprint after step 1.
+ * Test hooks: DS4_TEST_APP_BG_TRIM_PAUSE_MS=<ms> sleeps between 1 and 2;
+ * DS4_TEST_QWEN_IOS_TRIM_KILL=1 SIGKILLs the process there (a kill mid-trim:
+ * the KV save is done, the munlock not).
+ * Returns 1 cap applied (the applied cap <= the request), 0 not applied in
+ * time / no cap API, -1 not allowed now (not backgrounded, worker busy, a
+ * save running, batched / multi-slot). */
+int ds4_server_app_trim_cache(uint32_t cap_experts, int timeout_ms, int unlock_statics,
+                              uint64_t *unlocked, double *fp_cache_mib) {
+    if (unlocked) *unlocked = 0;
+    if (fp_cache_mib) *fp_cache_mib = -1.0;
     if (!ds4_gpu_qwen_ios_request_cache_cap || !ds4_gpu_qwen_ios_apply_pending_cap ||
         !ds4_gpu_qwen_ios_cache_cap_applied || !ds4_gpu_qwen_ios_cap_floor) return 0;
     pthread_mutex_lock(&g_app_mu);
@@ -16801,12 +16813,45 @@ int ds4_server_app_trim_cache(uint32_t cap_experts, int timeout_ms) {
     }
     const uint32_t slots1 = ds4_gpu_qwen_ios_cache_slots ? ds4_gpu_qwen_ios_cache_slots() : 0;
     const double fp1 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
+    const double t1 = now_sec();
+    if (fp_cache_mib) *fp_cache_mib = fp1;
     server_log(DS4_LOG_DEFAULT,
                "ds4-server: app background trim cache: cap %u %s (applied %u) slots %u -> %u "
                "(%.0f MiB released) phys_footprint %.0f -> %.0f MiB, %d attempt(s) in %.1f ms",
                cap, ok ? "applied" : "NOT applied", ds4_gpu_qwen_ios_cache_cap_applied(), slots0, slots1,
                slots0 > slots1 ? (double)(slots0 - slots1) * (double)slot_bytes / 1048576.0 : 0.0,
-               fp0, fp1, tries, (now_sec() - t0) * 1e3);
+               fp0, fp1, tries, (t1 - t0) * 1e3);
+
+    const char *p = getenv("DS4_TEST_APP_BG_TRIM_PAUSE_MS");
+    if (p && atoi(p) > 0) {
+        fprintf(stderr, "ds4-server: test app background trim: paused before munlock (%d ms)\n", atoi(p));
+        usleep((useconds_t)atoi(p) * 1000u);
+    }
+    const char *k = getenv("DS4_TEST_QWEN_IOS_TRIM_KILL");
+    if (k && !strcmp(k, "1")) {
+        fprintf(stderr, "ds4-server: TEST kill mid-trim before munlock (cache rc=%d)\n", ok);
+        fflush(stderr);
+        usleep(500000);   /* the app tees stderr to the console: let the line out */
+        kill(getpid(), SIGKILL);
+    }
+    uint64_t un = 0;
+    const char *why = "not asked";
+    if (unlock_statics) {
+        if (!ds4_gpu_qwen_ios_static_weights_lock) why = "no API";
+        else if (!app_backgrounded()) why = "active again";
+        else {
+            pthread_mutex_lock(&s->inference_mu);
+            const int idle = !ds4_gpu_qwen_ios_quiesce_host || ds4_gpu_qwen_ios_quiesce_host();
+            if (idle) un = ds4_gpu_qwen_ios_static_weights_lock(0);
+            pthread_mutex_unlock(&s->inference_mu);
+            why = !idle ? "GPU not idle" : un ? "unlocked" : "nothing to unlock";
+        }
+    }
+    if (unlocked) *unlocked = un;
+    const double fp2 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
+    server_log(DS4_LOG_DEFAULT,
+               "ds4-server: app background trim statics: %s %.2f GiB phys_footprint %.0f -> %.0f MiB in %.1f ms "
+               "(trim total %.1f ms)", why, un / 1073741824.0, fp1, fp2, (now_sec() - t1) * 1e3, (now_sec() - t0) * 1e3);
 
     pthread_mutex_lock(&g_app_mu);
     g_app_saving = 0;

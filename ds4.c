@@ -3294,6 +3294,7 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     if (map == MAP_FAILED) ds4_die_errno("cannot reserve model address space", path);
     free(m->kv);
     free(m->tensors);
+    qwen_ios_static_lock_forget(m->map);   /* the old mapping goes away below */
     if (m->va_reserved) {   /* split models do not use the reservation */
         (void)model_release_range(m, g_model_va, g_model_va_size);
         g_model_va_in_use = false;
@@ -67196,27 +67197,45 @@ static void qwen_ios_static_lock_forget(const void *map) {
 
 /* on = 0: munlock every recorded range; on = 1: mlock them again.  Any thread
  * (no GPU work; the GPU keeps reading the same mapping).  Returns the bytes
- * changed (0 when nothing is recorded or they are already in that state);
- * a failed mlock leaves the rest pageable and is logged.  One log line. */
+ * changed (0 when nothing is recorded or they are already in that state).
+ * A relock retries the failed ranges once; failures are logged.  When every
+ * range failed the recorded state is left as it was (so a later call tries
+ * again); a partial result counts as the new state.  One log line. */
 uint64_t ds4_gpu_qwen_ios_static_weights_lock(int on) {
     const double t0 = now_sec();
     uint64_t done = 0, failed = 0;
-    uint32_t n = 0;
+    uint32_t n = 0, retried = 0;
+    int changed = 0;
     pthread_mutex_lock(&g_qwen_ios_static_mu);
     n = g_qwen_ios_static_n;
     if (n && g_qwen_ios_static_map && g_qwen_ios_static_locked != (on != 0)) {
-        for (uint32_t i = 0; i < n; i++) {
-            void *p = (void *)(g_qwen_ios_static_map + g_qwen_ios_static_ranges[i].off);
-            const size_t len = (size_t)g_qwen_ios_static_ranges[i].len;
-            if ((on ? mlock(p, len) : munlock(p, len)) == 0) done += len;
-            else failed += len;
+        uint8_t *ok = xcalloc(n, 1);   /* ranges already done (skipped in the retry) */
+        for (int pass = 0; pass < (on ? 2 : 1); pass++) {
+            failed = 0;
+            int err = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                if (ok[i]) continue;
+                void *p = (void *)(g_qwen_ios_static_map + g_qwen_ios_static_ranges[i].off);
+                const size_t len = (size_t)g_qwen_ios_static_ranges[i].len;
+                if ((on ? mlock(p, len) : munlock(p, len)) == 0) { done += len; ok[i] = 1; }
+                else { failed += len; err = errno; }
+            }
+            if (!failed) break;
+            if (on && !pass) {
+                retried = 1;
+                fprintf(stderr, "ds4: qwen_ios static weights relock: %.2f GiB failed (%s); retrying once\n",
+                        failed / 1073741824.0, strerror(err));
+            }
         }
-        g_qwen_ios_static_locked = on != 0;
+        free(ok);
+        if (done) { g_qwen_ios_static_locked = on != 0; changed = 1; }
     }
     pthread_mutex_unlock(&g_qwen_ios_static_mu);
     if (n)
-        fprintf(stderr, "ds4: qwen_ios static weights %s %.2f GiB (%u ranges, failed %.2f GiB) in %.1f ms\n",
-                on ? "relocked" : "unlocked", done / 1073741824.0, n, failed / 1073741824.0, (now_sec() - t0) * 1e3);
+        fprintf(stderr, "ds4: qwen_ios static weights %s %.2f GiB (%u ranges, failed %.2f GiB%s%s) in %.1f ms\n",
+                on ? "relocked" : "unlocked", done / 1073741824.0, n, failed / 1073741824.0,
+                retried ? ", after one retry" : "", failed && !changed ? "; state unchanged" : "",
+                (now_sec() - t0) * 1e3);
     return done;
 }
 
