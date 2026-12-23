@@ -82136,8 +82136,10 @@ typedef struct {
  * only for the block being completed), but the payload carries the ring's
  * last `ring` positions, so put them back too (the save then equals an
  * uninterrupted session's byte for byte).  A cycle writes at most 3 trunk
- * rows and predictor rows up to pos + 2; 4 slots per paged layer. */
-#define QWEN4_DK_RING_ROWS 4u
+ * rows and predictor rows from pos - 1 to pos + 2 (4 slots missed one row at
+ * 20K tokens); keep the slots of pos - 2 .. pos + 5 per paged layer. */
+#define QWEN4_DK_RING_ROWS 8u
+#define QWEN4_DK_RING_BACK 2u
 static bool qwen4_decode_ring_copy(ds4_session *s, uint32_t pos, bool save) {
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const uint64_t ik_row = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
@@ -82153,7 +82155,7 @@ static bool qwen4_decode_ring_copy(ds4_session *s, uint32_t pos, bool save) {
         if (!g->kvp[il]) continue;
         uint8_t *ikb = ds4_gpu_tensor_contents(g->layer_ik_cache[il]);
         for (uint32_t k = 0; k < QWEN4_DK_RING_ROWS; k++) {
-            uint8_t *row = ikb + (uint64_t)((pos + k) & g->kv_ik_mask) * ik_row;
+            uint8_t *row = ikb + (uint64_t)((pos + k - QWEN4_DK_RING_BACK) & g->kv_ik_mask) * ik_row;
             uint8_t *keep = s->qwen4_decode_ring + ((uint64_t)il * QWEN4_DK_RING_ROWS + k) * ik_row;
             if (save) memcpy(keep, row, ik_row); else memcpy(row, keep, ik_row);
         }
