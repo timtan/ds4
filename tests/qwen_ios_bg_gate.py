@@ -74,10 +74,44 @@ foreground handshake-2 job: that request fails, the next two answer and a cap
 apply works; known-bad DS4_TEST_QWEN4_HS_STICKY_FAIL=1 (the failure kept for
 good) must fail the next request.
 
+Background decode keep (--decodekeep): a ~730-token prompt, greedy streamed
+decode, the app enters the background mid-decode.  Points (test hook
+DS4_TEST_QWEN_IOS_BG_DECODE, inactive first as the app's resign-active, so the
+hs2 handshakes are off): mid-verify of a cycle whose verify accepts / rejects
+(picked from an uninterrupted run's DS4_QWEN4_SPEC_TRACE), the first commit
+after a verify that accepted every draft (its 2 accepted tokens are dropped)
+/ rejected, the cycle's first commit, its snapshot copy (refused: then nothing
+of the cycle ran, "no GPU work ran", host fields only); plus SIGUSR1 with 300 ms inactive (an
+uncontrolled point) and bgfail (buffers fail while inactive).  The engine must
+roll the cycle back and the server keep the session at exactly prompt +
+completion tokens (the text streamed, finish "background"), the background
+save store that many, the background periods commit nothing, the streamed
+text be a prefix of the uninterrupted answer, and a "continue" turn (prompt +
+the partial answer as the assistant turn + "Continue the story.") answer
+byte-identically in the same process (resumed) and in a fresh process on a
+copy of the store (log: "kv cache hit ... tokens=N") as the exact reference:
+a fresh process without kv-disk or lifecycle that runs the same request
+stopped by max_tokens at the same token count ("length"), then the continue
+turn (the same decode steps and live session; the points are picked so the
+step before the boundary committed 2 tokens, giving the same verify
+partition; sig / bgfail land anywhere: when that step rejected, only
+same-process == reloaded is required).  A fresh process without kv-disk that
+prefills the whole continue prompt is reported (kvoff_*) but not required:
+prefill and decode kernels differ in the last bits (fork main's own reload
+of the 706-token cold entry in the "off" run differs from it as well).
+Known-bad (each must FAIL): DS4_TEST_QWEN_IOS_BG_DECODE_KEEP_BAD=1 (half-done
+step kept), =state (recurrent state not restored), DS4_QWEN_IOS_BG_DECODE_KEEP=0
+(switch off: session dropped, nothing stored), DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK=1
+(the expert-slot leak of a refused batch load: the in-process continue fails on
+hs2 "expert service failed").  "direct" (no inactive state,
+handshakes on) is reported: kept and correct, or dropped cleanly.
+
 Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
        [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
        [--hsleak [--hsleak-iters 6]]
+       [--decodekeep [--dk-runs accmid,rejmid,accv,rejv,first,snap,sig,bgfail,bad,badstate,off,leak,direct]
+        [--ref-server FORK_MAIN_DS4_SERVER]]
 Exit 0 = every requested check passed (known-bad: the gate-off run failed as
 it must).  A JSON summary is printed last.
 """
@@ -800,6 +834,224 @@ def run_hsrecover(args, tmp, tag, extra_env):
     r["recovered"] = (r["forced"] and (first[0] != 200 or first[2] == "error")
                       and all(a[0] == 200 and a[2] in ("stop", "length") for a in again)
                       and r["cap_applied"] and not r["cap_failed"])
+DK_MAX = 600   # decode budget of the interrupted request (the background lands well before)
+DK_CONT = 48
+DK_RUNS = "accmid,rejmid,accv,rejv,first,snap,sig,bgfail,bad,badstate,off,leak,direct"
+
+
+def dk_prompt():
+    return [SYS, {"role": "user", "content": long_text(18, "D") +
+                  "\n\nNow write a long, detailed story about a lighthouse keeper and a storm."}]
+
+
+def dk_continue(text):
+    return dk_prompt() + [{"role": "assistant", "content": text},
+                          {"role": "user", "content": "Continue the story."}]
+
+
+def dk_reference(args, tmp):
+    """Uninterrupted run (no lifecycle): the full greedy answer, prompt tokens, and each
+    decode cycle's outcome ('accept' / 'reject' / 'plain', in order) with its commit count."""
+    env = {"DS4_LOCK_FILE": str(tmp / "dk-ref.lock"), "DS4_QWEN4_SPEC_TRACE": "1",
+           "DS4_QWEN_IOS_BG_DECODE_KEEP_TRACE": "1"}
+    srv = Server(args.ref_server or args.server, args.model, tmp / "dk-ref.log", env)
+    try:
+        st, text, finish, j = request(srv.url, dk_prompt(), DK_MAX)
+        assert st == 200, st
+        log = srv.text()
+    finally:
+        srv.stop()
+    outcomes = [m.group(2) or "plain" for m in
+                re.finditer(r"ds4: spec pos (\d+) token -?\d+ (?:draft -?\d+ (accept|reject)|plain)", log)]
+    commits = [int(x) for x in re.findall(r"decode cycle commits=(\d+)", log)]
+    snaps = [float(x) for x in re.findall(r"decode snapshot pos=\d+ copied ([\d.]+) ms", log)]
+    return {"text": text, "prompt_tokens": j["usage"]["prompt_tokens"], "outcomes": outcomes,
+            "commits": commits, "snap_ms": snaps}
+
+
+def dk_cont_reference(args, tmp, text, cache):
+    """A fresh process without kv-disk answers the continue turn."""
+    if text in cache:
+        return cache[text]
+    tag = f"dk-contref-{len(cache)}"
+    srv = Server(args.ref_server or args.server, args.model, tmp / f"{tag}.log",
+                 {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_DUMP_PROMPT_IDS": str(tmp / f"{tag}.ids")})
+    try:
+        st, out, _, j = request(srv.url, dk_continue(text), DK_CONT)
+        assert st == 200, st
+        ids = json.loads((tmp / f"{tag}.ids").read_text().splitlines()[-1])["ids"]
+        cache[text] = (out, ids)
+        return cache[text]
+    finally:
+        srv.stop()
+
+
+def dk_exact_reference(args, tmp, tag, completion, text):
+    """The same request in a fresh process without kv-disk or lifecycle, stopped by max_tokens at
+    exactly `completion` tokens ("length"), then the continue turn in that process: the same
+    decode steps (same verify partition when the last step before the boundary committed 2
+    tokens or ran plain) and the same live session, so its answer must be byte-identical."""
+    srv = Server(args.ref_server or args.server, args.model, tmp / f"{tag}-exact.log",
+                 {"DS4_LOCK_FILE": str(tmp / f"{tag}-x.lock")})
+    try:
+        st, t1, fin, _ = request(srv.url, dk_prompt(), completion)
+        st2, t2, _, _ = request(srv.url, dk_continue(text), DK_CONT)
+        return {"first_same": st == 200 and t1 == text and fin == "length", "cont": t2 if st2 == 200 else None}
+    finally:
+        srv.stop()
+
+
+def dk_points(ref):
+    """Hook specs for the runs, from the uninterrupted run's cycle outcomes."""
+    oc = ref["outcomes"]
+    # cycle n (1-based) with the given outcome whose previous cycle accepted (2 tokens): the
+    # boundary then follows a 2-token step, so the exact reference has the same partition
+
+    def pick(outcome, after):
+        return next(i + 1 for i in range(after, len(oc)) if oc[i] == outcome and oc[i - 1] == "accept")
+    acc, rej = pick("accept", 14), pick("reject", 14)
+    acc2, rej2, acc3 = pick("accept", acc + 4), pick("reject", rej + 4), pick("accept", 40)
+    return {"accmid": f"{acc}:2", "rejmid": f"{rej}:2", "accv": f"{acc2}:v", "rejv": f"{rej2}:v",
+            "first": f"{acc3}:1", "bad": f"{acc}:2", "badstate": f"{acc}:2", "off": f"{acc}:2",
+            "direct": f"{acc}:3:direct", "leak": f"{acc}:2", "snap": f"{acc2}:0"}
+
+
+def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
+    tag = f"dk-{mode}" + (f"-{idx}" if idx else "")
+    kv = tmp / f"{tag}-kv"
+    kv.mkdir()
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_APP_BG": "sig,300",
+           "DS4_QWEN_IOS_DEBUG_BG_SUBMIT": "1", "DS4_QWEN4_SPEC_TRACE": "1",
+           "DS4_TEST_DUMP_PROMPT_IDS": str(tmp / f"{tag}.ids")}
+    hook = mode not in ("sig", "sigoff", "bgfail")
+    if hook:
+        env["DS4_TEST_QWEN_IOS_BG_DECODE"] = point
+    if mode in ("sig", "sigoff"):
+        env["DS4_TEST_APP_BG_INACTIVE_MS"] = "300"
+        if mode == "sigoff":
+            env["DS4_QWEN_IOS_BG_DECODE_KEEP"] = "0"
+    elif mode == "bgfail":
+        env.update({"DS4_TEST_QWEN_IOS_BG_FAIL": "1", "DS4_TEST_APP_BG_INACTIVE_MS": "600"})
+    elif mode == "bad":
+        env["DS4_TEST_QWEN_IOS_BG_DECODE_KEEP_BAD"] = "1"
+    elif mode == "badstate":
+        env["DS4_TEST_QWEN_IOS_BG_DECODE_KEEP_BAD"] = "state"
+    elif mode == "off":
+        env["DS4_QWEN_IOS_BG_DECODE_KEEP"] = "0"
+    elif mode == "leak":
+        env["DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK"] = "1"
+    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "16384")
+    r = {"case": tag, "point": point if hook else None, "ctx": CTX}
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env, extra)
+    try:
+        start = srv.mark()
+        fired = threading.Event()
+
+        def on_tok(n):
+            if not hook and n == 40 and not fired.is_set():
+                fired.set()
+                srv.background()
+        st, text, finish, err = request(srv.url, dk_prompt(), DK_MAX, stream=True, on_token=on_tok)
+        r["status"], r["finish"], r["text_len"] = st, finish, len(text)
+        if hook:
+            srv.background()   # the app's lifecycle after the hook's background: persist, then active
+        srv.wait_log(r"test app active again", start=start)
+        log = srv.text()[start:]
+        periods = [tuple(int(x) for x in m) for m in
+                   re.findall(r"background submit \(until \w+\): commits=(\d+) refused=(\d+) exempt=(\d+)", log)]
+        r["bg_periods"] = periods
+        r["bg_commits"] = sum(c + x for c, _, x in periods)
+        r["hook_fired"] = re.findall(r"app state 2 at this commit \(([^)]*)\)", log)[:1]
+        me = re.search(r"decode step at (\d+) interrupted by the app lifecycle; session kept at the last committed "
+                       r"token \((\d+) tokens; ([^)]*)\)", log)
+        r["engine_keep"] = [int(me.group(1)), int(me.group(2)), me.group(3)] if me else None
+        r["engine_not_kept"] = re.findall(r"decode step at \d+ interrupted; ([^\n]*)", log)[:1]
+        mk = re.search(r"session kept at (\d+) tokens \(last committed token\)", log)
+        r["server_kept"] = int(mk.group(1)) if mk else None
+        r["dropped"] = "session dropped" in log
+        mc = re.search(r"stopped after (\d+) tokens: app in background", log)
+        r["completion"] = int(mc.group(1)) if mc else None
+        r["want_tokens"] = ref["prompt_tokens"] + r["completion"] if mc else None
+        ms_ = re.search(r"app background kv save: (\S+) tokens=(\d+)", log)
+        r["bg_save"] = [ms_.group(1), int(ms_.group(2))] if ms_ else None
+        r["text_prefix_of_ref"] = ref["text"].startswith(text) and len(text) > 0
+        r["paging_on"] = "KV paging on:" in srv.text()
+        shutil.copytree(kv, tmp / f"{tag}-kv-after")
+        (tmp / f"{tag}.text").write_text(text)
+        # the token ids the kept session holds: the prompt's, then each committed cycle's
+        # (DS4_QWEN4_SPEC_TRACE: "token T" at pos, + "draft D" at pos+1 when accepted)
+        prompt_ids = json.loads((tmp / f"{tag}.ids").read_text().splitlines()[0])["ids"]
+        gen = {}
+        for m in re.finditer(r"ds4: spec pos (\d+) token (-?\d+) (?:draft (-?\d+) (accept|reject)|plain)", log):
+            p0 = int(m.group(1))
+            gen[p0] = int(m.group(2))
+            if m.group(4) == "accept":
+                gen[p0 + 1] = int(m.group(3))
+        want = r["want_tokens"]
+        kept_ids = prompt_ids + [gen.get(p) for p in range(len(prompt_ids), want or 0)]
+        # the cycle that committed the boundary: "pos want-2 ... accept" or "pos want-1 ... plain"
+        r["last_step"] = next((m.group(4) or "plain" for m in re.finditer(
+            r"ds4: spec pos (\d+) token (-?\d+) (?:draft (-?\d+) (accept|reject)|plain)", log)
+            if want and int(m.group(1)) + (2 if m.group(4) == "accept" else 1) == want), None)
+        r["exact_ref"] = r["last_step"] in ("accept", "plain")
+        want_cont, cont_ids = dk_cont_reference(args, tmp, text, cont_cache)
+        # does the partial answer re-tokenize to the generated ids (the kv-off reference then
+        # sees exactly the kept tokens)?
+        r["retokenizes_same"] = want is not None and cont_ids[:want] == kept_ids
+        if not r["retokenizes_same"] and want:
+            d = next((i for i in range(want) if i >= len(cont_ids) or cont_ids[i] != kept_ids[i]), None)
+            r["retokenize_diff"] = [d, kept_ids[d:d + 4] if d is not None else None,
+                                    cont_ids[d:d + 4] if d is not None else None]
+        r["kvoff_ref"] = want_cont[:60]
+        st2, text2, _, _ = request(srv.url, dk_continue(text), DK_CONT)
+        r["inproc_ok"] = st2 == 200
+        r["inproc_text"] = text2[:60]
+    finally:
+        srv.kill()   # iOS terminates the suspended app
+    srv = Server(args.server, args.model, tmp / f"{tag}-reload.log",
+                 {"DS4_LOCK_FILE": str(tmp / f"{tag}-r.lock")},
+                 ("--kv-disk-dir", str(tmp / f"{tag}-kv-after"), "--kv-disk-space-mb", "16384"))
+    try:
+        st3, text3, _, _ = request(srv.url, dk_continue(text), DK_CONT)
+        mh = re.search(r"kv cache hit text[^\n]* tokens=(\d+)", srv.text())
+        r["reload_hit_tokens"] = int(mh.group(1)) if mh else None
+        r["reload_ok"] = st3 == 200
+        r["reload_text"] = text3[:60]
+    finally:
+        srv.stop()
+    want = r["want_tokens"]
+    # references: (1) exact: the same decode steps uninterrupted, then the continue turn in
+    # that process; (2) kv-off: a fresh process that prefills the whole continue prompt
+    # (informational when the kept tokens came from decode steps: prefill and decode kernels
+    # differ in the last bits, see the "off" run, whose own reload from the 706-token cold
+    # entry differs from it too)
+    ex = dk_exact_reference(args, tmp, tag, r["completion"], text) if r["completion"] else {"first_same": False, "cont": None}
+    r["exact_first_same"] = ex["first_same"]
+    r["exact_ref"] = r["exact_ref"] and ex["first_same"]
+    r["exact_cont"] = (ex["cont"] or "")[:60]
+    r["inproc_equal"] = r["inproc_ok"] and text2 == ex["cont"]
+    r["reload_equal"] = r["reload_ok"] and text3 == ex["cont"]
+    r["inproc_eq_reload"] = r["inproc_ok"] and r["reload_ok"] and text2 == text3
+    r["kvoff_inproc_equal"] = r["inproc_ok"] and text2 == want_cont
+    r["kvoff_reload_equal"] = r["reload_ok"] and text3 == want_cont
+    # with an inexact partition (the step before the boundary rejected its draft) only the
+    # self-consistency of the kept state is required (same process == reloaded payload)
+    cont_ok = (r["inproc_equal"] and r["reload_equal"]) if r["exact_ref"] else r["inproc_eq_reload"]
+    common = (r["finish"] == "background" and r["bg_commits"] == 0 and r["text_prefix_of_ref"]
+              and cont_ok and (not hook or bool(r["hook_fired"])))
+    kept_ok = (want is not None and r["engine_keep"] is not None and r["engine_keep"][1] == want
+               and r["server_kept"] == want and not r["dropped"] and r["bg_save"] == ["stored", want]
+               and r["reload_hit_tokens"] == want)
+    if mode == "direct":
+        # handshakes on: a refused handshake flush can leave its job queued (GPU not idle): then the
+        # old drop, cleanly (nothing stored at the boundary, answers still right)
+        drop_ok = (r["server_kept"] is None and r["dropped"] and
+                   (r["bg_save"] is None or r["bg_save"][0] != "stored"))
+        r["outcome"] = "kept" if kept_ok else "dropped" if drop_ok else "bad"
+        r["ok"] = bool(common and (kept_ok or drop_ok))
+    else:
+        r["ok"] = bool(common and kept_ok)
+    print(json.dumps({"decodekeep": r}), flush=True)
     return r
 
 
@@ -820,6 +1072,10 @@ def main():
     ap.add_argument("--hstail", action="store_true", help="chunksave: background in a final chunk of 2 tokens")
     ap.add_argument("--hsleak", action="store_true", help="handshake-2 slot leak + failure recovery only")
     ap.add_argument("--hsleak-iters", type=int, default=6)
+    ap.add_argument("--decodekeep", action="store_true", help="background decode keep scenarios only")
+    ap.add_argument("--dk-runs", default=DK_RUNS)
+    ap.add_argument("--ref-server", help="decodekeep references (uninterrupted / kv-off runs) on this binary, "
+                    "e.g. fork main's ds4-server (default --server)")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
@@ -857,6 +1113,32 @@ def main():
         print(json.dumps(summary, indent=1))
         if ok and not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(0 if ok else 1)
+    if a.decodekeep:
+        ref = dk_reference(a, tmp)
+        pts = dk_points(ref)
+        snaps = sorted(ref["snap_ms"][1:])   # the first one allocates the snapshot set
+        summary = {"logs": str(tmp), "ctx": CTX, "prompt_tokens": ref["prompt_tokens"], "points": pts,
+                   "cycles": len(ref["outcomes"]),
+                   "accept_cycles": sum(o == "accept" for o in ref["outcomes"]),
+                   "reject_cycles": sum(o == "reject" for o in ref["outcomes"]),
+                   "commits_per_cycle_median": sorted(ref["commits"])[len(ref["commits"]) // 2] if ref["commits"] else None,
+                   "snapshot_ms": {"n": len(snaps), "median": snaps[len(snaps) // 2] if snaps else None,
+                                   "p90": snaps[int(len(snaps) * 0.9)] if snaps else None,
+                                   "max": snaps[-1] if snaps else None},
+                   "decodekeep": []}
+        print(json.dumps({k: v for k, v in summary.items() if k != "decodekeep"}), flush=True)
+        cont_cache = {}
+        ok = True
+        seen = {}
+        for mode in a.dk_runs.split(","):
+            seen[mode] = seen.get(mode, -1) + 1
+            r = run_decodekeep(a, tmp, ref, mode, pts.get(mode), cont_cache, seen[mode])
+            summary["decodekeep"].append(r)
+            # good runs must pass; each known-bad must fail
+            ok = ok and (not r["ok"] if mode in ("bad", "badstate", "off", "leak") else r["ok"])
+        summary["pass"] = ok
+        print(json.dumps(summary, indent=1))
         sys.exit(0 if ok else 1)
     if a.chunksave:
         summary = {"logs": str(tmp), "ctx": CTX, "chunksave": []}

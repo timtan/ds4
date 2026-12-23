@@ -65001,6 +65001,11 @@ struct ds4_session {
      * the app lifecycle stopped at (0 = none; see ds4_session_interrupted_at) */
     float *qwen4_chunk_logits;
     int qwen4_interrupted_at;
+    /* qwen_ios background decode keep (see ds4_session_qwen4_spec_cycle):
+     * off for this session (the server's helper), and "the snap0 set holds
+     * the state at this cycle's start" while a cycle runs */
+    bool qwen4_decode_keep_off;
+    bool qwen4_decode_snap_fresh;
     uint64_t qwen4_spec_cycles;
     uint64_t qwen4_spec_accepted;
     /* qwen_ios S1 test hooks (default off, zeroed by calloc): teacher tokens
@@ -80614,10 +80619,11 @@ static void qwen4_spec_note_first_draft(ds4_session *s, bool accepted_first) {
  * it is the target argmax. Exact sampling runs at depth two. Qwen4-35B
  * checks the actual sample against the draft. Qwen3.8 uses point-mass
  * acceptance and evaluates a replacement immediately on rejection. */
-static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float temperature, int top_k,
-                                        float top_p, float min_p, uint64_t *rng, bool exact_sampling,
-                                        int *accepted, int accepted_cap,
-                                        char *err, size_t errlen) {
+static void qwen4_decode_test_after_verify(bool accepted_all, bool rejected_first);
+static int ds4_session_qwen4_spec_cycle_impl(ds4_session *s, int first_token, float temperature, int top_k,
+                                             float top_p, float min_p, uint64_t *rng, bool exact_sampling,
+                                             int *accepted, int accepted_cap,
+                                             char *err, size_t errlen) {
     ds4_engine *e = s->engine;
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const ds4_model *m = &e->model;
@@ -80698,10 +80704,12 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
      * cannot serve that rewind, so save the pre-verify state first; without
      * it the rewind resets the recurrent state and the next eval replays
      * the whole kept context. */
+    /* (the background decode keep already copied it at the cycle start:
+     * the draft step since touched none of it) */
     g->snap0_valid = s->engine->dspark_exact_sampling &&
         (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || temperature > 0.0f) &&
-        qwen4_graph_ensure_snap0(g) &&
-        qwen4_graph_state_copy0(g, true);
+        (s->qwen4_decode_snap_fresh ||
+         (qwen4_graph_ensure_snap0(g) && qwen4_graph_state_copy0(g, true)));
     if (g->snap0_valid) memcpy(rows + (size_t)3u * V, s->logits, (size_t)V * sizeof(float));
     /* the recurrent kernels snapshot their state after row 0 (and row 1 for
      * the 3-row verify), so a rejected draft only needs the snapshot
@@ -80781,6 +80789,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         fprintf(stderr, "ds4: spec pos %u token %d draft %d %s%s\n", pos, first_token, d,
                 accept ? "accept" : "reject", deep ? (accept2 ? " +accept2" : " +reject2") : "");
     }
+    qwen4_decode_test_after_verify(accept && (!deep || accept2), !accept);
     if (accept && (!deep || accept2)) {
         token_vec_push(&s->checkpoint, d);
         if (deep) token_vec_push(&s->checkpoint, d2);
@@ -81892,9 +81901,11 @@ static int qwen4_bg_chunk_save_bad(void) {
     return bad;
 }
 
-/* Copy the in-place recurrent state between the live buffers and the
- * verifier snapshot set on the host (to_snap: live -> snapshot). */
-static uint64_t qwen4_chunk_state_memcpy(ds4_qwen4_gpu_graph *g, bool to_snap) {
+/* Copy the in-place recurrent state between the live buffers and one
+ * snapshot set on the host (to_snap: live -> snapshot). */
+static uint64_t qwen4_state_memcpy_set(ds4_qwen4_gpu_graph *g, bool to_snap,
+                                       ds4_gpu_tensor **snap_state, ds4_gpu_tensor **snap_hist,
+                                       ds4_gpu_tensor *snap_ple, ds4_gpu_tensor *snap_tail) {
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
     const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
@@ -81907,14 +81918,71 @@ static uint64_t qwen4_chunk_state_memcpy(ds4_qwen4_gpu_graph *g, bool to_snap) {
         if (to_snap) memcpy(p_, l_, (size_t)(n_)); else memcpy(l_, p_, (size_t)(n_)); \
         total += (n_); } while (0)
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        if (!g->snap_lin_state[il]) continue;
-        QWEN4_CHUNK_CPY(g->layer_lin_state[il], g->snap_lin_state[il], state_bytes);
-        QWEN4_CHUNK_CPY(g->layer_lin_hist[il], g->snap_lin_hist[il], hist_bytes);
+        if (!snap_state[il]) continue;
+        QWEN4_CHUNK_CPY(g->layer_lin_state[il], snap_state[il], state_bytes);
+        QWEN4_CHUNK_CPY(g->layer_lin_hist[il], snap_hist[il], hist_bytes);
     }
-    QWEN4_CHUNK_CPY(g->ple_hist, g->snap_ple_hist, ple_bytes);
-    if (g->mtp_tail_R) QWEN4_CHUNK_CPY(g->mtp_tail_R, g->snap_tail_R, tail_bytes);
+    QWEN4_CHUNK_CPY(g->ple_hist, snap_ple, ple_bytes);
+    if (g->mtp_tail_R) QWEN4_CHUNK_CPY(g->mtp_tail_R, snap_tail, tail_bytes);
 #undef QWEN4_CHUNK_CPY
     return total;
+}
+
+/* the verifier snapshot set (background chunk save) */
+static uint64_t qwen4_chunk_state_memcpy(ds4_qwen4_gpu_graph *g, bool to_snap) {
+    return qwen4_state_memcpy_set(g, to_snap, g->snap_lin_state, g->snap_lin_hist,
+                                  g->snap_ple_hist, g->snap_tail_R);
+}
+
+/* The host fields a chunk / decode step advances, saved at its start. */
+static void qwen4_mark_host_fields(const ds4_qwen4_gpu_graph *g, qwen4_chunk_mark *mk) {
+    mk->pos = g->pos;
+    mk->mtp_pos = g->mtp_pos;
+    mk->mtp_tail_pos = g->mtp_tail_pos;
+    mk->mtp_last_rows = g->mtp_last_rows;
+    mk->mrope_delta = g->mrope_delta;
+    mk->mtp_tail_next_token = g->mtp_tail_next_token;
+    mk->mtp_tail_valid = g->mtp_tail_valid;
+    mk->mtp_tail_cached = g->mtp_tail_cached;
+    memcpy(mk->ple_prev, g->ple_prev, sizeof(mk->ple_prev));
+}
+
+static void qwen4_restore_host_fields(ds4_qwen4_gpu_graph *g, const qwen4_chunk_mark *mk) {
+    g->pos = mk->pos;
+    g->mtp_pos = mk->mtp_pos;
+    g->mtp_tail_pos = mk->mtp_tail_pos;
+    g->mtp_last_rows = mk->mtp_last_rows;
+    g->mrope_delta = mk->mrope_delta;
+    g->mtp_tail_next_token = mk->mtp_tail_next_token;
+    g->mtp_tail_valid = mk->mtp_tail_valid;
+    g->mtp_tail_cached = mk->mtp_tail_cached;
+    memcpy(g->ple_prev, mk->ple_prev, sizeof(g->ple_prev));
+}
+
+/* E4: page-file blocks wholly at or past `boundary` hold only rows of the
+ * dropped work: mark them never stored (unless keep_stored, a known-bad).
+ * Logs the pager counters under `what`. */
+static void qwen4_kvp_reset_past(ds4_qwen4_gpu_graph *g, uint32_t boundary, bool keep_stored, const char *what) {
+    uint64_t pw = 0; uint32_t past_res = 0, past_disk = 0, offline = 0; bool paged = false;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        qwen4_kv_pager *p = g->kvp[il];
+        if (!p) continue;
+        paged = true;
+        pw += p->writes;
+        offline += p->n_offline;
+        for (uint32_t b = (boundary + QKVP_TOKENS - 1u) / QKVP_TOKENS; b < p->n_blocks; b++) {
+            if (p->blk_slot[b] >= 0) past_res++;
+            if (p->blk_state[b] != QKVP_DISK) continue;
+            past_disk++;
+            if (keep_stored) continue;
+            if (p->blk_slot[b] < 0) p->n_offline--;
+            p->blk_state[b] = QKVP_NEW;
+        }
+    }
+    if (paged)
+        fprintf(stderr, "ds4: qwen_ios background: KV paging at the %s: block writes so far %llu, offline blocks %u; "
+                "blocks at/after the boundary: %u resident, %u stored (all layers; stored ones reset to new)\n",
+                what, (unsigned long long)pw, offline, past_res, past_disk);
 }
 
 /* At a chunk start: snapshot the state at this boundary.  The verifier
@@ -81937,15 +82005,7 @@ static bool qwen4_chunk_mark_take(ds4_session *s, qwen4_chunk_mark *mk) {
     memcpy(s->qwen4_chunk_logits, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
     g->snap_valid = false;
     mk->lifecycle0 = ds4_gpu_qwen_ios_lifecycle_failures();
-    mk->pos = g->pos;
-    mk->mtp_pos = g->mtp_pos;
-    mk->mtp_tail_pos = g->mtp_tail_pos;
-    mk->mtp_last_rows = g->mtp_last_rows;
-    mk->mrope_delta = g->mrope_delta;
-    mk->mtp_tail_next_token = g->mtp_tail_next_token;
-    mk->mtp_tail_valid = g->mtp_tail_valid;
-    mk->mtp_tail_cached = g->mtp_tail_cached;
-    memcpy(mk->ple_prev, g->ple_prev, sizeof(mk->ple_prev));
+    qwen4_mark_host_fields(g, mk);
     mk->valid = true;
     if (trace) fprintf(stderr, "ds4: qwen_ios chunk snapshot pos=%u bytes=%llu (%.2f MiB + logits %.2f MiB) %.3f ms\n",
                        g->pos, (unsigned long long)bytes, bytes / 1048576.0,
@@ -81978,15 +82038,7 @@ static bool qwen4_chunk_lifecycle_stop(ds4_session *s, const qwen4_chunk_mark *m
         g->pos = (uint32_t)s->checkpoint.len;
     } else {
         if (bad != 2) qwen4_chunk_state_memcpy(g, false);
-        g->pos = mk->pos;
-        g->mtp_pos = mk->mtp_pos;
-        g->mtp_tail_pos = mk->mtp_tail_pos;
-        g->mtp_last_rows = mk->mtp_last_rows;
-        g->mrope_delta = mk->mrope_delta;
-        g->mtp_tail_next_token = mk->mtp_tail_next_token;
-        g->mtp_tail_valid = mk->mtp_tail_valid;
-        g->mtp_tail_cached = mk->mtp_tail_cached;
-        memcpy(g->ple_prev, mk->ple_prev, sizeof(g->ple_prev));
+        qwen4_restore_host_fields(g, mk);
         memcpy(s->logits, s->qwen4_chunk_logits, (size_t)DS4_N_VOCAB * sizeof(float));
     }
     g->snap_valid = false;
@@ -82005,27 +82057,8 @@ static bool qwen4_chunk_lifecycle_stop(ds4_session *s, const qwen4_chunk_mark *m
      * (attention is causal; block keys exist for complete blocks only).  The
      * block holding an unaligned boundary keeps its stored rows below it; its
      * rows past it are rewritten the same way.  A payload carries rows below
-     * the checkpoint only. */
-    uint64_t pw = 0; uint32_t past_res = 0, past_disk = 0, offline = 0; bool paged = false;
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        qwen4_kv_pager *p = g->kvp[il];
-        if (!p) continue;
-        paged = true;
-        pw += p->writes;
-        offline += p->n_offline;
-        for (uint32_t b = ((uint32_t)s->checkpoint.len + QKVP_TOKENS - 1u) / QKVP_TOKENS; b < p->n_blocks; b++) {
-            if (p->blk_slot[b] >= 0) past_res++;
-            if (p->blk_state[b] != QKVP_DISK) continue;
-            past_disk++;
-            if (bad == 1) continue;   /* known-bad: the half chunk is claimed */
-            if (p->blk_slot[b] < 0) p->n_offline--;
-            p->blk_state[b] = QKVP_NEW;
-        }
-    }
-    if (paged)
-        fprintf(stderr, "ds4: qwen_ios background: KV paging at the rollback: block writes so far %llu, offline blocks %u; "
-                "blocks at/after the boundary: %u resident, %u stored (all layers; stored ones reset to new)\n",
-                (unsigned long long)pw, offline, past_res, past_disk);
+     * the checkpoint only.  (known-bad 1: the half chunk is claimed) */
+    qwen4_kvp_reset_past(g, (uint32_t)s->checkpoint.len, bad == 1, "rollback");
     snprintf(err, errlen, "interrupted");
     return true;
 }
@@ -82043,6 +82076,278 @@ int ds4_session_interrupted_at(ds4_session *s) {
     return 0;
 #endif
 }
+
+#ifdef DS4_HAS_QWEN4_GPU
+/* qwen_ios background decode keep.  A decode step (one MTP spec cycle) whose
+ * GPU work the app lifecycle refused (the background gate) or failed (iOS,
+ * while inactive) leaves the recurrent state (GDN states, conv / PLE
+ * histories, the MTP tail row) partly advanced, and the checkpoint / position
+ * fields possibly past the tokens the client was sent.  Everything else the
+ * step touches is addressed by position >= its start (K/V rows and pages,
+ * indexer and block keys, MTP K/V rows) and is ignored or rewritten from
+ * there, as in the background chunk save.  So each cycle start copies the
+ * in-place state into the pre-verify snapshot set (snap0: the GPU copy the
+ * exact-sampling verify already makes every sampled cycle, moved to the cycle
+ * start and made for every cycle; greedy cycles pay one extra GPU copy) and
+ * keeps the host fields and logits; a cycle with a lifecycle failure in its
+ * window (also one that otherwise succeeded: e.g. the verify ran but the next
+ * draft was refused) copies it back on the host once the GPU is shown idle
+ * (no GPU work is submitted) and fails with "interrupted": the session then
+ * holds exactly the state after the last token the server committed (and
+ * streamed), checkpoint at that boundary, so the server keeps it and the
+ * background KV save stores it.  Accepted drafts of the interrupted cycle are
+ * dropped with it (the server had not output them).  When the snapshot copy
+ * itself was refused, a step that then committed no GPU work at all (counted
+ * by the Metal layer) left the buffers untouched: only the host fields are
+ * restored.  Anything else (snapshot missing and work ran, GPU not idle, e.g.
+ * a refused hs2 handshake flush that left its job queued) drops the session
+ * as before.  Only the MTP spec cycle (the app's decode path, --mtp): plain
+ * decode without --mtp and forced tokens (thinking-budget close) keep the
+ * old handling.  The server turns it off for the helper session.
+ * DS4_QWEN_IOS_BG_DECODE_KEEP=0 = old behaviour.  Known-bads (tests only):
+ * DS4_TEST_QWEN_IOS_BG_DECODE_KEEP_BAD=1 keeps the half-done step (claims its
+ * first token, no restore), =state restores positions / checkpoint / logits
+ * but not the recurrent buffers.  DS4_QWEN_IOS_BG_DECODE_KEEP_TRACE=1 logs
+ * each cycle's snapshot cost and commit count.
+ * Test hook DS4_TEST_QWEN_IOS_BG_DECODE=<cycle>:<point>[:direct]: the app
+ * enters the background (inactive first unless direct, so the hs2 handshakes
+ * are off as when the app resigns active before didEnterBackground) at
+ * <point> of decode cycle <cycle> (1-based, counted over the process):
+ * <point> k = the k-th commit after the cycle's snapshot (0: the snapshot
+ * copy itself, so nothing after it runs either); v = the first
+ * commit after its verify (the next draft).  <cycle> may be aN / rN with v:
+ * the N-th verify that accepted every draft / rejected its first draft.
+ * The hook works with the switch off too (same points: k counts from the
+ * cycle start there, as no snapshot is copied). */
+#ifdef DS4_HAS_QWEN4_METAL
+typedef struct {
+    qwen4_chunk_mark m;
+    int ckpt_len;
+    bool snap;            /* snap0 holds the live state at the mark */
+    uint64_t commits0;    /* Metal commits after the snapshot attempt */
+} qwen4_decode_mark;
+
+static int qwen4_bg_decode_keep_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DS4_QWEN_IOS_BG_DECODE_KEEP");
+        on = !(e && !strcmp(e, "0"));
+    }
+    return on;
+}
+
+/* 0 none, 1 keep the half-done step, 2 skip only the state restore */
+static int qwen4_bg_decode_keep_bad(void) {
+    static int bad = -1;
+    if (bad < 0) {
+        const char *e = getenv("DS4_TEST_QWEN_IOS_BG_DECODE_KEEP_BAD");
+        bad = !e || !e[0] || !strcmp(e, "0") ? 0 : !strcmp(e, "state") ? 2 : 1;
+        if (bad) fprintf(stderr, "ds4: qwen_ios TEST: background decode keep known-bad (%s)\n",
+                         bad == 1 ? "half-done step kept" : "recurrent state not restored");
+    }
+    return bad;
+}
+
+static int qwen4_bg_decode_keep_trace(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN_IOS_BG_DECODE_KEEP_TRACE"); on = e && !strcmp(e, "1"); }
+    return on;
+}
+
+static struct {
+    int parsed;
+    char kind;        /* 0 off, 'n' cycle number, 'a' / 'r' accept / reject count */
+    long cycle, commit;
+    bool after_verify, direct;
+    long n_cycles, n_accept, n_reject;
+} g_qwen4_dk_test;
+
+static void qwen4_decode_test_parse(void) {
+    if (g_qwen4_dk_test.parsed) return;
+    g_qwen4_dk_test.parsed = 1;
+    const char *e = getenv("DS4_TEST_QWEN_IOS_BG_DECODE");
+    if (!e || !e[0]) return;
+    const char *p = e;
+    char kind = 'n';
+    if (*p == 'a' || *p == 'r') kind = *p++;
+    char *end = NULL;
+    const long cyc = strtol(p, &end, 10);
+    if (!end || *end != ':' || cyc <= 0) return;
+    p = end + 1;
+    long commit = 0;
+    bool after_verify = false;
+    if (*p == 'v') { after_verify = true; p++; }
+    else { commit = strtol(p, &end, 10); if (end == p || commit < 0) return; p = end; }
+    if (kind != 'n' && !after_verify) return;
+    g_qwen4_dk_test.direct = !strcmp(p, ":direct");
+    g_qwen4_dk_test.kind = kind;
+    g_qwen4_dk_test.cycle = cyc;
+    g_qwen4_dk_test.commit = commit;
+    g_qwen4_dk_test.after_verify = after_verify;
+    if (after_verify)
+        fprintf(stderr, "ds4: qwen_ios TEST: background at decode cycle %c%ld, first commit after its verify%s "
+                "(DS4_TEST_QWEN_IOS_BG_DECODE)\n", kind, cyc, g_qwen4_dk_test.direct ? " (direct)" : "");
+    else
+        fprintf(stderr, "ds4: qwen_ios TEST: background at decode cycle %ld, commit %ld after its snapshot%s "
+                "(DS4_TEST_QWEN_IOS_BG_DECODE)\n", cyc, commit, g_qwen4_dk_test.direct ? " (direct)" : "");
+}
+
+/* before (pre: commit 0 = the snapshot copy itself) / after the snapshot */
+static void qwen4_decode_test_cycle_start(bool pre) {
+    qwen4_decode_test_parse();
+    if (pre) g_qwen4_dk_test.n_cycles++;
+    if (g_qwen4_dk_test.kind == 'n' && !g_qwen4_dk_test.after_verify &&
+        g_qwen4_dk_test.n_cycles == g_qwen4_dk_test.cycle && pre == (g_qwen4_dk_test.commit == 0))
+        ds4_gpu_qwen_ios_test_bg_at_commit(pre ? 1 : g_qwen4_dk_test.commit, g_qwen4_dk_test.direct);
+}
+#endif
+
+/* After a verify: accepted every draft / rejected the first one. */
+static void qwen4_decode_test_after_verify(bool accepted_all, bool rejected_first) {
+#ifdef DS4_HAS_QWEN4_METAL
+    if (!g_qwen4_dk_test.kind || !g_qwen4_dk_test.after_verify) return;
+    if (accepted_all) g_qwen4_dk_test.n_accept++;
+    if (rejected_first) g_qwen4_dk_test.n_reject++;
+    const bool hit =
+        (g_qwen4_dk_test.kind == 'n' && g_qwen4_dk_test.n_cycles == g_qwen4_dk_test.cycle) ||
+        (g_qwen4_dk_test.kind == 'a' && accepted_all && g_qwen4_dk_test.n_accept == g_qwen4_dk_test.cycle) ||
+        (g_qwen4_dk_test.kind == 'r' && rejected_first && g_qwen4_dk_test.n_reject == g_qwen4_dk_test.cycle);
+    if (hit) {
+        fprintf(stderr, "ds4: qwen_ios TEST: decode cycle %ld verify %s; background at the next commit\n",
+                g_qwen4_dk_test.n_cycles, accepted_all ? "accepted" : rejected_first ? "rejected" : "partly accepted");
+        ds4_gpu_qwen_ios_test_bg_at_commit(1, g_qwen4_dk_test.direct);
+    }
+#else
+    (void)accepted_all; (void)rejected_first;
+#endif
+}
+
+#ifdef DS4_HAS_QWEN4_METAL
+/* At a decode cycle start (the GPU is idle: the last step read its logits):
+ * snapshot the state after the last committed token. */
+static bool qwen4_decode_mark_take(ds4_session *s, qwen4_decode_mark *dm) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    dm->m.valid = false;
+    dm->snap = false;
+    if (!qwen4_bg_decode_keep_on() || s->qwen4_decode_keep_off || !s->qwen4_graph_ready) return false;
+    /* exactly the state the cycle starts from: no stale-graph replay inside it */
+    if (!s->checkpoint_valid || s->checkpoint.len <= 0 || s->qwen4_rewound ||
+        g->pos != (uint32_t)s->checkpoint.len || !g->snap_ple_hist || !g->mtp_R || !g->mtp_tail_R ||
+        !g->mtp_tail_valid || g->mtp_pos + 1u < (uint32_t)s->checkpoint.len) return false;
+    if (!s->qwen4_chunk_logits) {
+        s->qwen4_chunk_logits = malloc((size_t)DS4_N_VOCAB * sizeof(float));
+        if (!s->qwen4_chunk_logits) return false;
+    }
+    const double t0 = qwen4_bg_decode_keep_trace() ? now_sec() : 0.0;
+    dm->m.lifecycle0 = ds4_gpu_qwen_ios_lifecycle_failures();
+    qwen4_mark_host_fields(g, &dm->m);
+    dm->ckpt_len = s->checkpoint.len;
+    memcpy(s->qwen4_chunk_logits, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    /* snap0 is overwritten here: a block-start snapshot of an earlier cycle
+     * (exact-sampling rewinds) is gone; the verify below reuses this one */
+    g->snap0_valid = false;
+    dm->snap = qwen4_graph_ensure_snap0(g) && qwen4_graph_state_copy0(g, true);
+    dm->commits0 = ds4_gpu_qwen_ios_commits_total();
+    dm->m.valid = true;
+    if (t0 > 0.0)
+        fprintf(stderr, "ds4: qwen_ios decode snapshot pos=%u %s %.3f ms\n", g->pos,
+                dm->snap ? "copied" : "not copied", 1e3 * (now_sec() - t0));
+    return true;
+}
+
+/* The cycle that started at the mark saw a lifecycle failure: put the session
+ * back at the mark.  False: no mark / no lifecycle failure / not provably
+ * restorable -> the caller keeps its old handling (the session is dropped). */
+static bool qwen4_decode_lifecycle_stop(ds4_session *s, const qwen4_decode_mark *dm, int first_token,
+                                        char *err, size_t errlen) {
+    if (!dm->m.valid || ds4_gpu_qwen_ios_lifecycle_failures() == dm->m.lifecycle0) return false;
+    if (!ds4_gpu_qwen_ios_quiesce_host()) {
+        fprintf(stderr, "ds4: qwen_ios background: decode step at %d interrupted; GPU not idle, session not kept\n",
+                dm->ckpt_len);
+        return false;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const int bad = qwen4_bg_decode_keep_bad();
+    const bool untouched = ds4_gpu_qwen_ios_commits_total() == dm->commits0;
+    if (!dm->snap && !untouched && bad != 1) {
+        fprintf(stderr, "ds4: qwen_ios background: decode step at %d interrupted; no snapshot and GPU work ran, "
+                "session not kept\n", dm->ckpt_len);
+        return false;
+    }
+    if (bad == 1) {
+        /* known-bad: claim the half-done step (its first token at least) */
+        if (s->checkpoint.len < dm->ckpt_len) s->checkpoint.len = dm->ckpt_len;
+        if (s->checkpoint.len == dm->ckpt_len) token_vec_push(&s->checkpoint, first_token);
+        g->pos = (uint32_t)s->checkpoint.len;
+    } else {
+        if (dm->snap && bad != 2)
+            qwen4_state_memcpy_set(g, false, g->snap0_lin_state, g->snap0_lin_hist, g->snap0_ple_hist, g->snap0_tail_R);
+        qwen4_restore_host_fields(g, &dm->m);
+        s->checkpoint.len = dm->ckpt_len;
+        memcpy(s->logits, s->qwen4_chunk_logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    }
+    g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+    g->snap_after_first = g->snap_after_second = false;
+    s->checkpoint_valid = s->checkpoint.len > 0;
+    s->qwen4_rewound = false;
+    s->mtp_draft_valid = false;
+    s->glm_mtp_have = 0;
+    s->glm_mtp_have2 = false;
+    s->qwen4_interrupted_at = s->checkpoint_valid ? s->checkpoint.len : 0;
+    fprintf(stderr, "ds4: qwen_ios background: decode step at %d interrupted by the app lifecycle; "
+            "session kept at the last committed token (%d tokens; %s)\n", dm->ckpt_len, s->checkpoint.len,
+            bad == 1 ? "known-bad: half-done step" : !dm->snap ? "no GPU work ran" :
+            bad == 2 ? "known-bad: state not restored" : "state restored");
+    /* E4: as the chunk rollback (rows past the boundary are rewritten by the
+     * next step before any read; a payload carries rows below it only) */
+    qwen4_kvp_reset_past(g, (uint32_t)s->checkpoint.len, bad == 1, "decode rollback");
+    snprintf(err, errlen, "interrupted by the app lifecycle");
+    return true;
+}
+#endif
+
+static int ds4_session_qwen4_spec_cycle_impl(ds4_session *s, int first_token, float temperature, int top_k,
+                                             float top_p, float min_p, uint64_t *rng, bool exact_sampling,
+                                             int *accepted, int accepted_cap,
+                                             char *err, size_t errlen);
+
+/* One Qwen3.8 MTP cycle (below) with the background decode keep around it. */
+static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float temperature, int top_k,
+                                        float top_p, float min_p, uint64_t *rng, bool exact_sampling,
+                                        int *accepted, int accepted_cap,
+                                        char *err, size_t errlen) {
+#ifdef DS4_HAS_QWEN4_METAL
+    s->qwen4_interrupted_at = 0;
+    qwen4_decode_mark dm;
+    qwen4_decode_test_cycle_start(true);
+    const bool marked = qwen4_decode_mark_take(s, &dm);
+    qwen4_decode_test_cycle_start(false);
+    const uint64_t c0 = marked && qwen4_bg_decode_keep_trace() ? ds4_gpu_qwen_ios_commits_total() : 0;
+    s->qwen4_decode_snap_fresh = marked && dm.snap;
+    const int n = ds4_session_qwen4_spec_cycle_impl(s, first_token, temperature, top_k, top_p, min_p, rng,
+                                                    exact_sampling, accepted, accepted_cap, err, errlen);
+    s->qwen4_decode_snap_fresh = false;
+    if (marked && qwen4_bg_decode_keep_trace())
+        fprintf(stderr, "ds4: qwen_ios decode cycle commits=%llu rc=%d\n",
+                (unsigned long long)(ds4_gpu_qwen_ios_commits_total() - c0), n);
+    if (marked && ds4_gpu_qwen_ios_lifecycle_failures() != dm.m.lifecycle0 &&
+        qwen4_decode_lifecycle_stop(s, &dm, first_token, err, errlen))
+        return -1;
+    return n;
+#else
+    return ds4_session_qwen4_spec_cycle_impl(s, first_token, temperature, top_k, top_p, min_p, rng,
+                                             exact_sampling, accepted, accepted_cap, err, errlen);
+#endif
+}
+
+void ds4_session_set_bg_decode_keep(ds4_session *s, bool on) {
+    if (s) s->qwen4_decode_keep_off = !on;
+}
+#else
+void ds4_session_set_bg_decode_keep(ds4_session *s, bool on) {
+    (void)s; (void)on;
+}
+#endif
 
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt) {

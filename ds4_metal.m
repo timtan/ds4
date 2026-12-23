@@ -1084,8 +1084,25 @@ static int qwen_ios_bg_gated(void) { return g_qwen_ios_bg && qwen_ios_bg_gate_on
  * optional work (keepalive), refused without counting it as refused session
  * work. */
 enum { QWEN_IOS_COMMIT = 0, QWEN_IOS_COMMIT_EXEMPT = 1, QWEN_IOS_COMMIT_OPTIONAL = 2 };
+/* Command buffers committed through qwen_ios_commit since start (optional
+ * keepalives excluded): ds4.c's background decode keep proves that no GPU
+ * work ran after a point (commit_mu). */
+static uint64_t g_qwen_ios_commits_total;
+/* test hook (background decode keep): enter the background (Metal state 2,
+ * as ds4_server_app_state(2) sets it first) right before the n-th next
+ * non-optional commit, which the gate then refuses (commit_mu). */
+static long g_qwen_ios_test_bg_at_commit;
 static int qwen_ios_commit(id<MTLCommandBuffer> cb, const char *where, int exempt) {
     pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    if (g_qwen_ios_test_bg_at_commit > 0 && exempt != QWEN_IOS_COMMIT_OPTIONAL &&
+        --g_qwen_ios_test_bg_at_commit == 0 && !g_qwen_ios_bg) {
+        g_qwen_ios_suspended = 1;
+        g_qwen_ios_bg_commits = g_qwen_ios_bg_refused = g_qwen_ios_bg_exempt = 0;
+        g_qwen_ios_bg_period++;
+        g_qwen_ios_bg = 1;
+        fprintf(stderr, "ds4: qwen_ios TEST: app state 2 at this commit (%s; DS4_TEST_QWEN_IOS_BG_DECODE)\n",
+                where ? where : "command buffer");
+    }
     const int bg = g_qwen_ios_bg;
     if (exempt == QWEN_IOS_COMMIT_OPTIONAL) {
         const int refuse = bg && qwen_ios_bg_gate_on();
@@ -1103,6 +1120,7 @@ static int qwen_ios_commit(id<MTLCommandBuffer> cb, const char *where, int exemp
         return 0;
     }
     [cb commit];
+    g_qwen_ios_commits_total++;
     if (bg) {
         if (exempt) { g_qwen_ios_bg_exempt++; g_qwen_ios_bg_exempt_total++; }
         else { g_qwen_ios_bg_commits++; g_qwen_ios_bg_commits_total++; }
@@ -56433,6 +56451,23 @@ uint64_t ds4_gpu_qwen_ios_bg_refused_total(void) {
     const uint64_t n = g_qwen_ios_bg_refused_total;
     pthread_mutex_unlock(&g_qwen_ios_commit_mu);
     return n;
+}
+
+/* Non-optional command buffers committed since start (any app state). */
+uint64_t ds4_gpu_qwen_ios_commits_total(void) {
+    pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    const uint64_t n = g_qwen_ios_commits_total;
+    pthread_mutex_unlock(&g_qwen_ios_commit_mu);
+    return n;
+}
+
+/* tests: at the n-th next non-optional commit the app enters the background
+ * (state 2; inactive first: suspended now unless direct).  0 disarms. */
+void ds4_gpu_qwen_ios_test_bg_at_commit(long n, int direct) {
+    if (n > 0 && !direct) ds4_gpu_qwen_ios_set_suspended(1);
+    pthread_mutex_lock(&g_qwen_ios_commit_mu);
+    g_qwen_ios_test_bg_at_commit = n > 0 ? n : 0;
+    pthread_mutex_unlock(&g_qwen_ios_commit_mu);
 }
 
 /* out[0..2]: commits / refused / exempt while in the background, since the

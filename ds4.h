@@ -672,8 +672,16 @@ void ds4_session_invalidate(ds4_session *s);
  * DS4_SESSION_SYNC_INTERRUPTED, the token count of the consistent boundary
  * the session was left at (the last completed prefill chunk, also when a
  * chunk's GPU work was refused or failed because of the app lifecycle and
- * its state was rolled back); 0 if none (the old handling applies). */
+ * its state was rolled back); 0 if none (the old handling applies).  Also
+ * after a decode step that failed the same way (background decode keep):
+ * the last committed token. */
 int ds4_session_interrupted_at(ds4_session *s);
+/* qwen_ios background decode keep (default on; DS4_QWEN_IOS_BG_DECODE_KEEP=0
+ * turns it off for every session): a Qwen MTP decode step interrupted by the
+ * app lifecycle leaves the session at the last committed token, and the
+ * spec eval returns -1 with ds4_session_interrupted_at() > 0.  The server
+ * turns it off for its helper session (no extra snapshot memory there). */
+void ds4_session_set_bg_decode_keep(ds4_session *s, bool on);
 /* Try a recent speculative rewind, including valid next-token logits. False
  * means the caller must use ordinary rewind/sync before continuing; a failed
  * restore may have invalidated the checkpoint. */

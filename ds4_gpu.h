@@ -258,6 +258,11 @@ int ds4_gpu_qwen_ios_in_background(void);
 void ds4_gpu_qwen_ios_bg_submit_stats(uint64_t out[3]);
 uint64_t ds4_gpu_qwen_ios_bg_refused_total(void);
 uint64_t ds4_gpu_qwen_ios_lifecycle_failures(void);
+/* qwen_ios background decode keep: command buffers committed since start
+ * (optional keepalives excluded); tests: the app enters the background at the
+ * n-th next commit (inactive from now unless direct; 0 disarms). */
+uint64_t ds4_gpu_qwen_ios_commits_total(void);
+void ds4_gpu_qwen_ios_test_bg_at_commit(long n, int direct);
 void ds4_gpu_qwen_ios_test_fail_active(int on);
 void ds4_gpu_qwen_ios_test_set_bg_gate(int on);
 /* qwen_ios (background KV save, inference thread idle): wait for committed

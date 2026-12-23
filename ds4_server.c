@@ -10776,6 +10776,7 @@ struct job {
      * total at that moment (see bg_prefill_kept) */
     int bg_kept_tokens;
     uint64_t bg_kept_refused;
+    const char *bg_kept_what;   /* "last completed prefill chunk" / "last committed token" */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
@@ -10880,6 +10881,7 @@ static void worker_release(void) {
  * answered as a background stop, not as an error. */
 static bool job_lifecycle_failed(const job *j);
 static int bg_prefill_kept(server *s, server_slot *slot, job *j, uint64_t lc_sync0);
+static int bg_decode_kept(server *s, server_slot *slot, job *j, uint64_t lc_step0);
 
 /* Prefill polls this: a background stop interrupts it like a client cancel. */
 static bool job_cancelled_or_backgrounded(void *ud) {
@@ -14880,6 +14882,7 @@ decode_again:
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
+            const uint64_t lc_step0 = lifecycle_failures_now();
             if (j->req.ignore_eos) {
                 ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
                     slot->session, token, max_tokens - completion,
@@ -14895,6 +14898,9 @@ decode_again:
             }
             if (ntok < 0) {
                 finish = "error";
+                /* background decode keep: the engine put the session back at
+                 * the last committed token (the text sent so far) */
+                (void)bg_decode_kept(s, slot, j, lc_step0);
                 break;
             }
         } else if (!forcing && s->batched_mode && s->qwen4_batch_mtp &&
@@ -15198,10 +15204,16 @@ decode_again:
      * (qwen_ios: e.g. a pass that ran before the step failed): drop the
      * session so the next request rebuilds it from the conversation. */
     const bool decode_failed = !strcmp(finish, "error");
+    /* ...unless the engine left it at the last committed token after the app
+     * lifecycle interrupted the step (background decode keep) */
+    const bool decode_kept = decode_failed && j->bg_kept_tokens > 0 && !g_stop_requested &&
+                             (app_backgrounded() || job_lifecycle_failed(j));
     if (decode_failed) {
-        pthread_mutex_lock(&s->inference_mu);
-        ds4_session_invalidate(slot->session);
-        pthread_mutex_unlock(&s->inference_mu);
+        if (!decode_kept) {
+            pthread_mutex_lock(&s->inference_mu);
+            ds4_session_invalidate(slot->session);
+            pthread_mutex_unlock(&s->inference_mu);
+        }
         request_live_state_clear(s, slot);
     }
     /* qwen_ios: the app went to the background.  The text so far is the
@@ -15210,7 +15222,11 @@ decode_again:
      * one that reached its stop token keeps "stop". */
     if (!g_stop_requested && ((app_backgrounded() && (decode_failed || !strcmp(finish, "length"))) ||
                               (decode_failed && job_lifecycle_failed(j)))) {
-        if (decode_failed) {
+        if (decode_failed && decode_kept) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s decode failed in background (%s): ending as a background stop, "
+                       "session kept at %d tokens (last committed token)", ctx_span, err, j->bg_kept_tokens);
+            err[0] = '\0';
+        } else if (decode_failed) {
             server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s decode failed in background (%s): ending as a background stop, session dropped",
                        ctx_span, err);
             err[0] = '\0';
@@ -15724,8 +15740,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         pthread_mutex_unlock(&s->inference_mu);
         request_live_state_clear(s, slot);
         if (keep)
-            server_log(DS4_LOG_DEFAULT, "ds4-server: slot=%d%s: GPU work refused in the background during this job; session kept at the last completed prefill chunk (%d tokens)",
-                       slot->id, slot == s->helper ? " (helper)" : "", had);
+            server_log(DS4_LOG_DEFAULT, "ds4-server: slot=%d%s: GPU work refused in the background during this job; session kept at the %s (%d tokens)",
+                       slot->id, slot == s->helper ? " (helper)" : "",
+                       j->bg_kept_what ? j->bg_kept_what : "kept boundary", had);
         else
             server_log(DS4_LOG_DEFAULT, "ds4-server: slot=%d%s: GPU work refused in the background during this job; session dropped (%d tokens)",
                        slot->id, slot == s->helper ? " (helper)" : "", had);
@@ -15776,6 +15793,30 @@ static int bg_prefill_kept(server *s, server_slot *slot, job *j, uint64_t lc_syn
     if (at <= 0) return 0;
     j->bg_kept_tokens = at;
     j->bg_kept_refused = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
+    j->bg_kept_what = "last completed prefill chunk";
+    return at;
+}
+
+/* qwen_ios background decode keep.  A decode step the app lifecycle
+ * interrupted whose session the engine put back at the last committed token
+ * (ds4_session_interrupted_at; ds4.c ds4_session_qwen4_spec_cycle) keeps that
+ * session instead of dropping it, so the background KV save stores it.  Only
+ * when the job saw no lifecycle failure before this step (lc_step0), and
+ * not for the helper slot (it ends in the background).  The answer still
+ * ends with finish "background" and the text so far (exactly the tokens the
+ * session holds after the prompt).  Returns the kept token count, 0 = the
+ * old handling (session dropped).  DS4_QWEN_IOS_BG_DECODE_KEEP=0 (ds4.c)
+ * never reports a boundary. */
+static int bg_decode_kept(server *s, server_slot *slot, job *j, uint64_t lc_step0) {
+    if (!j || slot == s->helper || job_cancelled(j) || !(app_backgrounded() || job_lifecycle_failed(j))) return 0;
+    if (lc_step0 != j->lifecycle0) return 0;
+    pthread_mutex_lock(&s->inference_mu);
+    const int at = ds4_session_interrupted_at(slot->session);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (at <= 0) return 0;
+    j->bg_kept_tokens = at;
+    j->bg_kept_refused = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
+    j->bg_kept_what = "last committed token";
     return at;
 }
 
@@ -16258,6 +16299,7 @@ static bool helper_on_demand_begin(server *s) {
     if (g_helper_capped) {
         ds4_engine_qwen_ios_lend_experts(s->engine, experts);
         ok = ds4_session_create(&h->session, s->engine, s->helper_ctx) == 0;
+        if (ok) ds4_session_set_bg_decode_keep(h->session, false);   /* the helper ends in the background */
         if (!ok) {
             h->session = NULL;
             ds4_engine_qwen_ios_lend_experts(s->engine, 0);
@@ -17875,6 +17917,7 @@ int main(int argc, char **argv) {
         } else {
             s.helper = h;
             s.helper_ctx = cfg.helper_session_ctx;
+            ds4_session_set_bg_decode_keep(h->session, false);   /* slot 0 only */
             uint32_t hx = 0;
             const uint64_t hb = ds4_engine_qwen_ios_helper_bytes(engine, &hx);
             server_log(DS4_LOG_DEFAULT,
