@@ -1080,6 +1080,9 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
     else:
         r["ok"] = bool(common and kept_ok)
     print(json.dumps({"decodekeep": r}), flush=True)
+    if os.environ.get("DS4_BG_GATE_KEEP_TMP") != "1":   # this run's KV stores (logs stay until exit)
+        for d in (f"{tag}-kv", f"{tag}-kv-after", f"{tag}-kv-saved", f"{tag}-exact-kv", f"{tag}-exact-kv-after"):
+            shutil.rmtree(tmp / d, ignore_errors=True)
     return r
 
 
@@ -1109,6 +1112,13 @@ def main():
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
     print(f"logs in {tmp}", flush=True)
+    # the temp dir holds KV stores (tens of GiB on long prompts): removed on exit, also on
+    # failure; DS4_BG_GATE_KEEP_TMP=1 keeps it for debugging
+    if os.environ.get("DS4_BG_GATE_KEEP_TMP") != "1":
+        import atexit
+        atexit.register(lambda: (shutil.rmtree(tmp, ignore_errors=True),
+                                 print(f"removed {tmp} (DS4_BG_GATE_KEEP_TMP=1 keeps it)", file=sys.stderr)))
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if a.app_config:
         global CTX, CS_PROMPT
         CTX = 131072
