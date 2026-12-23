@@ -73001,7 +73001,8 @@ static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, 
  *   DS4_TEST_QWEN4_REF_NOISE=<a>     known-bad for the harness's tie cap: the
  *                                    reference's own choice and the gap use
  *                                    logits + a deterministic offset in
- *                                    [-a, a]; expert weights stay unperturbed. */
+ *                                    [-a, a*1.0000153]; expert weights stay
+ *                                    unperturbed. */
 static struct {
     int init;
     int32_t *rec;
