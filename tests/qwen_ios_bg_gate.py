@@ -88,12 +88,15 @@ correctness after a real eviction is left to the device) and kill (SIGKILL after
 the cap, before the munlock: no *.tmp.* left, the stored entry equals the
 control's, a fresh process continues from it (kv cache hit) with the control's
 text).  "evict" (Mac probe): can the unlocked static pages leave memory at all.
+"audit" (after hsfix): trim -> return -> regrow -> idle shrink 1069 + lift -> a
+background-refused decode (trimmed again) -> fresh turns, handshake 2, lending
+off, DS4_QWEN_IOS_CACHE_AUDIT=1: every audit lost 0 / standalone 0.
 
 Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
        [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
        [--hsleak [--hsleak-iters 6]]
-       [--bgtrim [--bgtrim-runs control,trim,control,trim,norelock,kill,evict]]
+       [--bgtrim [--bgtrim-runs control,trim,control,trim,norelock,kill,evict,audit]]
 Exit 0 = every requested check passed (known-bad: the gate-off run failed as
 it must).  A JSON summary is printed last.
 """
@@ -938,6 +941,65 @@ def run_bgtrim(args, tmp, mode, idx, control=None):
     return r
 
 
+def run_bgtrim_audit(args, tmp, control):
+    """trim -> return -> regrow -> idle shrink + lift -> a background-refused decode (trimmed again) -> fresh
+    turns, all in one server under handshake 2 with lending off (DS4_QWEN4_DECODE_BORROW=0, as --hsleak: lending
+    hides a slot leak) and DS4_QWEN_IOS_CACHE_AUDIT=1.  Every audit must show lost 0 / standalone 0, no
+    handshake-2 service failure, every fresh turn 200 stop/length, and the first follow-up == the control's."""
+    tag = "bt-audit"
+    kv = tmp / f"{tag}-kv"
+    kv.mkdir()
+    # DS4_QWEN_IOS_TEST_IDLE_CAPS: one entry per finished job (0 = lift): t1, warm, t1, follow-up -> shrink 1069,
+    # decode -> lift, then the rest lift
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_APP_BG": "sig,300", "DS4_TEST_APP_BG_INACTIVE_MS": "300",
+           "DS4_QWEN_IOS_DEBUG_BG_SUBMIT": "1", "DS4_TEST_APP_BG_TRIM": "1", "DS4_QWEN4_DECODE_BORROW": "0",
+           "DS4_QWEN_IOS_CACHE_AUDIT": "1", "DS4_QWEN_IOS_TEST_IDLE_CAPS": "0,0,0,1069,0,0,0,0,0,0"}
+    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "4096")
+    r = {"case": tag, "turn_errors": 0}
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env, extra)
+    try:
+        st, a1, _, _ = request(srv.url, PROMPTS["t1"], N_CMP["t1"])
+        request(srv.url, bt_follow(a1)[:-1] + [{"role": "user", "content": "List twenty port names, one per line."}], 192)
+        request(srv.url, PROMPTS["t1"], N_CMP["t1"])
+        start = srv.mark()
+        srv.background()   # trim 1 (idle)
+        srv.wait_log(r"background trim restore", start=start)
+        srv.wait_log(r"cache cap lifted \(idle\)", start=start, timeout=30)
+        st, text, *_ = timed_stream(srv.url, bt_follow(a1), BT_N)   # regrow from the floor; then idle shrink 1069
+        r["follow_equal_control"] = control is not None and st == 200 and text == control["text"]
+        st, _, fin, _ = request(srv.url, PROMPTS["decode"], 160)   # under the 1069 cap; then lift
+        r["turn_errors"] += st != 200 or fin not in ("stop", "length")
+        start = srv.mark()
+        fired = threading.Event()
+
+        def on_tok(n):
+            if n == 12 and not fired.is_set():
+                fired.set()
+                srv.background()   # the decode step is refused; idle again -> save -> trim 2
+        _, _, r["bg_finish"], _ = request(srv.url, PROMPTS["decode"], 600, stream=True, on_token=on_tok)
+        srv.wait_log(r"background trim restore", start=start, timeout=120)
+        r.update(period(srv, start))
+        for i in range(3):   # fresh turns after the second trim / return
+            msgs = [SYS, {"role": "user", "content": long_text(3 + 5 * i, f"Q{i}") + "\n\nSummarize briefly."}]
+            st, _, fin, _ = request(srv.url, msgs, 48)
+            r["turn_errors"] += st != 200 or fin not in ("stop", "length")
+        log = srv.text()
+    finally:
+        srv.stop()
+    audits = re.findall(AUDIT_RE, log)
+    r["audits"] = len(audits)
+    r["max_lost"] = max((int(a[5]) for a in audits), default=None)
+    r["max_standalone"] = max((int(a[6]) for a in audits), default=None)
+    r["service_failed"] = len(re.findall(r"handshake2: layer \d+ expert service failed \((?!wait)", log))
+    r["trims"] = len(re.findall(r"app background trim cache: cap \d+ applied", log))
+    r["shrink_1069"] = bool(re.search(r"cache cap set \(idle\): slots \d+ -> \d+ \(cap 1069\)", log))
+    r["ok"] = bool(r["follow_equal_control"] and r["turn_errors"] == 0 and r["audits"] >= 5 and r["max_lost"] == 0
+                   and r["max_standalone"] == 0 and r["service_failed"] == 0 and r["trims"] == 2 and r["shrink_1069"]
+                   and r["bg_finish"] == "background" and r["commits"] + r["exempt"] == 0)
+    print(json.dumps({"bgtrim": r}), flush=True)
+    return r
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True)
@@ -956,7 +1018,7 @@ def main():
     ap.add_argument("--hsleak", action="store_true", help="handshake-2 slot leak + failure recovery only")
     ap.add_argument("--hsleak-iters", type=int, default=6)
     ap.add_argument("--bgtrim", action="store_true", help="background trim scenarios only")
-    ap.add_argument("--bgtrim-runs", default="control,trim,control,trim,norelock,kill,evict")
+    ap.add_argument("--bgtrim-runs", default="control,trim,control,trim,norelock,kill,evict,audit")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
@@ -999,13 +1061,15 @@ def main():
         summary = {"logs": str(tmp), "ctx": CTX, "bgtrim": []}
         ok, control = True, None
         for i, mode in enumerate(a.bgtrim_runs.split(",")):
-            r = run_bgtrim(a, tmp, mode, i, control)
+            r = run_bgtrim_audit(a, tmp, control) if mode == "audit" else run_bgtrim(a, tmp, mode, i, control)
             if mode == "control":
                 if control is not None and r["text"] != control["text"]:
                     r["ok"] = False   # the control itself must be deterministic
                 control = control or r
             summary["bgtrim"].append({k: v for k, v in r.items() if k not in ("text", "a1")})
             ok = ok and (r["ok"] if mode != "evict" else r["status"] == 200 and r["equal_control"])
+            if mode == "audit":
+                r = {**r, "text": None}
         for k in ("ttft_s", "tps", "tps64"):
             for m in ("control", "trim", "norelock"):
                 v = [x[k] for x in summary["bgtrim"] if x["case"].startswith(f"bt-{m}-") and x.get(k)]
