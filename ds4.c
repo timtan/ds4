@@ -61547,6 +61547,23 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size, w->abs_offset,
                                            w->type, n_tok, (uint32_t)in_dim, (uint32_t)out_dim);
 #else
+    /* qwen_ios R8 diagnostic: DS4_TEST_QWEN4_EXACT_DENSE=1 runs batches of more
+     * than 8 rows as 8-row windows, so every dense projection takes the
+     * f32-activation row kernels instead of the half-staged tiled GEMM. */
+    static int exact_dense = -1;
+    if (exact_dense < 0) exact_dense = getenv("DS4_TEST_QWEN4_EXACT_DENSE") != NULL;
+    if (exact_dense && n_tok > 8u) {
+        for (uint32_t r0 = 0; r0 < n_tok; r0 += 8u) {
+            const uint32_t nr = n_tok - r0 < 8u ? n_tok - r0 : 8u;
+            ds4_gpu_tensor *xv = ds4_gpu_tensor_view(x, (uint64_t)r0 * in_dim * sizeof(float), (uint64_t)nr * in_dim * sizeof(float));
+            ds4_gpu_tensor *ov = ds4_gpu_tensor_view(out, (uint64_t)r0 * out_dim * sizeof(float), (uint64_t)nr * out_dim * sizeof(float));
+            const bool ok = xv && ov && qwen4_gemv_rows(ov, m, w, xv, nr, rows);
+            ds4_gpu_tensor_free(ov);
+            ds4_gpu_tensor_free(xv);
+            if (!ok) return false;
+        }
+        return true;
+    }
 
     /* Small F16 batches use float operands. Two/three-row verification and
      * large prefills retain their existing kernels. The legacy switch is an
@@ -61742,6 +61759,8 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                                   up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
 }
 
+static bool qwen4_test_stage(ds4_qwen4_gpu_graph *g, uint32_t il, const char *name,
+                             ds4_gpu_tensor *t, uint64_t w, uint32_t T);
 static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                uint32_t il, uint32_t T) {
     const uint32_t conv_dim = DS4_N_LIN_CONV_DIM;
@@ -61757,6 +61776,8 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
         return false;
     }
     bool ok;
+    if (!qwen4_test_stage(g, il, "qkv", g->qkv, l->lin_qkv->dim[1], T) ||
+        !qwen4_test_stage(g, il, "z", g->z, l->lin_gate->dim[1], T)) return false;
     if (qwen4_graph_fused(g, T)) {
         ok = ds4_gpu_qwen4_gdn_front_tensor(g->qkv, g->layer_lin_hist[il], g->mixed, g->ga, g->gb, m->map, m->size,
                                             l->lin_conv->abs_offset, l->lin_alpha->abs_offset, l->lin_beta->abs_offset,
@@ -61783,6 +61804,7 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
         ok = ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset, T,
                                           DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS) != 0;
     }
+    if (ok) ok = qwen4_test_stage(g, il, "lin_o", g->lin_o, (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM, T);
     if (ok) ok = qwen4_gemv(g->blk, m, l->lin_out, g->lin_o, T);
     return ok;
 }
@@ -62698,6 +62720,34 @@ static bool qwen4_test_route_dump(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t 
     return ok && qwen4_test_resume();
 }
 
+
+/* qwen_ios R8 diagnostic: DS4_TEST_QWEN4_DUMP_STAGE=dir writes the named
+ * intermediate tensor ([T][w] f32) of layers < DS4_TEST_QWEN4_DUMP_STAGE_LAYERS
+ * (default 2) as dir/L<il>-<name>-p<pos>-T<T>.bin.  Off when unset. */
+static bool qwen4_test_stage(ds4_qwen4_gpu_graph *g, uint32_t il, const char *name,
+                             ds4_gpu_tensor *t, uint64_t w, uint32_t T) {
+    static int init; static const char *dir; static uint32_t maxl;
+    if (!init) {
+        init = 1; dir = getenv("DS4_TEST_QWEN4_DUMP_STAGE");
+        if (dir && !dir[0]) dir = NULL;
+        const char *e = getenv("DS4_TEST_QWEN4_DUMP_STAGE_LAYERS");
+        maxl = e && e[0] ? (uint32_t)atoi(e) : 2u;
+    }
+    if (!dir || il >= maxl || !t) return true;
+    if (!qwen4_test_sync()) return false;
+    const uint64_t bytes = (uint64_t)T * w * sizeof(float);
+    if (ds4_gpu_tensor_bytes(t) < bytes) { fprintf(stderr, "ds4: stage %s too small\n", name); return qwen4_test_resume(); }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/L%02u-%s-p%05u-T%u.bin", dir, il, name, g->pos, T);
+    float *buf = xmalloc((size_t)bytes);
+    bool ok = ds4_gpu_tensor_read(t, 0, buf, bytes);
+    FILE *f = ok ? fopen(path, "wb") : NULL;
+    ok = f && fwrite(buf, 1, (size_t)bytes, f) == (size_t)bytes;
+    if (f && fclose(f) != 0) ok = false;
+    free(buf);
+    return ok && qwen4_test_resume();
+}
+
 static void qwen4_test_route_case_impl(int c) {
     g_qwen4_test_case = c;
     qwen4_test_init();
@@ -62848,7 +62898,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
      * and the tiles run nearly empty.  Above this row count the GEMM wins;
      * below it the per-token expert path does, by 4% at sixteen rows. */
 #ifdef DS4_HAS_QWEN4_METAL
-    const uint32_t mm_min = 64u;
+    /* qwen_ios R8 diagnostic: DS4_TEST_QWEN4_MOE_MM_MIN=N moves the tiled-GEMM
+     * threshold (a huge N keeps prefill on the f32-activation row kernels). */
+    static long mm_min_env = -2;
+    if (mm_min_env == -2) { const char *e = getenv("DS4_TEST_QWEN4_MOE_MM_MIN"); mm_min_env = e && e[0] ? atol(e) : -1; }
+    const uint32_t mm_min = mm_min_env >= 0 ? (uint32_t)mm_min_env : 64u;
 #else
     /* At 64 rows the BF16 tile still costs about as much as the row kernel
      * on GB10 and gfx1151. By 256 rows each expert has enough work to reuse it. */
@@ -62863,7 +62917,9 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         qwen4_graph_dense_ok(l->ffn_down_shexp);
 #ifdef DS4_HAS_QWEN4_METAL
     /* The shared expert uses the same matrix shape regardless of where routed weights live. */
-    const bool shared_dense = T > 8u &&
+    static int no_shared_dense = -1;
+    if (no_shared_dense < 0) no_shared_dense = getenv("DS4_TEST_QWEN4_NO_SHARED_DENSE") != NULL;
+    const bool shared_dense = T > 8u && !no_shared_dense &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
 #else
@@ -63317,7 +63373,9 @@ static bool qwen4_graph_forward_tokens_body(ds4_qwen4_gpu_graph *g,
         }
 qwen_encode_layer:
 #endif
+        if (ok) ok = qwen4_test_stage(g, il, "R_in", g->R, hc_dim, T);
         if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, T);
+        if (ok) ok = qwen4_test_stage(g, il, "attn_in", g->mixed, DS4_N_EMBD, T);
         QWEN4_PROF(1);
         if (ok) {
             ok = ds4_qwen4_layer_is_linear(il) ? qwen4_graph_linear(g, m, l, il, T)
@@ -63348,6 +63406,8 @@ qwen_encode_layer:
             if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC) != 0;
             if (ok) ok = qwen4_graph_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, T);
         }
+        if (ok) ok = qwen4_test_stage(g, il, "blk", g->blk, DS4_N_EMBD, T);
+        if (ok) ok = qwen4_test_stage(g, il, "R_mid", g->R, hc_dim, T);
         QWEN4_PROF(4);
         if (ok) ok = qwen4_graph_moe(g, m, l, il, T);   /* the reduce folds the combine in */
         if (ok && g->dump_prompt_rows)
