@@ -1422,6 +1422,19 @@ static size_t utf8_stream_safe_len(const char *s, size_t start,
     return (limit - lead) < (size_t)need ? lead : limit;
 }
 
+/* Generation can end (max_tokens, context limit, app backgrounded) between the
+ * tokens of one multi-byte character.  No later token will complete it, and the
+ * raw bytes would make the response JSON invalid, so drop the incomplete tail.
+ * Streaming deltas never include it: they use utf8_stream_safe_len() above.
+ * DS4_TEST_NO_UTF8_TRIM=1 is the known-bad control for the test. */
+static size_t utf8_trim_incomplete_tail(char *s, size_t len) {
+    const char *e = getenv("DS4_TEST_NO_UTF8_TRIM");
+    if (!s || (e && !strcmp(e, "1"))) return len;
+    size_t n = utf8_stream_safe_len(s, 0, len, false);
+    if (n < len) s[n] = '\0';
+    return n;
+}
+
 static bool parse_stream_options(const char **p, bool *include_usage) {
     json_ws(p);
     if (**p != '{') return json_skip_value(p);
@@ -15307,6 +15320,10 @@ decode_again:
                             &last_decode_log_completion);
     }
 
+    /* Before the stream tails and the response parser read the text, so
+     * content, reasoning_content and tool arguments are all covered. */
+    text.len = utf8_trim_incomplete_tail(text.ptr, text.len);
+
     if (j->req.stream && !structured_stream && text.len > plain_stream_pos) {
         char *tail = xstrndup(text.ptr + plain_stream_pos, text.len - plain_stream_pos);
         if (!sse_chunk(j->fd, &j->req, id, tail, NULL)) {
@@ -20889,6 +20906,36 @@ static void test_streaming_holds_partial_utf8(void) {
     close(sv[1]);
 }
 
+static void test_truncated_utf8_tail_is_trimmed(void) {
+    /* 2-, 3- and 4-byte characters cut after every proper prefix. */
+    const char *chars[] = {"\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x9a\xa9"};
+    for (size_t c = 0; c < sizeof(chars) / sizeof(chars[0]); c++) {
+        const size_t clen = strlen(chars[c]);
+        for (size_t cut = 1; cut <= clen; cut++) {
+            char s[16] = "ab ";
+            memcpy(s + 3, chars[c], cut);
+            const size_t want = cut == clen ? 3 + clen : 3;
+            TEST_ASSERT(utf8_trim_incomplete_tail(s, 3 + cut) == want);
+            TEST_ASSERT(strlen(s) == want);
+
+            /* The truncated character is all there is. */
+            char only[8] = {0};
+            memcpy(only, chars[c], cut);
+            TEST_ASSERT(utf8_trim_incomplete_tail(only, cut) ==
+                        (cut == clen ? clen : 0));
+        }
+    }
+
+    char ascii[] = "plain ascii";
+    TEST_ASSERT(utf8_trim_incomplete_tail(ascii, strlen(ascii)) == 11);
+    char complete[] = "ok \xc3\xa9 \xe4\xb8\xad \xf0\x9f\x9a\xa9";
+    const size_t complete_len = strlen(complete);
+    TEST_ASSERT(utf8_trim_incomplete_tail(complete, complete_len) == complete_len);
+    char empty[] = "";
+    TEST_ASSERT(utf8_trim_incomplete_tail(empty, 0) == 0);
+    TEST_ASSERT(utf8_trim_incomplete_tail(NULL, 0) == 0);
+}
+
 static void test_request_defaults_use_min_p_filtering(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -26148,6 +26195,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_tool_stream_holds_partial_utf8_arguments();
     test_openai_tool_stream_handles_multiple_calls();
     test_streaming_holds_partial_utf8();
+    test_truncated_utf8_tail_is_trimmed();
     test_parse_short_dsml_and_canonical_suffix();
     test_parse_glm_tool_call_message();
     test_dsml_parser_recovers_loose_nested_parameters();
