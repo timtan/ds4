@@ -732,6 +732,11 @@ int ds4_session_qwen_ios_test_perturb(ds4_session *s);
  * recurrent state and history, KV rows in use, block tables, PLE history, MTP
  * tail).  Equal before and after another session's job = untouched. */
 uint64_t ds4_session_qwen_ios_state_hash(ds4_session *s);
+/* qwen_ios ephemeral: E4 pager block writes since start; whether a session of
+ * ctx tokens is paged (or s, may be NULL, already has a pager). */
+uint64_t ds4_qwen_ios_kv_page_writes(void);
+uint64_t ds4_qwen_ios_kv_payload_stages(void);   /* staged payload files (every kv-disk store) */
+bool ds4_session_qwen_ios_kv_paged(ds4_session *s, int ctx);
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e);
 const ds4_tokens *ds4_session_tokens(ds4_session *s);
 

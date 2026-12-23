@@ -52,6 +52,10 @@ typedef struct qwen4_kv_pager {
     double read_s, write_s;
 } qwen4_kv_pager;
 
+/* qwen_ios ephemeral: block write-backs (and restore staging writes) of every
+ * pager in the process, for X-Ds4-KV-Writes. */
+static _Atomic uint64_t g_qkvp_write_blocks;
+
 static double qkvp_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -202,7 +206,7 @@ static bool qkvp_io(qwen4_kv_pager *p, uint32_t *blocks, uint32_t n, bool write)
     for (uint32_t r = 0; r < runs; r++) qkvp_io_run(&job, r);
 #endif
     const double dt = qkvp_now() - t0;
-    if (write) { p->writes += n; p->write_ios += runs; p->write_s += dt; }
+    if (write) { p->writes += n; p->write_ios += runs; p->write_s += dt; g_qkvp_write_blocks += n; }
     else { p->reads += n; p->read_ios += runs; p->read_s += dt; }
     if (job.failed) fprintf(stderr, "ds4: KV paging %s failed: %s\n", write ? "write-back" : "read", strerror(errno));
     return !job.failed;

@@ -67032,6 +67032,28 @@ static uint64_t qwen_ios_hash_tensor(uint64_t h, const ds4_gpu_tensor *t, uint64
 }
 #endif
 
+/* qwen_ios ephemeral: KV pager block writes in this process since start. */
+uint64_t ds4_qwen_ios_kv_page_writes(void) {
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+    return g_qkvp_write_blocks;
+#else
+    return 0;
+#endif
+}
+
+/* qwen_ios ephemeral: whether a session of ctx tokens gets an E4 pager (the
+ * pool setting) or s (may be NULL) already has one. */
+bool ds4_session_qwen_ios_kv_paged(ds4_session *s, int ctx) {
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+    if (ctx > 0 && qwen4_kv_pool_blocks((uint32_t)ctx)) return true;
+    if (s && s->qwen4_graph_ready)
+        for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) if (s->qwen4_graph.kvp[il]) return true;
+#else
+    (void)s; (void)ctx;
+#endif
+    return false;
+}
+
 uint64_t ds4_session_qwen_ios_state_hash(ds4_session *s) {
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (!s || !s->qwen4_graph_ready) return 0;
@@ -67704,6 +67726,10 @@ void ds4_session_payload_file_free(ds4_session_payload_file *payload) {
     memset(payload, 0, sizeof(*payload));
 }
 
+/* qwen_ios ephemeral: staged payload files created since start. */
+static _Atomic uint64_t g_qwen_ios_payload_stages;
+uint64_t ds4_qwen_ios_kv_payload_stages(void) { return g_qwen_ios_payload_stages; }
+
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen) {
     return ds4_session_stage_payload_in(s, NULL, out, err, errlen);
@@ -67737,6 +67763,7 @@ int ds4_session_stage_payload_in(ds4_session *s, const char *dir,
              tmpdir[strlen(tmpdir) - 1] == '/' ? "" : "/");
     }
     int fd = mkstemp(tmpl);
+    if (fd >= 0) g_qwen_ios_payload_stages++;
     if (fd < 0) {
         payload_set_err(err, errlen, "failed to create staged session payload");
         return 1;
