@@ -82,7 +82,9 @@ follow-up turn (stream: time to first token, decode tok/s, text).  Trim runs
 must show the cap applied (slots -> <= 800, bytes released), statics unlocked
 and relocked, C == 0 in the background, the lift applied once active, and the
 follow-up text == the control (no trim) run's.  Known-bads: norelock (statics
-left unlocked: text must still be equal, only slower) and kill (SIGKILL after
+left unlocked: text must still be equal, only slower; this proves only that
+the switch is honoured -- the Mac never evicts the unlocked pages, so
+correctness after a real eviction is left to the device) and kill (SIGKILL after
 the cap, before the munlock: no *.tmp.* left, the stored entry equals the
 control's, a fresh process continues from it (kv cache hit) with the control's
 text).  "evict" (Mac probe): can the unlocked static pages leave memory at all.
