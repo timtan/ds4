@@ -19062,6 +19062,9 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
             if (!gate_bufs[n_loads] ||
                 !up_bufs[n_loads] ||
                 !down_bufs[n_loads]) {
+                /* count the reservation so the failure path below releases
+                 * it (that loop skips nil buffers) */
+                n_loads++;
                 ok = 0;
                 break;
             }
@@ -19073,6 +19076,7 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
             uint8_t *down_dst = (uint8_t *)[down_bufs[n_loads] contents] +
                                  down_inners[n_loads];
             if (!gate_dst || !up_dst || !down_dst) {
+                n_loads++;   /* released by the failure path, as above */
                 ok = 0;
                 break;
             }
