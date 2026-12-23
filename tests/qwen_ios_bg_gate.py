@@ -1078,9 +1078,19 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
         else r["inproc_eq_reload"]
     common = (r["finish"] == "background" and r["bg_commits"] == 0 and r["text_prefix_of_ref"]
               and cont_ok and (not hook or bool(r["hook_fired"])))
+    # the fresh process loads the kept entry when the continue prompt re-tokenizes to the kept
+    # tokens.  When it does not (Qwen4's renderer trims the echoed answer: a boundary token " "
+    # before a digit is dropped), the kept entry's text is not a prefix of the new prompt and
+    # must NOT load: an older entry at or before the first differing token is the right hit.
+    hit = r["reload_hit_tokens"]
+    if r["retokenizes_same"]:
+        r["reload_hit_ok"] = hit == want
+    else:
+        d = (r.get("retokenize_diff") or [None])[0]
+        r["reload_hit_ok"] = hit is not None and d is not None and hit <= d
     kept_ok = (want is not None and r["engine_keep"] is not None and r["engine_keep"][1] == want
                and r["server_kept"] == want and not r["dropped"] and r["bg_save"] == ["stored", want]
-               and r["reload_hit_tokens"] == want)
+               and r["reload_hit_ok"])
     if mode == "direct":
         # handshakes on: a refused handshake flush can leave its job queued (GPU not idle): then the
         # old drop, cleanly (nothing stored at the boundary, answers still right)
