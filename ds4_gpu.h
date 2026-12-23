@@ -293,6 +293,13 @@ void ds4_gpu_qwen_ios_cache_counters(uint64_t *hits, uint64_t *misses);
  * while holding the lock that serializes inference (no forward running). */
 int ds4_gpu_qwen_ios_cap_pending(void);
 int ds4_gpu_qwen_ios_apply_pending_cap(void);
+/* qwen_ios background trim (ds4.c; any thread, no GPU work): munlock (0) /
+ * mlock again (1) the main model's static (non-expert) weight ranges the
+ * engine open locked.  Returns the bytes changed (0 = nothing recorded or
+ * already in that state).  locked(): 1 / 0, -1 = none recorded. */
+uint64_t ds4_gpu_qwen_ios_static_weights_lock(int on);
+int ds4_gpu_qwen_ios_static_weights_locked(void);
+void ds4_gpu_qwen_ios_static_weights_evict_probe(uint64_t *before, uint64_t *after);
 /* Wake-up called (any thread) when a cap / borrow pause is requested; NULL clears. */
 void ds4_gpu_qwen_ios_set_cap_notify(void (*fn)(void));
 /* Batched server: refuse caps and paused-borrow releases (no quiescent apply point). */

@@ -2900,8 +2900,11 @@ static void *model_map_reserved(int fd, uint64_t file_size, int flags, const cha
     return map;
 }
 
+static void qwen_ios_static_lock_forget(const void *map);
+
 static void model_close(ds4_model *m) {
     if (!m) return;
+    if (m->map) qwen_ios_static_lock_forget(m->map);   /* before the mapping goes away */
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->ngram_memory);
     free(m->ngram_index);
@@ -67152,6 +67155,97 @@ int ds4_qwen_ios_release_file_pages(const void *map, uint64_t size, uint64_t *be
     return ok;
 }
 
+/* qwen_ios background trim.  The ranges of the main model the engine open
+ * mlock'd ("Metal SSD static weights locked"), so the app can munlock them
+ * while suspended (clean file pages iOS may drop) and lock them again on
+ * return.  Only ranges whose mlock succeeded at open are recorded; the record
+ * is dropped when that mapping closes (model_close, under the same mutex, so
+ * a relock never touches a dead mapping).  Empty = every call is a no-op. */
+typedef struct { uint64_t off, len; } qwen_ios_static_range;
+static pthread_mutex_t g_qwen_ios_static_mu = PTHREAD_MUTEX_INITIALIZER;
+static const uint8_t *g_qwen_ios_static_map;
+static qwen_ios_static_range *g_qwen_ios_static_ranges;
+static uint32_t g_qwen_ios_static_n, g_qwen_ios_static_cap;
+static int g_qwen_ios_static_locked;   /* 1 = the recorded ranges are locked */
+
+__attribute__((unused)) static void qwen_ios_static_lock_record(const void *map, uint64_t off, uint64_t len) {
+    pthread_mutex_lock(&g_qwen_ios_static_mu);
+    if (g_qwen_ios_static_map != map) {   /* a new mapping: start over */
+        g_qwen_ios_static_map = map;
+        g_qwen_ios_static_n = 0;
+    }
+    if (g_qwen_ios_static_n == g_qwen_ios_static_cap) {
+        const uint32_t cap = g_qwen_ios_static_cap ? g_qwen_ios_static_cap * 2 : 64;
+        g_qwen_ios_static_ranges = xrealloc(g_qwen_ios_static_ranges, (size_t)cap * sizeof(*g_qwen_ios_static_ranges));
+        g_qwen_ios_static_cap = cap;
+    }
+    g_qwen_ios_static_ranges[g_qwen_ios_static_n++] = (qwen_ios_static_range){off, len};
+    g_qwen_ios_static_locked = 1;
+    pthread_mutex_unlock(&g_qwen_ios_static_mu);
+}
+
+static void qwen_ios_static_lock_forget(const void *map) {
+    pthread_mutex_lock(&g_qwen_ios_static_mu);
+    if (g_qwen_ios_static_map == map) {
+        g_qwen_ios_static_map = NULL;
+        g_qwen_ios_static_n = 0;
+        g_qwen_ios_static_locked = 0;
+    }
+    pthread_mutex_unlock(&g_qwen_ios_static_mu);
+}
+
+/* on = 0: munlock every recorded range; on = 1: mlock them again.  Any thread
+ * (no GPU work; the GPU keeps reading the same mapping).  Returns the bytes
+ * changed (0 when nothing is recorded or they are already in that state);
+ * a failed mlock leaves the rest pageable and is logged.  One log line. */
+uint64_t ds4_gpu_qwen_ios_static_weights_lock(int on) {
+    const double t0 = now_sec();
+    uint64_t done = 0, failed = 0;
+    uint32_t n = 0;
+    pthread_mutex_lock(&g_qwen_ios_static_mu);
+    n = g_qwen_ios_static_n;
+    if (n && g_qwen_ios_static_map && g_qwen_ios_static_locked != (on != 0)) {
+        for (uint32_t i = 0; i < n; i++) {
+            void *p = (void *)(g_qwen_ios_static_map + g_qwen_ios_static_ranges[i].off);
+            const size_t len = (size_t)g_qwen_ios_static_ranges[i].len;
+            if ((on ? mlock(p, len) : munlock(p, len)) == 0) done += len;
+            else failed += len;
+        }
+        g_qwen_ios_static_locked = on != 0;
+    }
+    pthread_mutex_unlock(&g_qwen_ios_static_mu);
+    if (n)
+        fprintf(stderr, "ds4: qwen_ios static weights %s %.2f GiB (%u ranges, failed %.2f GiB) in %.1f ms\n",
+                on ? "relocked" : "unlocked", done / 1073741824.0, n, failed / 1073741824.0, (now_sec() - t0) * 1e3);
+    return done;
+}
+
+/* 1 = the recorded ranges are locked, 0 = unlocked, -1 = none recorded. */
+int ds4_gpu_qwen_ios_static_weights_locked(void) {
+    pthread_mutex_lock(&g_qwen_ios_static_mu);
+    const int r = g_qwen_ios_static_n && g_qwen_ios_static_map ? g_qwen_ios_static_locked : -1;
+    pthread_mutex_unlock(&g_qwen_ios_static_mu);
+    return r;
+}
+
+/* test (Mac, DS4_TEST_APP_BG_TRIM=evict): are the static pages droppable at
+ * all?  Resident bytes of the recorded ranges before / after
+ * madvise(DONTNEED) + msync(MS_INVALIDATE).  Metal no-copy views of the
+ * mapping may keep pages resident (see the vision release below). */
+void ds4_gpu_qwen_ios_static_weights_evict_probe(uint64_t *before, uint64_t *after) {
+    uint64_t b = 0, a = 0;
+    pthread_mutex_lock(&g_qwen_ios_static_mu);
+    for (uint32_t i = 0; g_qwen_ios_static_map && i < g_qwen_ios_static_n; i++) {
+        uint64_t b1 = 0, a1 = 0;
+        (void)ds4_qwen_ios_release_file_pages(g_qwen_ios_static_map + g_qwen_ios_static_ranges[i].off,
+                                              g_qwen_ios_static_ranges[i].len, &b1, &a1);
+        b += b1; a += a1;
+    }
+    pthread_mutex_unlock(&g_qwen_ios_static_mu);
+    if (before) *before = b;
+    if (after) *after = a;
+}
+
 /* Measured (Mac): right after the encode, with the Metal views dropped,
  * msync(MS_INVALIDATE) still leaves every page resident; a few tens of ms
  * later the same call drops them all (the GPU side lets go asynchronously).
@@ -77582,6 +77676,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                         if (can_lock &&
                             mlock(e->model.map + off, (size_t)len) == 0) {
                             locked += len;
+                            qwen_ios_static_lock_record(e->model.map, off, len);
                         } else {
                             can_lock = false;
                             failed += len;

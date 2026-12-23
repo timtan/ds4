@@ -73,11 +73,25 @@ must fail within N.  Then the recovery: DS4_TEST_QWEN4_HS2_FAIL_AT fails one
 foreground handshake-2 job: that request fails, the next two answer and a cap
 apply works; known-bad DS4_TEST_QWEN4_HS_STICKY_FAIL=1 (the failure kept for
 good) must fail the next request.
+Background trim (--bgtrim, as the app's QWENIOS_BG_TRIM=1): DS4_TEST_APP_BG_TRIM
+after the background KV save caps the expert cache at the app's floor (800;
+ds4_server_app_trim_cache, applied in the background without a commit) and
+munlocks the static weights; when active again it mlocks them and lifts the
+cap (the idle path grows it).  Per run: turn 1, a background cycle, then a
+follow-up turn (stream: time to first token, decode tok/s, text).  Trim runs
+must show the cap applied (slots -> <= 800, bytes released), statics unlocked
+and relocked, C == 0 in the background, the lift applied once active, and the
+follow-up text == the control (no trim) run's.  Known-bads: norelock (statics
+left unlocked: text must still be equal, only slower) and kill (SIGKILL after
+the cap, before the munlock: no *.tmp.* left, the stored entry equals the
+control's, a fresh process continues from it (kv cache hit) with the control's
+text).  "evict" (Mac probe): can the unlocked static pages leave memory at all.
 
 Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
        [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
        [--hsleak [--hsleak-iters 6]]
+       [--bgtrim [--bgtrim-runs control,trim,control,trim,norelock,kill,evict]]
 Exit 0 = every requested check passed (known-bad: the gate-off run failed as
 it must).  A JSON summary is printed last.
 """
@@ -800,6 +814,125 @@ def run_hsrecover(args, tmp, tag, extra_env):
     r["recovered"] = (r["forced"] and (first[0] != 200 or first[2] == "error")
                       and all(a[0] == 200 and a[2] in ("stop", "length") for a in again)
                       and r["cap_applied"] and not r["cap_failed"])
+BT_FOLLOW = "Now write a detailed 300-word story about the clerk who kept this ledger."
+BT_N = 256
+
+
+def bt_follow(a1):
+    return PROMPTS["t1"] + [{"role": "assistant", "content": a1}, {"role": "user", "content": BT_FOLLOW}]
+
+
+def timed_stream(url, messages, max_tokens):
+    """Greedy stream: (status, text, ttft_s, decode tok/s over the deltas, n deltas)."""
+    t0 = time.time()
+    stamps = []
+    st, text, finish, err = request(url, messages, max_tokens, stream=True,
+                                    on_token=lambda n: stamps.append(time.time()))
+    ttft = stamps[0] - t0 if stamps else None
+    tps = (len(stamps) - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 2 and stamps[-1] > stamps[0] else None
+    # the first 64 deltas (the protocol's "first turn"; the cache refills there)
+    tps64 = (min(64, len(stamps)) - 1) / (stamps[min(63, len(stamps) - 1)] - stamps[0]) if len(stamps) > 8 else None
+    return st, text, ttft, tps, tps64, len(stamps)
+
+
+def run_bgtrim(args, tmp, mode, idx, control=None):
+    """mode: control | trim | norelock | evict | kill (see the module doc)."""
+    tag = f"bt-{mode}-{idx}"
+    kv = tmp / f"{tag}-kv"
+    kv.mkdir()
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_APP_BG": "sig,300",
+           "DS4_QWEN_IOS_DEBUG_BG_SUBMIT": "1"}
+    if mode in ("trim", "norelock", "evict", "kill"):
+        env["DS4_TEST_APP_BG_TRIM"] = {"trim": "1", "kill": "1"}.get(mode, mode)
+    if mode == "kill":
+        env["DS4_TEST_APP_BG_TRIM_PAUSE_MS"] = "60000"
+    extra = ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "4096")
+    r = {"case": tag}
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env, extra)
+    try:
+        st, a1, _, _ = request(srv.url, PROMPTS["t1"], N_CMP["t1"])
+        r["t1_ok"] = st == 200
+        # warm the cache the way a conversation does before the app leaves (a long decode)
+        request(srv.url, bt_follow(a1)[:-1] + [{"role": "user", "content": "List twenty port names, one per line."}], 192)
+        st, a1b, _, _ = request(srv.url, PROMPTS["t1"], N_CMP["t1"])   # back to the turn-1 session
+        r["a1"] = a1
+        start = srv.mark()
+        srv.background()
+        if mode == "kill":
+            srv.wait_log(r"paused before munlock", start=start, timeout=120)
+            log = srv.text()[start:]
+            m = re.search(r"app background kv save: (\S+) tokens=(\d+)", log)
+            r["bg_save"] = [m.group(1), int(m.group(2))] if m else None
+            r["cache_trimmed"] = bool(re.search(r"app background trim cache: cap \d+ applied", log))
+            srv.kill()   # SIGKILL mid-trim (after the cap, before the munlock)
+            r["leftover_tmp"] = sorted(p.name for p in kv.iterdir() if ".tmp." in p.name)
+            files = kv_files(kv)
+            r["kv_files"] = [p.name for p in files]
+            if control is not None and control.get("kv_dir"):
+                cdir = Path(control["kv_dir"])
+                r["entry_equals_control"] = bool(files) and all((cdir / p.name).exists() and same_entry(p, cdir / p.name)
+                                                               for p in files)
+            srv = Server(args.server, args.model, tmp / f"{tag}-reload.log", {"DS4_LOCK_FILE": str(tmp / f"{tag}-r.lock")},
+                         extra)
+            st, text, ttft, tps, tps64, n = timed_stream(srv.url, bt_follow(a1), BT_N)
+            mh = re.search(r"kv cache hit[^\n]* tokens=(\d+)", srv.text())
+            r["reload_hit_tokens"] = int(mh.group(1)) if mh else None
+            r.update({"status": st, "text": text, "ttft_s": ttft, "tps": tps, "tps64": tps64, "n": n})
+            r["equal_control"] = control is not None and st == 200 and text == control["text"]
+            r["ok"] = bool(r["bg_save"] and r["bg_save"][0] == "stored" and r["cache_trimmed"] and not r["leftover_tmp"]
+                           and r.get("entry_equals_control", False) and (r["reload_hit_tokens"] or 0) > 0
+                           and r["equal_control"])
+            print(json.dumps({"bgtrim": {k: v for k, v in r.items() if k not in ("text", "a1")}}), flush=True)
+            return r
+        srv.wait_log(r"test app active again", start=start)
+        if mode != "control":
+            srv.wait_log(r"background trim restore", start=start)
+        r.update(period(srv, start))
+        # the cap lift (memory guard hand-back) is applied by the idle path once active
+        lift_ok = True
+        if mode != "control":
+            try:
+                srv.wait_log(r"cache cap lifted \(idle\)", start=start, timeout=30)
+            except AssertionError:
+                lift_ok = False
+        r["lift_applied"] = lift_ok
+        log = srv.text()[start:]
+        m = re.search(r"app background kv save: (\S+) tokens=(\d+) in (\d+) ms", log)
+        r["bg_save"] = [m.group(1), int(m.group(2)), int(m.group(3))] if m else None
+        m = re.search(r"app background trim cache: cap (\d+) (applied|NOT applied) \(applied (\d+)\) slots (\d+) -> (\d+) "
+                      r"\(([\d.]+) MiB released\) phys_footprint (-?[\d.]+) -> (-?[\d.]+) MiB, (\d+) attempt\(s\) in ([\d.]+) ms", log)
+        if m:
+            r["trim_cache"] = {"cap": int(m.group(1)), "applied": m.group(2) == "applied", "slots": [int(m.group(4)), int(m.group(5))],
+                               "released_mib": float(m.group(6)), "fp_mib": [float(m.group(7)), float(m.group(8))],
+                               "ms": float(m.group(10))}
+        m = re.search(r"static weights unlocked ([\d.]+) GiB \((\d+) ranges, failed ([\d.]+) GiB\) in ([\d.]+) ms", log)
+        r["unlock"] = [float(m.group(1)), float(m.group(4))] if m else None
+        m = re.search(r"background trim done: cache rc=(-?\d+) statics unlocked ([\d.]+) GiB phys_footprint (-?[\d.]+) -> "
+                      r"(-?[\d.]+) MiB trim ([\d.]+) ms \(save \+ trim ([\d.]+) ms\)", log)
+        if m:
+            r["trim_done"] = {"rc": int(m.group(1)), "fp_mib": [float(m.group(3)), float(m.group(4))],
+                              "trim_ms": float(m.group(5)), "save_trim_ms": float(m.group(6))}
+        m = re.search(r"static weights relocked ([\d.]+) GiB \((\d+) ranges, failed ([\d.]+) GiB\) in ([\d.]+) ms", log)
+        r["relock"] = [float(m.group(1)), float(m.group(4))] if m else None
+        m = re.search(r"evict probe: static resident ([\d.]+) -> ([\d.]+) GiB", log)
+        r["evict_probe_gib"] = [float(m.group(1)), float(m.group(2))] if m else None
+        m = re.search(r"trim restore: statics (relocked|NOT relocked)[^\n]* \(total ([\d.]+) ms\)", log)
+        r["restore_ms"] = float(m.group(2)) if m else None
+        st, text, ttft, tps, tps64, n = timed_stream(srv.url, bt_follow(a1), BT_N)
+        r.update({"status": st, "text": text, "ttft_s": ttft, "tps": tps, "tps64": tps64, "n": n})
+        r["kv_dir"] = str(kv)
+        if mode == "control":
+            r["ok"] = st == 200 and r["commits"] + r["exempt"] == 0 and bool(r["bg_save"]) and r["bg_save"][0] == "stored"
+        else:
+            r["equal_control"] = control is not None and st == 200 and text == control["text"]
+            tc = r.get("trim_cache") or {}
+            r["ok"] = bool(st == 200 and r["commits"] + r["exempt"] == 0 and tc.get("applied")
+                           and tc["slots"][1] <= tc["cap"] and tc["released_mib"] > 0
+                           and r["unlock"] and r["unlock"][0] > 0 and lift_ok and r["equal_control"]
+                           and ((r["relock"] is None) if mode == "norelock" else (r["relock"] and r["relock"][0] > 0)))
+    finally:
+        srv.stop()
+    print(json.dumps({"bgtrim": {k: v for k, v in r.items() if k not in ("text", "a1")}}), flush=True)
     return r
 
 
@@ -820,6 +953,8 @@ def main():
     ap.add_argument("--hstail", action="store_true", help="chunksave: background in a final chunk of 2 tokens")
     ap.add_argument("--hsleak", action="store_true", help="handshake-2 slot leak + failure recovery only")
     ap.add_argument("--hsleak-iters", type=int, default=6)
+    ap.add_argument("--bgtrim", action="store_true", help="background trim scenarios only")
+    ap.add_argument("--bgtrim-runs", default="control,trim,control,trim,norelock,kill,evict")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
@@ -853,6 +988,27 @@ def main():
         ok = (good["clean"] and good["refused"] and good["bg_stops"] >= a.hsleak_iters // 2
               and lf["clean"] and not lfb["clean"] and lfb["forced"] >= 2
               and rec["recovered"] and not sticky["recovered"] and sticky["forced"])
+        summary["pass"] = ok
+        print(json.dumps(summary, indent=1))
+        if ok and not a.keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(0 if ok else 1)
+    if a.bgtrim:
+        summary = {"logs": str(tmp), "ctx": CTX, "bgtrim": []}
+        ok, control = True, None
+        for i, mode in enumerate(a.bgtrim_runs.split(",")):
+            r = run_bgtrim(a, tmp, mode, i, control)
+            if mode == "control":
+                if control is not None and r["text"] != control["text"]:
+                    r["ok"] = False   # the control itself must be deterministic
+                control = control or r
+            summary["bgtrim"].append({k: v for k, v in r.items() if k not in ("text", "a1")})
+            ok = ok and (r["ok"] if mode != "evict" else r["status"] == 200 and r["equal_control"])
+        for k in ("ttft_s", "tps", "tps64"):
+            for m in ("control", "trim", "norelock"):
+                v = [x[k] for x in summary["bgtrim"] if x["case"].startswith(f"bt-{m}-") and x.get(k)]
+                if v:
+                    summary.setdefault("mean", {})[f"{m}_{k}"] = round(sum(v) / len(v), 3)
         summary["pass"] = ok
         print(json.dumps(summary, indent=1))
         if ok and not a.keep:

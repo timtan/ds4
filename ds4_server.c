@@ -16500,6 +16500,62 @@ static void app_bg_test_cap(void) {
     pthread_mutex_unlock(&g_app_mu);
 }
 
+int ds4_server_app_trim_cache(uint32_t cap_experts, int timeout_ms);
+uint64_t ds4_gpu_qwen_ios_static_weights_lock(int on) __attribute__((weak));
+void ds4_gpu_qwen_ios_static_weights_evict_probe(uint64_t *before, uint64_t *after) __attribute__((weak));
+/* test hook (background trim, as the app's QWENIOS_BG_TRIM=1 does):
+ * DS4_TEST_APP_BG_TRIM=1 | norelock | evict -- after the background KV save,
+ * cap the expert cache at DS4_TEST_APP_BG_TRIM_CAP (default 800, the app's
+ * floor) and munlock the static weights; when active again, mlock them again
+ * (not with "norelock", the known-bad) and lift the cap (the app hands it to
+ * its memory guard, which grows it).  "evict" also probes whether the
+ * unlocked static pages can leave memory at all (Mac: madvise + msync
+ * invalidate; resident bytes before / after).
+ * DS4_TEST_APP_BG_TRIM_PAUSE_MS=<ms>: sleep between the cap and the munlock
+ * (a test kills the process there: "paused before munlock"). */
+static const char *app_bg_test_trim_mode(void) {
+    const char *e = getenv("DS4_TEST_APP_BG_TRIM");
+    return e && *e && strcmp(e, "0") ? e : NULL;
+}
+static int app_bg_test_trim(double t_bg) {
+    const char *mode = app_bg_test_trim_mode();
+    if (!mode) return 0;
+    const char *c = getenv("DS4_TEST_APP_BG_TRIM_CAP");
+    const uint32_t cap = c && *c ? (uint32_t)strtoul(c, NULL, 10) : 800u;
+    const double t0 = now_sec();
+    const double fp0 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
+    const int rc = ds4_server_app_trim_cache(cap, 2000);
+    const char *p = getenv("DS4_TEST_APP_BG_TRIM_PAUSE_MS");
+    if (p && atoi(p) > 0) {
+        fprintf(stderr, "ds4-server: test app background trim: paused before munlock (%d ms)\n", atoi(p));
+        usleep((useconds_t)atoi(p) * 1000u);
+    }
+    const uint64_t unlocked = ds4_gpu_qwen_ios_static_weights_lock ? ds4_gpu_qwen_ios_static_weights_lock(0) : 0;
+    const double fp1 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
+    fprintf(stderr, "ds4-server: test app background trim done: cache rc=%d statics unlocked %.2f GiB "
+            "phys_footprint %.0f -> %.0f MiB trim %.1f ms (save + trim %.1f ms)\n",
+            rc, unlocked / 1073741824.0, fp0, fp1, (now_sec() - t0) * 1e3, (now_sec() - t_bg) * 1e3);
+    if (!strcmp(mode, "evict") && ds4_gpu_qwen_ios_static_weights_evict_probe) {
+        uint64_t b = 0, a = 0;
+        ds4_gpu_qwen_ios_static_weights_evict_probe(&b, &a);
+        fprintf(stderr, "ds4-server: test app background trim evict probe: static resident %.2f -> %.2f GiB\n",
+                b / 1073741824.0, a / 1073741824.0);
+    }
+    return 1;
+}
+static void app_bg_test_trim_restore(void) {
+    const char *mode = app_bg_test_trim_mode();
+    const double t0 = now_sec();
+    uint64_t relocked = 0;
+    const int relock = mode && strcmp(mode, "norelock");
+    if (relock && ds4_gpu_qwen_ios_static_weights_lock) relocked = ds4_gpu_qwen_ios_static_weights_lock(1);
+    const double t1 = now_sec();
+    if (ds4_gpu_qwen_ios_request_cache_cap) ds4_gpu_qwen_ios_request_cache_cap(0);   /* lift: the idle path grows it */
+    fprintf(stderr, "ds4-server: test app background trim restore: statics %s %.2f GiB in %.1f ms, cap lift requested "
+            "(total %.1f ms)\n", relock ? "relocked" : "NOT relocked (known-bad)", relocked / 1073741824.0,
+            (t1 - t0) * 1e3, (now_sec() - t0) * 1e3);
+}
+
 /* DS4_TEST_APP_BG_INACTIVE_MS=<ms>: stay inactive (state 1) that long before
  * the background (iOS can revoke the GPU before didEnterBackground runs;
  * with DS4_TEST_QWEN_IOS_BG_FAIL=1 the buffers then fail as refused). */
@@ -16526,14 +16582,17 @@ static void app_bg_test_cycle(int bg_ms, int wait_ms) {
     const double t0 = now_sec();
     const int idle = ds4_server_app_state(2, wait_ms);
     fprintf(stderr, "ds4-server: test app background: idle=%d after %.0f ms\n", idle, (now_sec() - t0) * 1e3);
+    int trimmed = 0;
     if (idle) {
         const int saved = ds4_server_app_persist_kv();
         fprintf(stderr, "ds4-server: test app background: persist=%d after %.0f ms\n", saved, (now_sec() - t0) * 1e3);
         app_bg_test_cap();
+        trimmed = app_bg_test_trim(t0);
     }
     usleep((useconds_t)bg_ms * 1000u);
     ds4_server_app_state(0, 0);
     fprintf(stderr, "ds4-server: test app active again\n");
+    if (trimmed) app_bg_test_trim_restore();
 }
 static void *app_bg_test_thread(void *arg) {
     (void)arg;
@@ -16693,6 +16752,70 @@ int ds4_server_app_persist_kv(void) {
     pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
     return rc;
+}
+
+uint32_t ds4_gpu_qwen_ios_cache_slots(void) __attribute__((weak));
+double ds4_gpu_qwen_ios_footprint_mib(void) __attribute__((weak));
+
+/* qwen_ios background trim.  Called by the app, off the main thread, after
+ * ds4_server_app_persist_kv (the app is in the background, the worker idle):
+ * cap the expert cache at cap_experts (0 = the engine's floor) and apply it
+ * now.  A shrink releases whole slabs / slot ranges without committing GPU
+ * work, so it runs in the background (the bg gate defers only growth).  The
+ * idle cap path does not run in the background (the worker may not claim the
+ * engine there), so this holds the engine like the KV save and applies under
+ * inference_mu, retrying while the engine backs off, up to timeout_ms.
+ * The app later hands the cap back to its memory guard, which grows the cache
+ * through the normal path once active.  Returns 1 applied (the applied cap
+ * <= the request), 0 not applied in time / no cap API, -1 not allowed now
+ * (not backgrounded, worker busy, a save running, batched / multi-slot). */
+int ds4_server_app_trim_cache(uint32_t cap_experts, int timeout_ms) {
+    if (!ds4_gpu_qwen_ios_request_cache_cap || !ds4_gpu_qwen_ios_apply_pending_cap ||
+        !ds4_gpu_qwen_ios_cache_cap_applied || !ds4_gpu_qwen_ios_cap_floor) return 0;
+    pthread_mutex_lock(&g_app_mu);
+    server *s = g_app_server;
+    if (!s || s->slot_count != 1 || g_app_state != 2 || g_worker_busy || g_app_saving) {
+        pthread_mutex_unlock(&g_app_mu);
+        return -1;
+    }
+    g_app_saving = 1;   /* hold the engine */
+    pthread_mutex_unlock(&g_app_mu);
+
+    const double t0 = now_sec();
+    const uint32_t floor = ds4_gpu_qwen_ios_cap_floor();
+    const uint32_t cap = cap_experts > floor ? cap_experts : floor;
+    const uint32_t slots0 = ds4_gpu_qwen_ios_cache_slots ? ds4_gpu_qwen_ios_cache_slots() : 0;
+    const uint64_t slot_bytes = ds4_gpu_qwen_ios_cache_slot_bytes ? ds4_gpu_qwen_ios_cache_slot_bytes() : 0;
+    const double fp0 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
+    ds4_gpu_qwen_ios_request_cache_cap(cap);
+    int tries = 0, ok = 0;
+    for (;;) {
+        pthread_mutex_lock(&s->inference_mu);
+        (void)ds4_gpu_qwen_ios_apply_pending_cap();
+        pthread_mutex_unlock(&s->inference_mu);
+        tries++;
+        const uint32_t applied = ds4_gpu_qwen_ios_cache_cap_applied();
+        if (applied != UINT32_MAX && applied <= cap) { ok = 1; break; }
+        if ((now_sec() - t0) * 1e3 >= timeout_ms || !app_backgrounded()) break;
+        usleep(50000);   /* a failed apply backs off 0.2 s, 0.4 s, ... */
+    }
+    const uint32_t slots1 = ds4_gpu_qwen_ios_cache_slots ? ds4_gpu_qwen_ios_cache_slots() : 0;
+    const double fp1 = ds4_gpu_qwen_ios_footprint_mib ? ds4_gpu_qwen_ios_footprint_mib() : -1.0;
+    server_log(DS4_LOG_DEFAULT,
+               "ds4-server: app background trim cache: cap %u %s (applied %u) slots %u -> %u "
+               "(%.0f MiB released) phys_footprint %.0f -> %.0f MiB, %d attempt(s) in %.1f ms",
+               cap, ok ? "applied" : "NOT applied", ds4_gpu_qwen_ios_cache_cap_applied(), slots0, slots1,
+               slots0 > slots1 ? (double)(slots0 - slots1) * (double)slot_bytes / 1048576.0 : 0.0,
+               fp0, fp1, tries, (now_sec() - t0) * 1e3);
+
+    pthread_mutex_lock(&g_app_mu);
+    g_app_saving = 0;
+    pthread_cond_broadcast(&g_app_cv);
+    pthread_mutex_unlock(&g_app_mu);
+    pthread_mutex_lock(&s->mu);   /* a job queued meanwhile */
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+    return ok;
 }
 
 /* Before the server goes away: no more background saves (waits for one). */
