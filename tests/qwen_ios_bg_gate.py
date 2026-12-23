@@ -114,7 +114,7 @@ Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
        [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
        [--hsleak [--hsleak-iters 6]]
-       [--decodekeep [--dk-runs accmid,rejmid,accv,rejv,first,snap,blk,blkmid,sig,bgfail,bad,badstate,off,leak,direct]
+       [--decodekeep [--dk-runs accmid,rejmid,accv,rejv,first,snap,blk,blkmid,blknostore,sig,bgfail,bad,badstate,off,leak,direct]
         [--ref-server FORK_MAIN_DS4_SERVER]]
 Exit 0 = every requested check passed (known-bad: the gate-off run failed as
 it must).  A JSON summary is printed last.
@@ -841,7 +841,7 @@ def run_hsrecover(args, tmp, tag, extra_env):
 DK_MAX = 600   # decode budget of the interrupted request (the background lands well before)
 DK_CONT = 48
 DK_LINES = 18   # --dk-lines: prompt filler lines (~37 tokens each; 540 = ~20K tokens, past the app's KV pool)
-DK_RUNS = "accmid,rejmid,accv,rejv,first,snap,blk,blkmid,sig,bgfail,bad,badstate,off,leak,direct"
+DK_RUNS = "accmid,rejmid,accv,rejv,first,snap,blk,blkmid,blknostore,sig,bgfail,bad,badstate,off,leak,direct"
 
 
 def dk_prompt():
@@ -937,7 +937,9 @@ def dk_points(ref):
             # refusal can land before the first GDN layer ran, where restoring changes nothing)
             "first": f"{acc3}:1", "bad": f"{acc}:2", "badstate": f"{acc2}:v", "off": f"{acc}:2",
             "direct": f"{acc}:3:direct", "leak": f"{acc}:2", "snap": f"{acc2}:0",
-            "blk": f"{blk}:v", "blkmid": f"{blk}:3"}
+            "blk": f"{blk}:v", "blkmid": f"{blk}:3",
+            # known-bad: the reload sees an empty store (no entry): the hit check must fail
+            "blknostore": f"{blk}:v"}
 
 
 def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
@@ -1038,9 +1040,13 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
         r["inproc_text"] = text2[:60]
     finally:
         srv.kill()   # iOS terminates the suspended app
+    reload_kv = tmp / f"{tag}-kv-after"
+    if mode == "blknostore":
+        reload_kv = tmp / f"{tag}-kv-empty"
+        reload_kv.mkdir()
     srv = Server(args.server, args.model, tmp / f"{tag}-reload.log",
                  {"DS4_LOCK_FILE": str(tmp / f"{tag}-r.lock")},
-                 ("--kv-disk-dir", str(tmp / f"{tag}-kv-after"), "--kv-disk-space-mb", "16384"))
+                 ("--kv-disk-dir", str(reload_kv), "--kv-disk-space-mb", "16384"))
     try:
         st3, text3, _, _ = request(srv.url, dk_continue(text), DK_CONT)
         mh = re.search(r"kv cache hit text[^\n]* tokens=(\d+)", srv.text())
@@ -1083,14 +1089,25 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
     # before a digit is dropped), the kept entry's text is not a prefix of the new prompt and
     # must NOT load: an older entry at or before the first differing token is the right hit.
     hit = r["reload_hit_tokens"]
+    d = None
     if r["retokenizes_same"]:
+        r["reload_hit_rule"] = "strict"
         r["reload_hit_ok"] = hit == want
     else:
+        r["reload_hit_rule"] = "diverged"
         d = (r.get("retokenize_diff") or [None])[0]
         r["reload_hit_ok"] = hit is not None and d is not None and hit <= d
-    kept_ok = (want is not None and r["engine_keep"] is not None and r["engine_keep"][1] == want
-               and r["server_kept"] == want and not r["dropped"] and r["bg_save"] == ["stored", want]
-               and r["reload_hit_ok"])
+    kept_but_hit = (want is not None and r["engine_keep"] is not None and r["engine_keep"][1] == want
+                    and r["server_kept"] == want and not r["dropped"] and r["bg_save"] == ["stored", want])
+    kept_ok = kept_but_hit and r["reload_hit_ok"]
+    # the blknostore known-bad must fail on the hit check alone (its reload re-prefills
+    # everything, so its continuation is not required to match the decode-built reference)
+    common_inproc = (r["finish"] == "background" and r["bg_commits"] == 0 and r["text_prefix_of_ref"]
+                     and r["inproc_equal"] and r["kept_entry_same"] and r["reload_ok"]
+                     and (not hook or bool(r["hook_fired"])))
+    r["ok_but_hit"] = bool(common_inproc and kept_but_hit and not r["reload_hit_ok"])
+    print(f"decodekeep {tag}: reload hit rule={r['reload_hit_rule']} hit={hit} want={want} "
+          f"first_diff={d} hit_ok={r['reload_hit_ok']}", flush=True)
     if mode == "direct":
         # handshakes on: a refused handshake flush can leave its job queued (GPU not idle): then the
         # old drop, cleanly (nothing stored at the boundary, answers still right)
@@ -1102,7 +1119,8 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
         r["ok"] = bool(common and kept_ok and (r["crosses_block"] if mode in ("blk", "blkmid") else True))
     print(json.dumps({"decodekeep": r}), flush=True)
     if os.environ.get("DS4_BG_GATE_KEEP_TMP") != "1":   # this run's KV stores (logs stay until exit)
-        for d in (f"{tag}-kv", f"{tag}-kv-after", f"{tag}-kv-saved", f"{tag}-exact-kv", f"{tag}-exact-kv-after"):
+        for d in (f"{tag}-kv", f"{tag}-kv-after", f"{tag}-kv-saved", f"{tag}-exact-kv", f"{tag}-exact-kv-after",
+                  f"{tag}-kv-empty"):
             shutil.rmtree(tmp / d, ignore_errors=True)
     return r
 
@@ -1199,7 +1217,10 @@ def main():
             r = run_decodekeep(a, tmp, ref, mode, pts.get(mode), cont_cache, seen[mode])
             summary["decodekeep"].append(r)
             # good runs must pass; each known-bad must fail
-            ok = ok and (not r["ok"] if mode in ("bad", "badstate", "off", "leak") else r["ok"])
+            if mode == "blknostore":   # known-bad: fails, and only on the reload hit
+                ok = ok and not r["ok"] and r["ok_but_hit"]
+            else:
+                ok = ok and (not r["ok"] if mode in ("bad", "badstate", "off", "leak") else r["ok"])
         summary["pass"] = ok
         print(json.dumps(summary, indent=1))
         sys.exit(0 if ok else 1)
