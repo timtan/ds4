@@ -10585,6 +10585,7 @@ uint32_t ds4_gpu_qwen_ios_hold_retarget(uint32_t cap, uint32_t *seen_out) __attr
 double ds4_gpu_qwen_ios_footprint_mib(void) __attribute__((weak));
 int ds4_gpu_qwen_ios_cap_request_pending(void) __attribute__((weak));
 int ds4_gpu_qwen_ios_cancel_cap_request(uint32_t req) __attribute__((weak));
+void ds4_gpu_qwen4_hs_request_done(void) __attribute__((weak));
 int ds4_gpu_qwen_ios_request_cache_cap_if_idle(uint32_t cap) __attribute__((weak));
 int ds4_gpu_qwen_ios_apply_pending_cap(void) __attribute__((weak));
 uint32_t ds4_gpu_qwen_ios_cap_floor(void) __attribute__((weak));
@@ -16375,6 +16376,8 @@ static void *worker_main(void *arg) {
         generate_job(s, slot, j);
         g_resp_extra_header = NULL;
         debug_job_boundary("after");
+        /* qwen_ios: a handshake failure in this job has now been answered */
+        if (ds4_gpu_qwen4_hs_request_done) ds4_gpu_qwen4_hs_request_done();
         job_complete(j);
         /* test hook (qwen_ios idle cap): DS4_QWEN_IOS_TEST_IDLE_CAPS="c1,c2,..." requests
          * the next cap (expert count, 0 = lift) after each job, applied while idle */

@@ -58,9 +58,26 @@ Known-bad (each must FAIL that check): DS4_TEST_QWEN_IOS_BG_CHUNK_SAVE_BAD=1
 not rolled back: different answer), DS4_QWEN_IOS_BG_CHUNK_SAVE=0 (switch off:
 nothing kept, no load at k*512).
 
+Handshake-2 slot leak (--hsleak [--hsleak-iters N]): DS4_QWEN4_DECODE_BORROW=0
+(the app turns lending off under memory pressure; lending hides the leak),
+DS4_QWEN_IOS_CACHE_AUDIT=1.  N times: a streamed decode backgrounded after a
+few tokens (inactive 300 ms, then state 2: the gate refuses the step's flush,
+as on iOS; the session is dropped), a cap shrink applied idle after that job
+(DS4_QWEN_IOS_TEST_IDLE_CAPS: 1069..3282 experts, lifted again after the next
+turn), then a fresh turn.  Every fresh turn must answer (200, stop/length) and
+every cache audit after a job must show lost 0 / standalone 0.  Known-bad
+DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK=1 (a MoE load that failed mid-way loses its
+reserved slots, the bug behind "Qwen4 handshake2: layer L expert service
+failed" + "mtp: verify failed" on the first turn after such a background stop)
+must fail within N.  Then the recovery: DS4_TEST_QWEN4_HS2_FAIL_AT fails one
+foreground handshake-2 job: that request fails, the next two answer and a cap
+apply works; known-bad DS4_TEST_QWEN4_HS_STICKY_FAIL=1 (the failure kept for
+good) must fail the next request.
+
 Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
        [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
+       [--hsleak [--hsleak-iters 6]]
 Exit 0 = every requested check passed (known-bad: the gate-off run failed as
 it must).  A JSON summary is printed last.
 """
@@ -682,6 +699,80 @@ def run_chunksave(args, tmp, base_text, mode, k, msgs=None):
     return r
 
 
+HSLEAK_CAPS = [2979, 1069, 3282, 1325, 2405, 1069, 2676, 1325]
+AUDIT_RE = r"cache audit (\w+): slots (\d+) entries (\d+) free (\d+) unused (\d+) lost (-?\d+) standalone (\d+)"
+
+
+def run_hsleak(args, tmp, tag, iters, extra_env):
+    """bg-refused decode -> cap shrink (idle) -> fresh turn, `iters` times in one server."""
+    caps = [0]   # after the warm job
+    for i in range(iters):
+        caps += [HSLEAK_CAPS[i % len(HSLEAK_CAPS)], 0]   # after the bg job: shrink; after the fresh turn: lift
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_APP_BG": "sig,300", "DS4_TEST_APP_BG_INACTIVE_MS": "300",
+           "DS4_QWEN4_DECODE_BORROW": "0", "DS4_QWEN_IOS_CACHE_AUDIT": "1",
+           "DS4_QWEN_IOS_TEST_IDLE_CAPS": ",".join(map(str, caps)), **extra_env}
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env)
+    r = {"case": tag, "iters": [], "turn_errors": 0, "bg_stops": 0}
+    try:
+        request(srv.url, PROMPTS["t1"], 4)
+        for i in range(iters):
+            start = srv.mark()
+            k = 3 + (i * 7) % 15
+            fired = threading.Event()
+
+            def on_tok(n, k=k, fired=fired):
+                if n == k and not fired.is_set():
+                    fired.set()
+                    srv.background()
+            st, text, finish, err = request(srv.url, PROMPTS["decode"], 400, stream=True, on_token=on_tok)
+            srv.wait_log(r"test app active again", start=start, timeout=120)
+            msgs = [SYS, {"role": "user", "content": long_text(2 + (i * 5) % 18, f"L{i}") + "\n\nSummarize briefly."}]
+            st2, t2, fin2, b2 = request(srv.url, msgs, 24)
+            it = {"i": i, "bg_finish": finish, "turn": [st2, fin2]}
+            r["bg_stops"] += finish == "background"
+            if st2 != 200 or fin2 not in ("stop", "length"):
+                r["turn_errors"] += 1
+            r["iters"].append(it)
+            print(json.dumps({tag: it}), flush=True)
+        log = srv.text()
+    finally:
+        srv.stop()
+    audits = re.findall(AUDIT_RE, log)
+    r["audits"] = len(audits)
+    r["max_lost"] = max((int(a[5]) for a in audits), default=None)
+    r["max_standalone"] = max((int(a[6]) for a in audits), default=None)
+    r["service_failed"] = len(re.findall(r"handshake2: layer \d+ expert service failed \((?!wait)", log))
+    r["refused"] = "not committed (app in background)" in log
+    r["clean"] = (r["turn_errors"] == 0 and r["audits"] >= iters and r["max_lost"] == 0 and r["max_standalone"] == 0
+                  and r["service_failed"] == 0)
+    return r
+
+
+def run_hsrecover(args, tmp, tag, extra_env):
+    """One foreground handshake-2 failure (DS4_TEST_QWEN4_HS2_FAIL_AT): that request
+    fails; the next requests and a cache cap must work again."""
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_TEST_QWEN4_HS2_FAIL_AT": "60",
+           "DS4_QWEN_IOS_TEST_IDLE_CAPS": "0,2405,0", **extra_env}
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env)
+    r = {"case": tag}
+    try:
+        first = request(srv.url, PROMPTS["decode"], 64)
+        again = [request(srv.url, PROMPTS["t1"], 24), request(srv.url, PROMPTS["decode"], 24)]
+        log = srv.text()
+    finally:
+        srv.stop()
+    r["forced"] = "DS4_TEST_QWEN4_HS2_FAIL_AT" in log
+    r["first"] = [first[0], first[2]]
+    r["again"] = [[a[0], a[2]] for a in again]
+    r["cleared"] = "cleared the foreground failure" in log
+    r["cap_applied"] = bool(re.search(r"cache cap set(?: \(idle\))?: slots \d+ -> \d+ \(cap 2405\)", log))
+    r["cap_failed"] = bool(re.search(r"cache cap \d+ failed", log))
+    r["recovered"] = (r["forced"] and (first[0] != 200 or first[2] == "error")
+                      and all(a[0] == 200 and a[2] in ("stop", "length") for a in again)
+                      and r["cap_applied"] and not r["cap_failed"])
+    return r
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True)
@@ -697,6 +788,8 @@ def main():
     ap.add_argument("--app-config", action="store_true",
                     help="-c 131072 + DS4_QWEN4_KV_POOL_BLOCKS=4096 (the app engine above 16K context)")
     ap.add_argument("--hstail", action="store_true", help="chunksave: background in a final chunk of 2 tokens")
+    ap.add_argument("--hsleak", action="store_true", help="handshake-2 slot leak + failure recovery only")
+    ap.add_argument("--hsleak-iters", type=int, default=6)
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
@@ -707,6 +800,26 @@ def main():
         APP_ENV["DS4_QWEN4_KV_POOL_BLOCKS"] = "4096"
     if a.cs_lines:
         CS_PROMPT = [SYS, {"role": "user", "content": long_text(a.cs_lines, "P") + "\n\nSummarize the ledger in one sentence."}]
+    if a.hsleak:
+        summary = {"logs": str(tmp)}
+        good = run_hsleak(a, tmp, "hsleak", a.hsleak_iters, {})
+        print(json.dumps({"hsleak": {k: v for k, v in good.items() if k != "iters"}}), flush=True)
+        bad = run_hsleak(a, tmp, "hsleak-bad", a.hsleak_iters, {"DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK": "1"})
+        print(json.dumps({"hsleak_bad": {k: v for k, v in bad.items() if k != "iters"}}), flush=True)
+        rec = run_hsrecover(a, tmp, "hsrecover", {})
+        print(json.dumps({"hsrecover": rec}), flush=True)
+        sticky = run_hsrecover(a, tmp, "hsrecover-sticky", {"DS4_TEST_QWEN4_HS_STICKY_FAIL": "1"})
+        print(json.dumps({"hsrecover_sticky": sticky}), flush=True)
+        summary.update(hsleak=good, hsleak_bad=bad, hsrecover=rec, hsrecover_sticky=sticky)
+        # the good runs must pass, each known-bad must fail its check; the
+        # scenario must really have hit a refused flush (else it tests nothing)
+        ok = (good["clean"] and good["refused"] and good["bg_stops"] >= a.hsleak_iters // 2
+              and not bad["clean"] and rec["recovered"] and not sticky["recovered"] and sticky["forced"])
+        summary["pass"] = ok
+        print(json.dumps(summary, indent=1))
+        if ok and not a.keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(0 if ok else 1)
     if a.chunksave:
         summary = {"logs": str(tmp), "ctx": CTX, "chunksave": []}
         ok = True
