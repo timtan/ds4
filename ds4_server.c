@@ -1425,6 +1425,8 @@ static size_t utf8_stream_safe_len(const char *s, size_t start,
 /* Generation can end (max_tokens, context limit, app backgrounded) between the
  * tokens of one multi-byte character.  No later token will complete it, and the
  * raw bytes would make the response JSON invalid, so drop the incomplete tail.
+ * Scope is the incomplete tail only: invalid bytes (stray continuations,
+ * overlong or out-of-range leads) are left as they were.
  * Streaming deltas never include it: they use utf8_stream_safe_len() above.
  * DS4_TEST_NO_UTF8_TRIM=1 is the known-bad control for the test. */
 static size_t utf8_trim_incomplete_tail(char *s, size_t len) {
