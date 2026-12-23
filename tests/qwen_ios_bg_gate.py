@@ -74,6 +74,16 @@ foreground handshake-2 job: that request fails, the next two answer and a cap
 apply works; known-bad DS4_TEST_QWEN4_HS_STICKY_FAIL=1 (the failure kept for
 good) must fail the next request.
 
+Helper ready (--helperready [--helperready-runs 10]): the app's engine launch
+(ctx 131072 + KV paging, DS4_QWEN4_SSD_BUDGET_MIB=9216, cache 10240
+requested); N fresh servers, each first request a "ds4_slot": 1 helper job
+before any forward: it must run on the helper ("created"), and a second helper
+job must answer the same.  With DS4_QWEN_IOS_TEST_CAP_AT_HELPER_BEGIN=2000 (an
+app cap queued at helper begin): applied first, the helper stacks on it, 2000
+restored after.  Known-bad DS4_QWEN_IOS_CAP_WAIT_READY=1 (caps wait for the
+first MoE call, as before): both fall back ("cap not applied" / "an app cap
+request is still pending").
+
 Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
        [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
@@ -119,11 +129,11 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, binary, model, log_path, env, extra=()):
+    def __init__(self, binary, model, log_path, env, extra=(), cache_experts="3900"):
         self.port = free_port()
         self.log_path = Path(log_path)
         self.log = open(self.log_path, "w")
-        self.cmd = [str(binary), "-m", str(model), "--ssd-streaming", "--ssd-streaming-cache-experts", "3900",
+        self.cmd = [str(binary), "-m", str(model), "--ssd-streaming", "--ssd-streaming-cache-experts", cache_experts,
                     "--prefill-chunk", "512", "-c", str(CTX), "-n", "8192", "--host", "127.0.0.1",
                     "--port", str(self.port), "--mtp", "--mtp-draft", "1",
                     "--helper-session", "8192", "--helper-on-demand", *extra]
@@ -803,6 +813,38 @@ def run_hsrecover(args, tmp, tag, extra_env):
     return r
 
 
+HELPER_LINE = r"qwen_ios helper on demand: (created|unavailable[^(]*?) ?\(([^)]*)\); cache cap (\d+) -> (\d+)"
+END_LINE = r"helper on demand: session freed .*?cache cap -> ([^(]*)\((\d+), applied (\d+)\)"
+
+
+def run_helperready(args, tmp, tag, runs, extra_env):
+    """Fresh server each run (the app's engine launch: ctx 131072 + KV paging,
+    ds4 budget 9216 MiB, cache 10240 requested); the first request is a
+    "ds4_slot": 1 helper job.  It must run on the helper; a second identical
+    helper job (engine warm) must give the same answer."""
+    out = []
+    env = {"DS4_QWEN4_SSD_BUDGET_MIB": "9216", **extra_env}
+    for i in range(runs):
+        env["DS4_LOCK_FILE"] = str(tmp / f"{tag}-{i}.lock")
+        srv = Server(args.server, args.model, tmp / f"{tag}-{i}.log", env, cache_experts="10240")
+        try:
+            msgs = [SYS, {"role": "user", "content": "Name three colours of the sea. One line."}]
+            a = request(srv.url, msgs, 24, slot=1)
+            b = request(srv.url, msgs, 24, slot=1)   # the live helper (or main again after a fallback)
+            begins = srv.wait_log(HELPER_LINE)
+            # a helper ends at its idle timeout: wait for the restore
+            ends = srv.wait_log(END_LINE, timeout=120) if begins[0].group(1) == "created" else []
+        finally:
+            srv.stop()
+        first = begins[0]
+        r = {"run": i, "first": first.group(1).strip(), "why": first.group(2), "cap": [int(first.group(3)), int(first.group(4))],
+             "end_applied": int(ends[0].group(3)) if ends else None, "same": a[0] == 200 and a[1] == b[1] and a[1] != ""}
+        r["helper"] = r["first"] == "created"
+        print(json.dumps({tag: r}), flush=True)
+        out.append(r)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True)
@@ -821,6 +863,9 @@ def main():
     ap.add_argument("--hsleak", action="store_true", help="handshake-2 slot leak + failure recovery only")
     ap.add_argument("--hsleak-iters", type=int, default=6)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--helperready", action="store_true",
+                    help="first helper job after a fresh start runs on the helper (+ known-bads)")
+    ap.add_argument("--helperready-runs", type=int, default=10)
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="ds4-bggate-"))
     print(f"logs in {tmp}", flush=True)
@@ -830,6 +875,27 @@ def main():
         APP_ENV["DS4_QWEN4_KV_POOL_BLOCKS"] = "4096"
     if a.cs_lines:
         CS_PROMPT = [SYS, {"role": "user", "content": long_text(a.cs_lines, "P") + "\n\nSummarize the ledger in one sentence."}]
+    if a.helperready:
+        CTX = 131072
+        APP_ENV["DS4_QWEN4_KV_POOL_BLOCKS"] = "4096"
+        n = a.helperready_runs
+        good = run_helperready(a, tmp, "hr", n, {})
+        pend = run_helperready(a, tmp, "hr-pending", 3, {"DS4_QWEN_IOS_TEST_CAP_AT_HELPER_BEGIN": "2000"})
+        bad = run_helperready(a, tmp, "hr-bad", 2, {"DS4_QWEN_IOS_CAP_WAIT_READY": "1"})
+        badp = run_helperready(a, tmp, "hr-pending-bad", 2, {"DS4_QWEN_IOS_TEST_CAP_AT_HELPER_BEGIN": "2000",
+                                                             "DS4_QWEN_IOS_CAP_WAIT_READY": "1"})
+        ok = (all(r["helper"] and r["same"] for r in good)
+              # the app's 2000 applied first, the helper stacks on it, and it is restored after
+              and all(r["helper"] and r["same"] and r["cap"][0] == 2000 and r["end_applied"] == 2000 for r in pend)
+              and all(not r["helper"] and r["why"] == "cap not applied" for r in bad)
+              and all(not r["helper"] and r["why"] == "an app cap request is still pending" for r in badp))
+        summary = {"logs": str(tmp), "helper_first": f"{sum(r['helper'] for r in good)}/{n}",
+                   "pending_helper": f"{sum(r['helper'] for r in pend)}/{len(pend)}",
+                   "known_bad_fell_back": f"{sum(not r['helper'] for r in bad + badp)}/{len(bad + badp)}", "pass": ok}
+        print(json.dumps(summary, indent=1))
+        if ok and not a.keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(0 if ok else 1)
     if a.hsleak:
         summary = {"logs": str(tmp)}
         good = run_hsleak(a, tmp, "hsleak", a.hsleak_iters, {})

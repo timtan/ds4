@@ -57124,10 +57124,25 @@ static int qwen_ios_paused_borrow_release(const char *where) {
     return ok;
 }
 
+/* Caps can be applied: after the first streamed Qwen4 MoE call, or before it
+ * while the expert cache is still empty (no slab, nothing cached: applying
+ * only sets the cap, and the slabs allocated later stay within it through
+ * ds4_sec_class_budget / the configured budget).  Without this the first
+ * helper job / vision encode after a model load always fell back ("cap not
+ * applied", "an app cap request is still pending": iPad logs 2026-12-21..23).
+ * DS4_QWEN_IOS_CAP_WAIT_READY=1 restores the old gate (known-bad). */
+static int qwen_ios_caps_ready(void) {
+    if (g_qwen_ios_engine_ready) return 1;
+    static int wait_ready = -1;
+    if (wait_ready < 0) { const char *e = getenv("DS4_QWEN_IOS_CAP_WAIT_READY"); wait_ready = e && !strcmp(e, "1"); }
+    return !wait_ready && g_initialized && g_ssd_streaming_mode &&
+           g_stream_expert_cache_slab_count == 0 && g_stream_expert_cache_entry_count == 0;
+}
+
 /* Pending work for the idle path (respects the backoff deadlines, so a
  * waiting worker never spins). */
 int ds4_gpu_qwen_ios_cap_pending(void) {
-    if (!g_qwen_ios_engine_ready || g_qwen_ios_caps_disabled) return 0;
+    if (!qwen_ios_caps_ready() || g_qwen_ios_caps_disabled) return 0;
     return (g_qwen_ios_cache_cap_request != 0 && !qwen_ios_backing_off(&g_qwen_ios_cap_bo) &&
             !qwen_ios_cap_deferred_bg()) ||
            qwen_ios_borrow_release_due();
