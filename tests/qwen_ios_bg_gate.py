@@ -748,6 +748,36 @@ def run_hsleak(args, tmp, tag, iters, extra_env):
     return r
 
 
+def run_loadfail(args, tmp, tag, extra_env, fail_at="5,60,200,400"):
+    """Deterministic: DS4_TEST_QWEN_IOS_LOAD_FAIL_AT fails decode-sized batch loads
+    (the hs2 service's) after their slots were reserved, as the refused flush does
+    in the background.  Each failing request may fail; the others must answer, and no
+    cache audit may show lost slots or standalone entries."""
+    env = {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock"), "DS4_QWEN4_DECODE_BORROW": "0", "DS4_QWEN_IOS_CACHE_AUDIT": "1",
+           "DS4_TEST_QWEN_IOS_LOAD_FAIL_AT": fail_at, "DS4_QWEN_IOS_TEST_IDLE_CAPS": "0,2405,0,1325,0,2979,0", **extra_env}
+    srv = Server(args.server, args.model, tmp / f"{tag}.log", env)
+    r = {"case": tag, "turns": []}
+    try:
+        for i in range(8):
+            start = srv.mark()
+            msgs = [SYS, {"role": "user", "content": long_text(3 + (i * 11) % 40, f"F{i}") + "\n\nWrite a short story about it."}]
+            st, text, fin, body = request(srv.url, msgs, 48)
+            failed_here = "DS4_TEST_QWEN_IOS_LOAD_FAIL_AT" in srv.text()[start:]
+            r["turns"].append([st, fin, failed_here])
+            print(json.dumps({tag: r["turns"][-1]}), flush=True)
+        log = srv.text()
+    finally:
+        srv.stop()
+    audits = re.findall(AUDIT_RE, log)
+    r["forced"] = log.count("DS4_TEST_QWEN_IOS_LOAD_FAIL_AT")
+    r["max_lost"] = max((int(a[5]) for a in audits), default=None)
+    r["max_standalone"] = max((int(a[6]) for a in audits), default=None)
+    r["service_failed"] = len(re.findall(r"handshake2: layer \d+ expert service failed \((?!wait)", log))
+    r["bad_turns"] = sum(1 for st, fin, f in r["turns"] if not f and (st != 200 or fin not in ("stop", "length")))
+    r["clean"] = r["forced"] >= 2 and r["max_lost"] == 0 and r["max_standalone"] == 0 and r["bad_turns"] == 0
+    return r
+
+
 def run_hsrecover(args, tmp, tag, extra_env):
     """One foreground handshake-2 failure (DS4_TEST_QWEN4_HS2_FAIL_AT): that request
     fails; the next requests and a cache cap must work again."""
@@ -806,15 +836,23 @@ def main():
         print(json.dumps({"hsleak": {k: v for k, v in good.items() if k != "iters"}}), flush=True)
         bad = run_hsleak(a, tmp, "hsleak-bad", a.hsleak_iters, {"DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK": "1"})
         print(json.dumps({"hsleak_bad": {k: v for k, v in bad.items() if k != "iters"}}), flush=True)
+        lf = run_loadfail(a, tmp, "loadfail", {})
+        print(json.dumps({"loadfail": lf}), flush=True)
+        lfb = run_loadfail(a, tmp, "loadfail-bad", {"DS4_TEST_QWEN_IOS_EXPERT_SLOT_LEAK": "1"})
+        print(json.dumps({"loadfail_bad": lfb}), flush=True)
         rec = run_hsrecover(a, tmp, "hsrecover", {})
         print(json.dumps({"hsrecover": rec}), flush=True)
         sticky = run_hsrecover(a, tmp, "hsrecover-sticky", {"DS4_TEST_QWEN4_HS_STICKY_FAIL": "1"})
         print(json.dumps({"hsrecover_sticky": sticky}), flush=True)
-        summary.update(hsleak=good, hsleak_bad=bad, hsrecover=rec, hsrecover_sticky=sticky)
+        summary.update(hsleak=good, hsleak_bad=bad, loadfail=lf, loadfail_bad=lfb, hsrecover=rec, hsrecover_sticky=sticky)
         # the good runs must pass, each known-bad must fail its check; the
         # scenario must really have hit a refused flush (else it tests nothing)
+        # (the background scenario's known-bad is reported, not required: whether
+        # the refused flush lands inside a layer's load is timing; the
+        # deterministic load-failure scenario carries the leak's known-bad)
         ok = (good["clean"] and good["refused"] and good["bg_stops"] >= a.hsleak_iters // 2
-              and not bad["clean"] and rec["recovered"] and not sticky["recovered"] and sticky["forced"])
+              and lf["clean"] and not lfb["clean"] and lfb["forced"] >= 2
+              and rec["recovered"] and not sticky["recovered"] and sticky["forced"])
         summary["pass"] = ok
         print(json.dumps(summary, indent=1))
         if ok and not a.keep:

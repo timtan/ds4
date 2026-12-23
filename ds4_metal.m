@@ -17175,7 +17175,6 @@ static int ds4_gpu_stream_expert_cache_prepare_load_buffers(
     *gate_inner = 0;
     *up_inner = 0;
     *down_inner = 0;
-
     ds4_gpu_stream_expert_reusable_buffers reuse = { nil, nil, nil, 0, 0, 0 };
     ds4_gpu_stream_expert_cache_entry *e =
         &g_stream_expert_cache[layer][expert];
@@ -18828,6 +18827,34 @@ typedef struct {
 typedef int (*ds4_gpu_stream_expert_gate_up_ready_fn)(
         void *context, const ds4_gpu_stream_expert_gate_up *pairs, uint32_t n_pairs);
 
+/* test hook: DS4_TEST_QWEN_IOS_LOAD_FAIL_AT=<n>[,<m>...] fails the n-th
+ * (m-th, ...) decode-sized expert batch load (<= 24 unique experts: 3 rows x 8)
+ * that reserved slots for misses, after the reservations and before the
+ * read: as a flush the background gate refused does (the before_read GPU
+ * prefix, or a wait for an in-flight victim).  Counted per loader call. */
+static int qwen_ios_test_load_fail(uint32_t layer, uint32_t n_unique, uint32_t n_reserved) {
+    static uint32_t at[8], n_at = UINT32_MAX, seen;
+    if (n_at == UINT32_MAX) {
+        n_at = 0;
+        for (const char *q = getenv("DS4_TEST_QWEN_IOS_LOAD_FAIL_AT"); q && *q && n_at < 8; ) {
+            char *end = NULL;
+            const unsigned long v = strtoul(q, &end, 10);
+            if (end == q) break;
+            at[n_at++] = (uint32_t)v;
+            q = *end == ',' ? end + 1 : end;
+        }
+    }
+    if (!n_at || n_unique > 24u || n_reserved == 0) return 0;
+    seen++;
+    for (uint32_t i = 0; i < n_at; i++)
+        if (at[i] == seen) {
+            fprintf(stderr, "ds4: qwen_ios TEST: expert batch load %u fails after %u reservations "
+                            "(DS4_TEST_QWEN_IOS_LOAD_FAIL_AT, layer %u)\n", seen, n_reserved, layer);
+            return 1;
+        }
+    return 0;
+}
+
 static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
         const void    *model_map,
         uint64_t       model_size,
@@ -19140,6 +19167,7 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
             n_loads++;
         }
     }
+    if (ok && qwen_ios_test_load_fail(layer, unique_count, n_loads)) ok = 0;
     if (ok && n_loads != 0 && before_read) {
         before_read_called = true;
         ds4_rl_mark_aux(45, (int)layer, (int)n_loads);
@@ -55307,7 +55335,11 @@ static void qwen4_hs_poll(void) {
  * g_qwen4_hs_failed set for good, so every later wait, cache cap and request
  * failed until the app restarted. */
 #define QWEN4_HS_FG_MAX 3u
+/* set by ds4_gpu_qwen4_hs_request_done.  A failure raised outside a job
+ * (background save, cap apply) is cleared by the next request's end, so that
+ * request runs on the fallback (default) path for its whole duration. */
 static _Atomic int g_qwen4_hs_req_done;
+/* foreground failure episodes (one per failed request), not individual job failures */
 static uint32_t g_qwen4_hs_fg_failures;
 static int g_qwen4_hs_off;
 static void qwen4_hs_set_failed(void) {
