@@ -925,7 +925,9 @@ def dk_points(ref):
     acc, rej = pick("accept", 14), pick("reject", 14)
     acc2, rej2, acc3 = pick("accept", acc + 4), pick("reject", rej + 4), pick("accept", 40)
     return {"accmid": f"{acc}:2", "rejmid": f"{rej}:2", "accv": f"{acc2}:v", "rejv": f"{rej2}:v",
-            "first": f"{acc3}:1", "bad": f"{acc}:2", "badstate": f"{acc}:2", "off": f"{acc}:2",
+            # badstate after a whole verify: every layer's recurrent state then moved (an early
+            # refusal can land before the first GDN layer ran, where restoring changes nothing)
+            "first": f"{acc3}:1", "bad": f"{acc}:2", "badstate": f"{acc2}:v", "off": f"{acc}:2",
             "direct": f"{acc}:3:direct", "leak": f"{acc}:2", "snap": f"{acc2}:0"}
 
 

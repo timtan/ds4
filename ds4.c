@@ -65006,6 +65006,7 @@ struct ds4_session {
      * the state at this cycle's start" while a cycle runs */
     bool qwen4_decode_keep_off;
     bool qwen4_decode_snap_fresh;
+    uint8_t *qwen4_decode_ring;   /* E4 raw indexer-key ring rows the cycle may overwrite */
     uint64_t qwen4_spec_cycles;
     uint64_t qwen4_spec_accepted;
     /* qwen_ios S1 test hooks (default off, zeroed by calloc): teacher tokens
@@ -79796,6 +79797,7 @@ void ds4_session_free(ds4_session *s) {
             }
             free(s->qwen4_verify_logits);
             free(s->qwen4_chunk_logits);
+            free(s->qwen4_decode_ring);
             if (s->qwen4_slot >= 0 && s->engine) {
                 s->engine->qwen4_pool_used &= ~(UINT64_C(1) << s->qwen4_slot);
             }
@@ -82124,8 +82126,40 @@ typedef struct {
     qwen4_chunk_mark m;
     int ckpt_len;
     bool snap;            /* snap0 holds the live state at the mark */
+    bool ring;            /* s->qwen4_decode_ring holds the ring rows at the mark */
     uint64_t commits0;    /* Metal commits after the snapshot attempt */
 } qwen4_decode_mark;
+
+/* E4 (KV paging) keeps raw indexer keys in a ring (row = position & mask):
+ * the cycle's rows at positions >= the boundary overwrite the slots of
+ * positions boundary - ring...  Those are never re-read (raw keys are read
+ * only for the block being completed), but the payload carries the ring's
+ * last `ring` positions, so put them back too (the save then equals an
+ * uninterrupted session's byte for byte).  A cycle writes at most 3 trunk
+ * rows and predictor rows up to pos + 2; 4 slots per paged layer. */
+#define QWEN4_DK_RING_ROWS 4u
+static bool qwen4_decode_ring_copy(ds4_session *s, uint32_t pos, bool save) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint64_t ik_row = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    bool any = false;
+    for (uint32_t il = 0; il < DS4_N_LAYER && !any; il++) any = g->kvp[il] != NULL;
+    if (!any) return false;
+    if (!s->qwen4_decode_ring) {
+        if (!save) return false;
+        s->qwen4_decode_ring = malloc((size_t)DS4_N_LAYER * QWEN4_DK_RING_ROWS * ik_row);
+        if (!s->qwen4_decode_ring) return false;
+    }
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!g->kvp[il]) continue;
+        uint8_t *ikb = ds4_gpu_tensor_contents(g->layer_ik_cache[il]);
+        for (uint32_t k = 0; k < QWEN4_DK_RING_ROWS; k++) {
+            uint8_t *row = ikb + (uint64_t)((pos + k) & g->kv_ik_mask) * ik_row;
+            uint8_t *keep = s->qwen4_decode_ring + ((uint64_t)il * QWEN4_DK_RING_ROWS + k) * ik_row;
+            if (save) memcpy(keep, row, ik_row); else memcpy(row, keep, ik_row);
+        }
+    }
+    return true;
+}
 
 static int qwen4_bg_decode_keep_on(void) {
     static int on = -1;
@@ -82247,6 +82281,7 @@ static bool qwen4_decode_mark_take(ds4_session *s, qwen4_decode_mark *dm) {
      * (exact-sampling rewinds) is gone; the verify below reuses this one */
     g->snap0_valid = false;
     dm->snap = qwen4_graph_ensure_snap0(g) && qwen4_graph_state_copy0(g, true);
+    dm->ring = qwen4_decode_ring_copy(s, g->pos, true);
     dm->commits0 = ds4_gpu_qwen_ios_commits_total();
     dm->m.valid = true;
     if (t0 > 0.0)
@@ -82282,6 +82317,7 @@ static bool qwen4_decode_lifecycle_stop(ds4_session *s, const qwen4_decode_mark 
     } else {
         if (dm->snap && bad != 2)
             qwen4_state_memcpy_set(g, false, g->snap0_lin_state, g->snap0_lin_hist, g->snap0_ple_hist, g->snap0_tail_R);
+        if (dm->ring) (void)qwen4_decode_ring_copy(s, dm->m.pos, false);
         qwen4_restore_host_fields(g, &dm->m);
         s->checkpoint.len = dm->ckpt_len;
         memcpy(s->logits, s->qwen4_chunk_logits, (size_t)DS4_N_VOCAB * sizeof(float));
