@@ -80,7 +80,9 @@ DS4_TEST_QWEN_IOS_BG_DECODE, inactive first as the app's resign-active, so the
 hs2 handshakes are off): mid-verify of a cycle whose verify accepts / rejects
 (picked from an uninterrupted run's DS4_QWEN4_SPEC_TRACE), the first commit
 after a verify that accepted every draft (its 2 accepted tokens are dropped)
-/ rejected, the cycle's first commit, its snapshot copy (refused: then nothing
+/ rejected, after / during a verify that completes a 4-token indexer block (blk,
+blkmid: the dropped cycle crosses a compression-block boundary), the cycle's
+first commit, its snapshot copy (refused: then nothing
 of the cycle ran, "no GPU work ran", host fields only); plus SIGUSR1 with 300 ms inactive (an
 uncontrolled point) and bgfail (buffers fail while inactive).  The engine must
 roll the cycle back and the server keep the session at exactly prompt +
@@ -112,7 +114,7 @@ Usage: python3 tests/qwen_ios_bg_gate.py --server ./ds4-server --model M.gguf
        [--cases prefill,decode,helper,capshrink,capgrow] [--known-bad] [--bgfail]
        [--chunksave [--chunksave-runs gate:3,gate:9,bgfail:3,bad:3,badstate:3,off:3]]
        [--hsleak [--hsleak-iters 6]]
-       [--decodekeep [--dk-runs accmid,rejmid,accv,rejv,first,snap,sig,bgfail,bad,badstate,off,leak,direct]
+       [--decodekeep [--dk-runs accmid,rejmid,accv,rejv,first,snap,blk,blkmid,sig,bgfail,bad,badstate,off,leak,direct]
         [--ref-server FORK_MAIN_DS4_SERVER]]
 Exit 0 = every requested check passed (known-bad: the gate-off run failed as
 it must).  A JSON summary is printed last.
@@ -839,7 +841,7 @@ def run_hsrecover(args, tmp, tag, extra_env):
 DK_MAX = 600   # decode budget of the interrupted request (the background lands well before)
 DK_CONT = 48
 DK_LINES = 18   # --dk-lines: prompt filler lines (~37 tokens each; 540 = ~20K tokens, past the app's KV pool)
-DK_RUNS = "accmid,rejmid,accv,rejv,first,snap,sig,bgfail,bad,badstate,off,leak,direct"
+DK_RUNS = "accmid,rejmid,accv,rejv,first,snap,blk,blkmid,sig,bgfail,bad,badstate,off,leak,direct"
 
 
 def dk_prompt():
@@ -864,11 +866,12 @@ def dk_reference(args, tmp):
         log = srv.text()
     finally:
         srv.stop()
-    outcomes = [m.group(2) or "plain" for m in
-                re.finditer(r"ds4: spec pos (\d+) token -?\d+ (?:draft -?\d+ (accept|reject)|plain)", log)]
+    spec = list(re.finditer(r"ds4: spec pos (\d+) token -?\d+ (?:draft -?\d+ (accept|reject)|plain)", log))
+    outcomes = [m.group(2) or "plain" for m in spec]
+    positions = [int(m.group(1)) for m in spec]
     commits = [int(x) for x in re.findall(r"decode cycle commits=(\d+)", log)]
     snaps = [float(x) for x in re.findall(r"decode snapshot pos=\d+ copied ([\d.]+) ms", log)]
-    return {"text": text, "prompt_tokens": j["usage"]["prompt_tokens"], "outcomes": outcomes,
+    return {"text": text, "prompt_tokens": j["usage"]["prompt_tokens"], "outcomes": outcomes, "positions": positions,
             "commits": commits, "snap_ms": snaps}
 
 
@@ -924,11 +927,17 @@ def dk_points(ref):
         return next(i + 1 for i in range(after, len(oc)) if oc[i] == outcome and oc[i - 1] == "accept")
     acc, rej = pick("accept", 14), pick("reject", 14)
     acc2, rej2, acc3 = pick("accept", acc + 4), pick("reject", rej + 4), pick("accept", 40)
+    # a cycle whose 2-row verify completes a 4-token indexer block (rows p, p+1 with
+    # (p + 2) // 4 > p // 4): the dropped cycle crossed a compression-block boundary
+    pos = ref["positions"]
+    blk = next(i + 1 for i in range(30, len(oc)) if oc[i] == "accept" and oc[i - 1] == "accept"
+               and (pos[i] + 2) // 4 > pos[i] // 4)
     return {"accmid": f"{acc}:2", "rejmid": f"{rej}:2", "accv": f"{acc2}:v", "rejv": f"{rej2}:v",
             # badstate after a whole verify: every layer's recurrent state then moved (an early
             # refusal can land before the first GDN layer ran, where restoring changes nothing)
             "first": f"{acc3}:1", "bad": f"{acc}:2", "badstate": f"{acc2}:v", "off": f"{acc}:2",
-            "direct": f"{acc}:3:direct", "leak": f"{acc}:2", "snap": f"{acc2}:0"}
+            "direct": f"{acc}:3:direct", "leak": f"{acc}:2", "snap": f"{acc2}:0",
+            "blk": f"{blk}:v", "blkmid": f"{blk}:3"}
 
 
 def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
@@ -987,6 +996,8 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
         mc = re.search(r"stopped after (\d+) tokens: app in background", log)
         r["completion"] = int(mc.group(1)) if mc else None
         r["want_tokens"] = ref["prompt_tokens"] + r["completion"] if mc else None
+        # the dropped cycle's 2-row verify crossed a 4-token block boundary
+        r["crosses_block"] = r["want_tokens"] is not None and (r["want_tokens"] + 2) // 4 > r["want_tokens"] // 4
         ms_ = re.search(r"app background kv save: (\S+) tokens=(\d+)", log)
         r["bg_save"] = [ms_.group(1), int(ms_.group(2))] if ms_ else None
         r["text_prefix_of_ref"] = ref["text"].startswith(text) and len(text) > 0
@@ -1078,7 +1089,7 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
         r["outcome"] = "kept" if kept_ok else "dropped" if drop_ok else "bad"
         r["ok"] = bool(common and (kept_ok or drop_ok))
     else:
-        r["ok"] = bool(common and kept_ok)
+        r["ok"] = bool(common and kept_ok and (r["crosses_block"] if mode in ("blk", "blkmid") else True))
     print(json.dumps({"decodekeep": r}), flush=True)
     if os.environ.get("DS4_BG_GATE_KEEP_TMP") != "1":   # this run's KV stores (logs stay until exit)
         for d in (f"{tag}-kv", f"{tag}-kv-after", f"{tag}-kv-saved", f"{tag}-exact-kv", f"{tag}-exact-kv-after"):
