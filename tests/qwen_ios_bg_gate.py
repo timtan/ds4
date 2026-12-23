@@ -90,9 +90,11 @@ text be a prefix of the uninterrupted answer, and a "continue" turn (prompt +
 the partial answer as the assistant turn + "Continue the story.") answer
 byte-identically in the same process (resumed) and in a fresh process on a
 copy of the store (log: "kv cache hit ... tokens=N") as the exact reference:
-a fresh process without kv-disk or lifecycle that runs the same request
-stopped by max_tokens at the same token count ("length"), then the continue
-turn (the same decode steps and live session; the points are picked so the
+a fresh process without lifecycle that runs the same request stopped by
+max_tokens at the same token count ("length"), stores that live session in a
+plain background cycle (the kept session's stored entry must equal it byte
+for byte, header timestamps aside), then runs the continue turn (the same
+decode steps and live session; the points are picked so the
 step before the boundary committed 2 tokens, giving the same verify
 partition; sig / bgfail land anywhere: when that step rejected, only
 same-process == reloaded is required).  A fresh process without kv-disk that
@@ -836,11 +838,12 @@ def run_hsrecover(args, tmp, tag, extra_env):
                       and r["cap_applied"] and not r["cap_failed"])
 DK_MAX = 600   # decode budget of the interrupted request (the background lands well before)
 DK_CONT = 48
+DK_LINES = 18   # --dk-lines: prompt filler lines (~37 tokens each; 540 = ~20K tokens, past the app's KV pool)
 DK_RUNS = "accmid,rejmid,accv,rejv,first,snap,sig,bgfail,bad,badstate,off,leak,direct"
 
 
 def dk_prompt():
-    return [SYS, {"role": "user", "content": long_text(18, "D") +
+    return [SYS, {"role": "user", "content": long_text(DK_LINES, "D") +
                   "\n\nNow write a long, detailed story about a lighthouse keeper and a storm."}]
 
 
@@ -887,16 +890,26 @@ def dk_cont_reference(args, tmp, text, cache):
 
 
 def dk_exact_reference(args, tmp, tag, completion, text):
-    """The same request in a fresh process without kv-disk or lifecycle, stopped by max_tokens at
-    exactly `completion` tokens ("length"), then the continue turn in that process: the same
-    decode steps (same verify partition when the last step before the boundary committed 2
-    tokens or ran plain) and the same live session, so its answer must be byte-identical."""
+    """The same request in a fresh process without lifecycle, stopped by max_tokens at exactly
+    `completion` tokens ("length"): the same decode steps (the same verify partition when the
+    step before the boundary committed 2 tokens or ran plain) and the same live session.  A
+    plain background cycle then stores that live session (the payload the kept session's
+    save must equal byte for byte), and the continue turn runs in that process."""
+    kv = tmp / f"{tag}-exact-kv"
+    kv.mkdir()
     srv = Server(args.ref_server or args.server, args.model, tmp / f"{tag}-exact.log",
-                 {"DS4_LOCK_FILE": str(tmp / f"{tag}-x.lock")})
+                 {"DS4_LOCK_FILE": str(tmp / f"{tag}-x.lock"), "DS4_TEST_APP_BG": "sig,300"},
+                 ("--kv-disk-dir", str(kv), "--kv-disk-space-mb", "16384"))
     try:
         st, t1, fin, _ = request(srv.url, dk_prompt(), completion)
+        start = srv.mark()
+        srv.background()
+        srv.wait_log(r"test app active again", start=start)
+        m = re.search(r"app background kv save: (\S+) tokens=(\d+)", srv.text()[start:])
+        shutil.copytree(kv, tmp / f"{tag}-exact-kv-after")
         st2, t2, _, _ = request(srv.url, dk_continue(text), DK_CONT)
-        return {"first_same": st == 200 and t1 == text and fin == "length", "cont": t2 if st2 == 200 else None}
+        return {"first_same": st == 200 and t1 == text and fin == "length", "cont": t2 if st2 == 200 else None,
+                "save": [m.group(1), int(m.group(2))] if m else None, "kv": tmp / f"{tag}-exact-kv-after"}
     finally:
         srv.stop()
 
@@ -976,7 +989,11 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
         r["bg_save"] = [ms_.group(1), int(ms_.group(2))] if ms_ else None
         r["text_prefix_of_ref"] = ref["text"].startswith(text) and len(text) > 0
         r["paging_on"] = "KV paging on:" in srv.text()
-        shutil.copytree(kv, tmp / f"{tag}-kv-after")
+        mp = re.search(r"KV paging at the decode rollback: block writes so far (\d+), offline blocks (\d+); "
+                       r"blocks at/after the boundary: (\d+) resident, (\d+) stored", log)
+        r["paging_at_rollback"] = [int(x) for x in mp.groups()] if mp else None
+        shutil.copytree(kv, tmp / f"{tag}-kv-after")   # the reload's store (it adds its own entries)
+        shutil.copytree(kv, tmp / f"{tag}-kv-saved")   # pristine, for the payload comparison
         (tmp / f"{tag}.text").write_text(text)
         # the token ids the kept session holds: the prompt's, then each committed cycle's
         # (DS4_QWEN4_SPEC_TRACE: "token T" at pos, + "draft D" at pos+1 when accepted)
@@ -1025,8 +1042,16 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
     # (informational when the kept tokens came from decode steps: prefill and decode kernels
     # differ in the last bits, see the "off" run, whose own reload from the 706-token cold
     # entry differs from it too)
-    ex = dk_exact_reference(args, tmp, tag, r["completion"], text) if r["completion"] else {"first_same": False, "cont": None}
+    ex = dk_exact_reference(args, tmp, tag, r["completion"], text) if r["completion"] else \
+        {"first_same": False, "cont": None, "save": None, "kv": None}
     r["exact_first_same"] = ex["first_same"]
+    r["exact_save"] = ex["save"]
+    # the kept session's stored payload == the uninterrupted session's at the same token count
+    # (recurrent state, K/V, MTP fields: byte for byte, except the header timestamps)
+    run_files = kv_files(tmp / f"{tag}-kv-saved")
+    r["kv_entries"] = [p.name[:12] for p in run_files]
+    r["kept_entry_same"] = bool(ex["kv"]) and len(run_files) > 0 and all(
+        (ex["kv"] / p.name).exists() and same_entry(p, ex["kv"] / p.name) for p in run_files)
     r["exact_ref"] = r["exact_ref"] and ex["first_same"]
     r["exact_cont"] = (ex["cont"] or "")[:60]
     r["inproc_equal"] = r["inproc_ok"] and text2 == ex["cont"]
@@ -1036,7 +1061,8 @@ def run_decodekeep(args, tmp, ref, mode, point, cont_cache, idx=0):
     r["kvoff_reload_equal"] = r["reload_ok"] and text3 == want_cont
     # with an inexact partition (the step before the boundary rejected its draft) only the
     # self-consistency of the kept state is required (same process == reloaded payload)
-    cont_ok = (r["inproc_equal"] and r["reload_equal"]) if r["exact_ref"] else r["inproc_eq_reload"]
+    cont_ok = (r["inproc_equal"] and r["reload_equal"] and r["kept_entry_same"]) if r["exact_ref"] \
+        else r["inproc_eq_reload"]
     common = (r["finish"] == "background" and r["bg_commits"] == 0 and r["text_prefix_of_ref"]
               and cont_ok and (not hook or bool(r["hook_fired"])))
     kept_ok = (want is not None and r["engine_keep"] is not None and r["engine_keep"][1] == want
@@ -1074,6 +1100,7 @@ def main():
     ap.add_argument("--hsleak-iters", type=int, default=6)
     ap.add_argument("--decodekeep", action="store_true", help="background decode keep scenarios only")
     ap.add_argument("--dk-runs", default=DK_RUNS)
+    ap.add_argument("--dk-lines", type=int, default=0, help="decodekeep prompt: this many filler lines")
     ap.add_argument("--ref-server", help="decodekeep references (uninterrupted / kv-off runs) on this binary, "
                     "e.g. fork main's ds4-server (default --server)")
     ap.add_argument("--keep", action="store_true")
@@ -1115,6 +1142,9 @@ def main():
             shutil.rmtree(tmp, ignore_errors=True)
         sys.exit(0 if ok else 1)
     if a.decodekeep:
+        if a.dk_lines:
+            global DK_LINES
+            DK_LINES = a.dk_lines
         ref = dk_reference(a, tmp)
         pts = dk_points(ref)
         snaps = sorted(ref["snap_ms"][1:])   # the first one allocates the snapshot set
