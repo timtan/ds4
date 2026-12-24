@@ -36,6 +36,8 @@ static void require_ok(int ok, const char *what) {
     }
 }
 
+static unsigned long long checks_passed;   /* qwen_ios CUDA IQ2: skip != pass, counted per shape */
+
 static void check_close(const char *what, const float *got, const double *ref, uint64_t n, double tol) {
     double worst = 0.0, scale = 1e-6;
     uint64_t worst_i = 0;
@@ -54,6 +56,7 @@ static void check_close(const char *what, const float *got, const double *ref, u
         exit(1);
     }
     printf("  %-44s ok  max|d|=%.2e (scale %.2e)\n", what, worst, scale);
+    checks_passed++;
 }
 
 static uint16_t f32_to_f16(float f) {
@@ -2401,6 +2404,159 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     free(out); free(part); free(mid); free(w); free(sel); free(sgate); free(x);
     free(gate_w); free(up_w); free(down_w); free(sg_w); free(su_w); free(sd_w);
 }
+
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* qwen_ios CUDA IQ2: IQ2_XS (17) and IQ2_S (22) routed experts on CUDA
+ * (DS4_TEST_QWEN4_IQ2X_ONLY).  The reference is arena_iq_s's double shadow;
+ * G1a ties the device grids to ds4_iq_grids.inc and to the vendored
+ * llama.cpp header bit for bit. */
+extern int ds4_gpu_qwen4_test_iq2x_grid(uint32_t type, uint64_t *out, uint32_t n);
+extern const char *ds4_gpu_qwen4_test_family_name(uint32_t family);
+extern unsigned long long ds4_gpu_qwen4_test_type_count(uint32_t type, uint32_t family);
+
+/* Must match ds4_qwen4_cuda.cuh family_names; iq2x_check_families checks. */
+enum { FAM_MOE_MV, FAM_HALF_NT32, FAM_HALF_NT64, FAM_HALF_NT96, FAM_Q4_REGISTER,
+       FAM_MATRIX_REG, FAM_MATRIX, FAM_MATRIX_TC_DENSE, FAM_MATRIX_DENSE, FAM_COUNT };
+static const char *const iq2x_family_names[FAM_COUNT] = {
+    "moe_mv", "half_tile_nt32", "half_tile_nt64", "half_tile_nt96", "q4_register",
+    "matrix_reg", "matrix", "matrix_tc_dense", "matrix_dense",
+};
+
+static void iq2x_check_families(void) {
+    for (uint32_t f = 0; f < FAM_COUNT; f++) {
+        const char *name = ds4_gpu_qwen4_test_family_name(f);
+        if (!name || strcmp(name, iq2x_family_names[f])) {
+            fprintf(stderr, "type-count family %u is %s, the test expects %s\n", f, name ? name : "(none)", iq2x_family_names[f]);
+            exit(1);
+        }
+    }
+    if (ds4_gpu_qwen4_test_family_name(FAM_COUNT)) { fputs("the CUDA side has more families than the test\n", stderr); exit(1); }
+}
+
+/* llama.cpp's table from its ggml-common.h, parsed here (not through any
+ * ds4 table or generator). */
+static void iq2x_vendored_table(const char *src, const char *name, uint64_t *out, uint32_t n) {
+    char head[96];
+    snprintf(head, sizeof(head), "GGML_TABLE_BEGIN(uint64_t, %s, %u)", name, n);
+    const char *p = strstr(src, head);
+    if (!p) { fprintf(stderr, "vendored ggml-common.h has no %s\n", head); exit(1); }
+    p += strlen(head);
+    const char *end = strstr(p, "GGML_TABLE_END()");
+    for (uint32_t i = 0; i < n; i++) {
+        p = strstr(p, "0x");
+        if (!p || (end && p > end)) { fprintf(stderr, "%s: only %u of %u entries\n", name, i, n); exit(1); }
+        char *q;
+        out[i] = strtoull(p, &q, 16);
+        p = q;
+    }
+    const char *extra = strstr(p, "0x");
+    if (end && extra && extra < end) { fprintf(stderr, "%s: more than %u entries\n", name, n); exit(1); }
+}
+
+/* G1a: device grid == ds4_iq_grids.inc == vendored llama.cpp (5c0e946),
+ * bit for bit.  DS4_TEST_CUDA_IQ2X_BAD_GRID=17:1 / 22:1 must fail here. */
+static void test_iq2x_grids(void) {
+    const char *path = getenv("DS4_TEST_QWEN4_GGML_COMMON");
+    if (!path) path = "cuda/mmq/ggml-common.h";
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "G1a: cannot open %s (run from the ds4 tree or set DS4_TEST_QWEN4_GGML_COMMON)\n", path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    const long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *src = malloc((size_t)len + 1);
+    require_ok(src && fread(src, 1, (size_t)len, f) == (size_t)len, "ggml-common.h read");
+    src[len] = 0;
+    fclose(f);
+    static uint64_t dev[1024], ref[1024];
+    const struct { uint32_t type, n; const char *name; const uint64_t *cpu; } grids[] = {
+        {17u, 512u, "iq2xs_grid", ds4_iq2xs_grid}, {22u, 1024u, "iq2s_grid", ds4_iq2s_grid},
+    };
+    for (unsigned g = 0; g < 2; g++) {
+        require_ok(ds4_gpu_qwen4_test_iq2x_grid(grids[g].type, dev, grids[g].n), "IQ2X device grid read");
+        iq2x_vendored_table(src, grids[g].name, ref, grids[g].n);
+        for (uint32_t i = 0; i < grids[g].n; i++) {
+            if (ref[i] != grids[g].cpu[i]) { fprintf(stderr, "%s[%u]: ds4_iq_grids.inc differs from llama.cpp\n", grids[g].name, i); exit(1); }
+            if (dev[i] != ref[i]) { fprintf(stderr, "%s[%u]: device grid differs\n", grids[g].name, i); exit(1); }
+        }
+        printf("  %s: device == ds4_iq_grids.inc == llama.cpp ggml-common.h (%u entries)\n", grids[g].name, grids[g].n);
+        checks_passed++;
+    }
+    free(src);
+}
+
+/* Prefill modes of matrix_dispatch (review item 3: three families). */
+enum { IQ2X_DEFAULT, IQ2X_EXACT, IQ2X_NO_TF32 };
+
+/* The family a 17/22 routed tensor's prefill must land in.  K0: 17/22 are
+ * not in the half-tile condition yet, so the default mode runs matrix_reg.
+ * K2 makes the default row the half tiles (NT32 below 2048 tokens, NT64 from
+ * 2048) in the same commit that lets them in. */
+static uint32_t iq2x_mm_family(uint32_t T, unsigned mode) {
+    (void)T;
+    return mode == IQ2X_NO_TF32 ? FAM_MATRIX : FAM_MATRIX_REG;
+}
+
+/* One shape: run test_moe_types, then assert that every 17/22 tensor went
+ * through moe_mv once and through the expected prefill family once, that no
+ * other family saw them, and that the six parity checks ran. */
+static void iq2x_shape(arena_t *a, uint32_t NE, uint32_t T, uint32_t wtype, uint32_t dtype, unsigned mode) {
+    static const char *const mode_names[] = {"default", "exact", "no_tf32"};
+    unsigned long long before[2][FAM_COUNT];
+    const uint32_t types[2] = {17u, 22u};
+    for (unsigned t = 0; t < 2; t++)
+        for (uint32_t f = 0; f < FAM_COUNT; f++) before[t][f] = ds4_gpu_qwen4_test_type_count(types[t], f);
+    const unsigned long long checks = checks_passed;
+    if (mode == IQ2X_EXACT) setenv("DS4_CUDA_QWEN4_EXACT_MOE_PREFILL", "1", 1);
+    if (mode == IQ2X_NO_TF32) setenv("DS4_CUDA_NO_TF32", "1", 1);
+    printf(" iq2x shape NE=%u T=%u gate/up=%u down=%u shared=%u mode=%s\n", NE, T, wtype, dtype, test_shared_type, mode_names[mode]);
+    test_moe_types(a, NE, 8, 2048, 512, T, wtype, dtype);
+    unsetenv("DS4_CUDA_QWEN4_EXACT_MOE_PREFILL");
+    unsetenv("DS4_CUDA_NO_TF32");
+    if (checks_passed - checks != 6) {
+        fprintf(stderr, "iq2x shape T=%u mode=%s: %llu parity checks ran, expected 6\n", T, mode_names[mode], checks_passed - checks);
+        exit(1);
+    }
+    for (unsigned t = 0; t < 2; t++) {
+        const unsigned long long uses = (wtype == types[t]) + (dtype == types[t]);
+        for (uint32_t f = 0; f < FAM_COUNT; f++) {
+            const unsigned long long want = f == FAM_MOE_MV || f == iq2x_mm_family(T, mode) ? uses : 0;
+            const unsigned long long got = ds4_gpu_qwen4_test_type_count(types[t], f) - before[t][f];
+            if (got != want) {
+                fprintf(stderr, "iq2x shape T=%u mode=%s: type %u ran %s %llu times, expected %llu\n",
+                        T, mode_names[mode], types[t], iq2x_family_names[f], got, want);
+                exit(1);
+            }
+        }
+    }
+}
+
+/* The product layouts of the five UD files: layers 0-15 IQ2_XXS gate/up +
+ * IQ2_XS down; 16-23 and 32-39 IQ2_S gate/up + IQ3_XXS down; 24-31 IQ2_XS
+ * gate/up + IQ2_S down. */
+static const uint32_t iq2x_products[][2] = {{16u, 17u}, {22u, 18u}, {17u, 22u}};
+
+/* STUB (K0): a first shape list that touches every dispatch family the K0
+ * commit reaches.  Agent V supplies the final list (plan 3b G1b) and the
+ * fault table (G1c) and replaces this. */
+static void test_iq2x_suite(arena_t *a) {
+    iq2x_check_families();
+    test_iq2x_grids();
+    const uint32_t Ts[] = {1u, 3u, 8u, 9u, 100u, 2048u};
+    for (unsigned p = 0; p < 3; p++)
+        for (unsigned i = 0; i < sizeof(Ts)/sizeof(Ts[0]); i++)
+            iq2x_shape(a, 16, Ts[i], iq2x_products[p][0], iq2x_products[p][1], IQ2X_DEFAULT);
+    for (unsigned p = 0; p < 3; p++) {
+        iq2x_shape(a, 16, 100u, iq2x_products[p][0], iq2x_products[p][1], IQ2X_EXACT);
+        iq2x_shape(a, 16, 100u, iq2x_products[p][0], iq2x_products[p][1], IQ2X_NO_TF32);
+    }
+    iq2x_shape(a, 16, 37u, 17u, 17u, IQ2X_DEFAULT);
+    iq2x_shape(a, 16, 37u, 22u, 22u, IQ2X_DEFAULT);
+    iq2x_shape(a, 256, 9u, 17u, 22u, IQ2X_DEFAULT);   /* the product expert count */
+    test_shared_type = 12u;   /* the MTP layer's Q4_K shared expert */
+    iq2x_shape(a, 16, 9u, 22u, 18u, IQ2X_DEFAULT);
+    test_shared_type = 8u;
+}
+#endif
 
 static void test_moe(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F, uint32_t T, uint32_t wtype) {
     test_moe_types(a, NE, slots, E, F, T, wtype, wtype ? 8u : 0u);
@@ -5216,6 +5372,9 @@ int main(void) {
 #endif
     if (getenv("DS4_TEST_QWEN4_IQ3_ONLY")) arena.size = 8ull << 30;   /* NE=256 product shapes (lazily backed) */
     if (getenv("DS4_TEST_QWEN4_Q56K_ONLY")) arena.size = 3ull << 30;   /* qwen_ios q56k: the 248320-row head (lazily backed) */
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (getenv("DS4_TEST_QWEN4_IQ2X_ONLY")) arena.size = 16ull << 30;   /* qwen_ios CUDA IQ2: NE=256 shapes (lazily backed) */
+#endif
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
     if (arena.base == MAP_FAILED) { perror("mmap"); return 1; }
@@ -5320,6 +5479,45 @@ int main(void) {
     }
 #endif
     if (getenv("DS4_TEST_QWEN4_DECODE_FUSIONS")) { test_decode_fusions(&arena); return 0; }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (getenv("DS4_TEST_QWEN4_IQ2X_ONLY")) {
+        /* qwen_ios CUDA IQ2.  DS4_TEST_QWEN4_IQ2X_CORRUPT=<field>:gate|up|down
+         * (an iq2_xs-* / iq2_s-* entry of iq_faults) at
+         * DS4_TEST_QWEN4_IQ2X_CORRUPT_T tokens (default 3) must exit 1;
+         * escaping exits 2.  A known-bad grid that slips through G1a and every
+         * shape also exits 2. */
+        const char *bad = getenv("DS4_TEST_QWEN4_IQ2X_CORRUPT");
+        if (bad) {
+            const char *te = getenv("DS4_TEST_QWEN4_IQ2X_CORRUPT_T");
+            const uint32_t T = te ? (uint32_t)atoi(te) : 3u;
+            const char *roles[] = {"gate", "up", "down"};
+            for (unsigned f = 0; f < sizeof(iq_faults)/sizeof(iq_faults[0]); f++) {
+                if (iq_faults[f].type != 17u && iq_faults[f].type != 22u) continue;
+                for (unsigned r = 0; r < 3; r++) {
+                    char name[48];
+                    snprintf(name, sizeof(name), "%s:%s", iq_faults[f].field, roles[r]);
+                    if (strcmp(name, bad)) continue;
+                    iq_fault = (int)f;
+                    iq_role = r;
+                    test_moe_types(&arena, 16, 8, 2048, 512, T, iq_faults[f].type, iq_faults[f].type);
+                    fprintf(stderr, "corruption %s at T=%u escaped parity checks\n", bad, T);
+                    return 2;
+                }
+            }
+            fprintf(stderr, "unknown IQ2_XS / IQ2_S corruption: %s\n", bad);
+            return 2;
+        }
+        test_iq2x_suite(&arena);
+        if (getenv("DS4_TEST_CUDA_IQ2X_BAD_GRID")) {
+            fputs("IQ2_XS / IQ2_S known-bad grid escaped the checks\n", stderr);
+            return 2;
+        }
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        puts("all Qwen CUDA IQ2_XS / IQ2_S routed expert tests passed");
+        return 0;
+    }
+#endif
     if (getenv("DS4_TEST_QWEN4_IQ_S_ONLY")) {
         const char *bad = getenv("DS4_TEST_QWEN4_IQ_S_CORRUPT");
         if (bad) {
