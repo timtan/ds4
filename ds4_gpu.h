@@ -44,6 +44,8 @@ typedef struct {
 #endif
 
 int ds4_gpu_init(void);
+/* Metal only: 1 when the Metal 4 tensor API (NAX kernels) is in use (tests print it). */
+int ds4_gpu_metal_tensor_api_enabled(void);
 void ds4_gpu_cleanup(void);
 #ifdef __APPLE__
 /* Metal: the V4.1 decode fast paths, each with one opt-out, DS4_METAL_DISABLE_V41_<NAME>, read once into this mask;

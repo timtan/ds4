@@ -3188,6 +3188,10 @@ static int ds4_gpu_mpp_available(void) {
     return g_metal4_tensor_api_enabled && !g_quality_mode;
 }
 
+int ds4_gpu_metal_tensor_api_enabled(void) {
+    return ds4_gpu_mpp_available();
+}
+
 /*
  * Retained Metal4 defaults live here instead of behind user-visible options.
  * The public runtime has one automatic accelerated path plus the global
@@ -3365,6 +3369,14 @@ static void ds4_gpu_detect_metal4_features(void) {
                 if (!g_metal4_tensor_api_enabled) {
                     fprintf(stderr, "ds4: Metal 4 tensor API probe failed; using legacy Metal kernels\n");
                 }
+            } else if (getenv("DS4_TEST_METAL_TENSOR_API") && getenv("DS4_TEST_METAL_TENSOR_API")[0] == '1') {
+                /* qwen_ios q56k, test-only: run the TensorOps kernels on a
+                 * pre-M5 Mac (shader fallback) so the NAX kernels the iPad
+                 * uses by default get a correctness run there. */
+                g_metal4_tensor_api_compile_supported = ds4_gpu_compile_tensor_probe();
+                g_metal4_tensor_api_enabled = g_metal4_tensor_api_compile_supported;
+                fprintf(stderr, "ds4: Metal 4 tensor API forced on for a test (DS4_TEST_METAL_TENSOR_API=1): %s\n",
+                        g_metal4_tensor_api_enabled ? "on" : "probe failed, off");
             } else {
                 fprintf(stderr, "ds4: Metal 4 tensor API disabled for pre-M5/pre-A19 devices\n");
             }
@@ -58350,7 +58362,8 @@ int ds4_gpu_qwen4_kernel_bench(void) {
         snprintf(buf, sizeof(buf), "%s", tl && tl[0] ? tl : "16,17,22,18,10,12");
         for (char *s = strtok(buf, ","); s && n_types < 16u; s = strtok(NULL, ",")) {
             const uint32_t t = (uint32_t)atoi(s);
-            if (qwen4_expert_row_bytes(t, F) && qwen4_expert_row_bytes(t, E)) types[n_types++] = t;
+            /* 13/14 have row bytes (dense) but no routed MoE kernel */
+            if (t != 13u && t != 14u && qwen4_expert_row_bytes(t, F) && qwen4_expert_row_bytes(t, E)) types[n_types++] = t;
         }
     }
     uint64_t max_expert = 0;

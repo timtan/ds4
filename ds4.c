@@ -60983,8 +60983,11 @@ typedef struct ds4_qwen4_gpu_graph {
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_F32 ||
                  t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_Q4_0 ||
-                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q5_K || t->type == DS4_TENSOR_Q6_K) &&
-                  (t->dim[0] % 256u) == 0));   /* qwen_ios patch (C5); Q5_K/Q6_K: qwen_ios q56k */
+                 ((t->type == DS4_TENSOR_Q4_K
+#ifndef DS4_ROCM_BUILD
+                   || t->type == DS4_TENSOR_Q5_K || t->type == DS4_TENSOR_Q6_K   /* qwen_ios q56k: no ROCm kernels */
+#endif
+                  ) && (t->dim[0] % 256u) == 0));   /* qwen_ios patch (C5) */
 }
 
 /* qwen_ios R9: HC up projection (low rank -> hc*E gate rows) by weight type.
@@ -61071,7 +61074,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         if (!qwen4_graph_hc_up_ok(l->hc_attn_up) || !qwen4_graph_hc_up_ok(l->hc_ffn_up)) {
-            fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0/Q4_K hc up weights (layer %u)\n", il);
+            fprintf(stderr, "ds4: Qwen3.8 GPU graph needs dense-type hc up weights (BF16/F16/F32/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K) (layer %u)\n", il);
             return false;
         }
         /* (the Unsloth UD files keep their inject rows Q8_0) */

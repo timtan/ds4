@@ -5149,17 +5149,24 @@ static void test_q56k_multi_gemv(arena_t *a, uint32_t type, uint32_t T) {
     free(x);
 }
 
-static void test_q56k_suite(arena_t *a) {
+static void test_q56k_suite(arena_t *a, bool fast) {
     const char *part = getenv("DS4_TEST_QWEN4_Q56K_PART");   /* dense | mgemv | moe (known-bad runs) */
     const uint32_t T_rows[] = {1u, 2u, 3u, 4u, 5u, 8u};
     const uint32_t T_head[] = {1u, 2u, 3u};
-    const uint32_t T_pref[] = {1u, 2u, 3u, 8u, 9u, 37u, 64u, 128u, 512u};
-    const char *only = getenv("DS4_TEST_QWEN4_Q56K_FAST");   /* skip the 248320-row head */
+    /* 32 / 96: the tensor-API tile without a suffix (n32); 64 / 128 / 512 the n64 / n128 ones */
+    const uint32_t T_pref[] = {1u, 2u, 3u, 8u, 9u, 37u, 64u, 128u, 512u, 32u, 96u};
+    const char *only = fast ? "1" : getenv("DS4_TEST_QWEN4_Q56K_FAST");   /* skip the 248320-row head */
+#ifdef __APPLE__
+    printf("q5_K/q6_K suite: Metal tensor API (NAX prefill tiles) %s\n", ds4_gpu_metal_tensor_api_enabled() ? "on" : "off");
+#endif
     /* UD roles: output Q5_K, the rest Q6_K; the other type at each shape too */
     if (!part || !strcmp(part, "dense")) {
     if (!only) test_q56k_dense(a, "output", 13u, 2048, 248320, T_head, 3);
-    test_q56k_dense(a, "ssm_out", 14u, 4096, 2048, T_pref, 9);
-    test_q56k_dense(a, "ssm_out", 13u, 4096, 2048, T_pref, 9);
+    test_q56k_dense(a, "ssm_out", 14u, 4096, 2048, T_pref, 11);
+    test_q56k_dense(a, "ssm_out", 13u, 4096, 2048, T_pref, 11);
+    /* HC up through the dense route (K = rank 256, M = hc * E) */
+    test_q56k_dense(a, "hc_up", 14u, 256, 8192, T_pref, 11);
+    test_q56k_dense(a, "hc_up", 13u, 256, 8192, T_pref, 11);
     test_q56k_dense(a, "attn_q", 14u, 2048, 8192, T_rows, 6);
     test_q56k_dense(a, "attn_q", 13u, 2048, 8192, T_rows, 6);
     test_q56k_dense(a, "attn_k", 14u, 2048, 512, T_pref, 9);
@@ -5203,7 +5210,7 @@ int main(void) {
     const bool run_q8_rows = q8_rows_only && strcmp(q8_rows_only, "1") == 0;
 #endif
     arena_t arena;
-    arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 1536u) << 20;
+    arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 2048u) << 20;   /* 2048: + the Q5_K/Q6_K suite */
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
 #endif
@@ -5237,7 +5244,7 @@ int main(void) {
         return 0;
     }
     if (getenv("DS4_TEST_QWEN4_Q56K_ONLY")) {
-        test_q56k_suite(&arena);
+        test_q56k_suite(&arena, false);
         if (q56k_corrupt()) {
             fputs("q5_K/q6_K known-bad escaped the checks\n", stderr);
             return 2;
@@ -5496,6 +5503,7 @@ int main(void) {
     test_hc(&arena, 64, 8, 1, 8u);
     test_hc(&arena, 64, 8, 3, 8u);
     test_hc_up_dense_suite(&arena);
+    test_q56k_suite(&arena, true);   /* qwen_ios q56k: Q5_K/Q6_K in the default run too (no 248320-row head) */
     printf("gated delta net\n");
     test_gdn(&arena, 16, 48, 128, 5);
     test_gdn(&arena, 16, 48, 128, 40);
