@@ -2526,13 +2526,13 @@ static void test_iq2x_grids(void) {
 /* Prefill modes of matrix_dispatch (review item 3: three families). */
 enum { IQ2X_DEFAULT, IQ2X_EXACT, IQ2X_NO_TF32 };
 
-/* The family a 17/22 routed tensor's prefill must land in.  K0: 17/22 are
- * not in the half-tile condition yet, so the default mode runs matrix_reg.
- * K2 makes the default row the half tiles (NT32 below 2048 tokens, NT64 from
- * 2048) in the same commit that lets them in. */
+/* The family a 17/22 routed tensor's prefill must land in: the half tiles by
+ * default (NT32 below 2048 tokens, NT64 from 2048; matrix_dispatch), the TF32
+ * matrix_reg with EXACT, plain f32 matrix with NO_TF32. */
 static uint32_t iq2x_mm_family(uint32_t T, unsigned mode) {
-    (void)T;
-    return mode == IQ2X_NO_TF32 ? FAM_MATRIX : FAM_MATRIX_REG;
+    if (mode == IQ2X_NO_TF32) return FAM_MATRIX;
+    if (mode == IQ2X_EXACT) return FAM_MATRIX_REG;
+    return T < 2048u ? FAM_HALF_NT32 : FAM_HALF_NT64;
 }
 
 /* One shape: run test_moe_types, then assert that every 17/22 tensor went

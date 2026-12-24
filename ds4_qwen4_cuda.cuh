@@ -451,7 +451,10 @@ static int counted(int ok, unsigned type, unsigned family) {
 }
 
 /* qwen_ios CUDA IQ2: rows per matrix_half_tile block.  The host's block count
- * and the kernel's template argument both come from here (review item 6). */
+ * and the kernel's template argument both come from here (review item 6).
+ * IQ2_XS / IQ2_S half tiles read the grid from global memory (value4), so
+ * they take 128 rows at NT=64 like IQ2_XXS; staging the 4 / 8 KiB grid at
+ * 64 rows measured the same prefill on GB10 (K2, 2026-12-24). */
 static constexpr unsigned half_tile_nr(unsigned type, unsigned nt) {
     return nt == 64 && type != 10 && type != 12 ? 128 : 64;
 }
@@ -1192,8 +1195,13 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     __half (*a)[72] = (__half (*)[72])tile.ab;
     __half (*u)[72] = a+NR;
     __half (*b)[72] = a+NR+(DOWN ? 0 : NR);
+    /* Only IQ2_XXS / IQ3_XXS stage their grids.  For every other type these
+     * are one entry that value4 never indexes (IQ2_XS / IQ2_S read the
+     * global grid, review item 6). */
     __shared__ uint64_t grid_table[TYPE == 16 || TYPE == 18 ? 256 : 1];
     __shared__ uint8_t sign_table[TYPE == 16 || TYPE == 18 ? 128 : 1];
+    static_assert(sizeof(Tile)+sizeof(grid_table)+sizeof(sign_table) <= 48*1024,
+                  "matrix_half_tile: static shared memory over 48 KiB");
     if (TYPE == 16 || TYPE == 18) {
         for (unsigned i = tid; i < 256; i += 256)
             grid_table[i] = TYPE == 16 ? cuda_iq2xxs_grid[i] : (uint64_t)cuda_iq3xxs_grid[i];
@@ -1411,7 +1419,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     const uint64_t rb = expert_row_bytes(type, K);
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
         if (lists && !g_quality_mode && !qwen4_exact_moe_prefill() &&
-            (type == 16 || type == 18 || type == 10 || type == 12 || type == 39)) {
+            (type == 16 || type == 18 || type == 17 || type == 22 || type == 10 || type == 12 || type == 39)) {
             /* The 35B routes eight slots over 256 experts. At 1536 tokens
              * and up, 64x64 tiles balance token padding and weight reuse. */
             const bool q4_35b = type == 12 && NE == 256 && NS == 8;
@@ -1448,7 +1456,8 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             /* qwen_ios CUDA IQ2: a type let in by the condition above but
              * missing here used to launch nothing and still report success. */
             switch (type) {
-            QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(18); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39);
+            QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(18); QWEN_HALF_TYPE(17); QWEN_HALF_TYPE(22);
+            QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39);
             default: return 0;
             }
 #undef QWEN_HALF_TYPE
