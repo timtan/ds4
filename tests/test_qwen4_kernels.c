@@ -5504,6 +5504,7 @@ int main(void) {
     test_hc(&arena, 64, 8, 3, 8u);
     test_hc_up_dense_suite(&arena);
     test_q56k_suite(&arena, true);   /* qwen_ios q56k: Q5_K/Q6_K in the default run too (no 248320-row head) */
+    if (q56k_corrupt()) { fputs("q5_K/q6_K known-bad escaped the checks\n", stderr); return 2; }
     printf("gated delta net\n");
     test_gdn(&arena, 16, 48, 128, 5);
     test_gdn(&arena, 16, 48, 128, 40);
