@@ -60983,7 +60983,8 @@ static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
 /* qwen_ios R9: HC up projection (low rank -> hc*E gate rows) by weight type.
  *   fused: F16/F32/BF16/Q8_0 keep kernel_qwen4_hc_gate_mix_* (the up rows
  *          are read inside the gate/mix kernel), with their historical
- *          prefill split (T > 8 non-Q8_0 below);
+ *          prefill split (T > 8 non-Q8_0 below); Q4_K has a fused reader
+ *          for decode-sized batches (qwen4_hc_up_fused_type);
  *   dense: every other accepted type runs silu(lo/hc) -> qwen4_gemv ->
  *          sigmoid/mix (kernel_qwen4_hc_lo_act / _mix_rows), i.e. the same
  *          type-generic dense dispatch and kernels as every other Qwen dense
@@ -60995,8 +60996,18 @@ static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
  * ds4_gpu_matmul_quant_impl_tensor; CUDA: matvec_dispatch / dense_mm), the
  * case in qwen4_gemv_rows, and the type in qwen4_graph_dense_ok -- which is
  * the one whitelist for dense weights and HC up alike. */
-static bool qwen4_hc_up_fused_type(uint32_t type) {
+static bool qwen4_hc_up_legacy_type(uint32_t type) {
     return type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 || type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0;
+}
+
+/* Q4_K also has a fused reader (qwen4_w_q4k / CUDA value<12>): at the HC up's
+ * K = 256 (one super-block per row) the dense matvec keeps 8 of 32 lanes busy
+ * and adds two dispatches.  DS4_QWEN4_HC_UP_DENSE=1 forces the dense route
+ * for decode-sized batches too (A/B; read once). */
+static bool qwen4_hc_up_fused_type(uint32_t type) {
+    static int force_dense = -1;
+    if (force_dense < 0) { const char *e = getenv("DS4_QWEN4_HC_UP_DENSE"); force_dense = e && e[0] == '1'; }
+    return qwen4_hc_up_legacy_type(type) || (type == DS4_TENSOR_Q4_K && !force_dense);
 }
 
 /* kernel_qwen4_hc_norm* reads the inject rows: F16/F32/Q8_0/BF16 forms only */
@@ -62404,7 +62415,7 @@ static bool qwen4_graph_prefetch_forecast(ds4_qwen4_gpu_graph *g, const ds4_mode
         g->pf_mixed = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
         if (!g->pf_xn || !g->pf_lo || !g->pf_inj || !g->pf_mixed) return false;
     }
-    if (mode == 2 && !qwen4_hc_up_fused_type(ln->hc_ffn_up->type) && !g->pf_hc_u) {
+    if (mode == 2 && !qwen4_hc_up_legacy_type(ln->hc_ffn_up->type) && !g->pf_hc_u) {
         g->pf_hc_u = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float));
         g->pf_hc_act = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC_LOWRANK * sizeof(float));
         if (!g->pf_hc_u || !g->pf_hc_act) return false;

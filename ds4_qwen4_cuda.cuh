@@ -2173,12 +2173,14 @@ extern "C" int ds4_gpu_qwen4_hc_gate_mix_tensor(ds4_gpu_tensor *out,
     if (!T || !E || !hc || hc > 4 || !rank || !tensor(out, (uint64_t)T * E * 4) ||
         !tensor(xn, (uint64_t)T * E * hc * 4) || !tensor(lo, (uint64_t)T * rank * 4)) return 0;
     const char *w = weight(map, size, offset, row_bytes(type, rank) * E * hc);
-    if (!w || (type != 0 && type != 1 && type != 8 && type != 30)) return 0;
+    /* qwen_ios R9: q4_K up rows (Unsloth UD HC up) read through value<12> */
+    if (!w || (type != 0 && type != 1 && type != 8 && type != 12 && type != 30)) return 0;
 #define QWEN_HC(TYPE) hc_mix<TYPE><<<dim3((E + 3) / 4, T),128,0,cuda_decode_stream()>>>((float *)out->ptr, \
         (const float *)xn->ptr,(const float *)lo->ptr,w,E,hc,rank,row_bytes(TYPE,rank))
     if (type == 0) { QWEN_HC(0); }
     else if (type == 1) { QWEN_HC(1); }
     else if (type == 30) { QWEN_HC(30); }
+    else if (type == 12) { QWEN_HC(12); }
     else { QWEN_HC(8); }
 #undef QWEN_HC
     return launched();

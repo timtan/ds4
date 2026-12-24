@@ -58,6 +58,46 @@ struct qwen4_w_f32 {
     qwen4_w_f32(device const char *base) : p((device const float *)base) {}
     float at(uint64_t i) const { return p[i]; }
 };
+/* qwen_ios R9: q4_K rows (144-byte super-blocks of 256: half d, half dmin,
+ * 12 bytes of 6-bit scales/mins, 128 bytes of nibbles), element i of the
+ * row-major matrix = d*sc*q - dmin*m (ggml get_scale_min_k4 / dequantize_row_q4_K). */
+template <int BAD>
+struct qwen4_w_q4k_t {
+    device const uchar *p;
+    qwen4_w_q4k_t(device const char *base) : p((device const uchar *)base) {}
+    float at(uint64_t i) const {
+        device const uchar *b = p + (i >> 8) * 144u;
+        const uint j = (uint)(i & 255u), g = j >> 5;
+        device const uchar *s = b + 4;
+        /* BAD (test known-bad only): drop the upper groups' 2 high bits;
+         * (g - 4) & 7 keeps the unused g < 4 read inside the block */
+        const uint hi_sc = BAD ? 0u : ((s[(g - 4u) & 7u] >> 6) << 4), hi_mn = BAD ? 0u : ((s[g] >> 6) << 4);
+        const uint sc = g < 4u ? (s[g] & 63u) : ((s[g + 4u] & 15u) | hi_sc);
+        const uint mn = g < 4u ? (s[g + 4u] & 63u) : ((s[g + 4u] >> 4) | hi_mn);
+        const uint q = (b[16u + (g >> 1) * 32u + (j & 31u)] >> ((g & 1u) * 4u)) & 15u;
+        const float d = (float)(*(device const half *)b), dmin = (float)(*(device const half *)(b + 2));
+        return d * (float)sc * (float)q - dmin * (float)mn;
+    }
+    /* Group g (32 elements) of the row starting at element row0 (a multiple
+     * of 256): its scale d*sc, its offset dmin*m, and its 32 packed bytes
+     * (the group's nibble is (byte >> nib) & 15). */
+    device const uchar *group(uint64_t row0, uint g, thread float &dsc, thread float &dmn, thread uint &nib) const {
+        device const uchar *b = p + (row0 >> 8) * 144u + (g >> 3) * 144u;
+        const uint gg = g & 7u;
+        device const uchar *s = b + 4;
+        const uint hi_sc = BAD ? 0u : ((s[(gg - 4u) & 7u] >> 6) << 4), hi_mn = BAD ? 0u : ((s[gg] >> 6) << 4);
+        const uint sc = gg < 4u ? (s[gg] & 63u) : ((s[gg + 4u] & 15u) | hi_sc);
+        const uint mn = gg < 4u ? (s[gg + 4u] & 63u) : ((s[gg + 4u] >> 4) | hi_mn);
+        dsc = (float)(*(device const half *)b) * (float)sc;
+        dmn = (float)(*(device const half *)(b + 2)) * (float)mn;
+        nib = (gg & 1u) * 4u;
+        return b + 16u + (gg >> 1) * 32u;
+    }
+};
+template <typename W> struct qwen4_w_grouped { static constant constexpr bool value = false; };
+template <int BAD> struct qwen4_w_grouped<qwen4_w_q4k_t<BAD>> { static constant constexpr bool value = true; };
+typedef qwen4_w_q4k_t<0> qwen4_w_q4k;
+typedef qwen4_w_q4k_t<1> qwen4_w_q4k_bad;
 struct qwen4_w_q8 {
     device const char *p;
     qwen4_w_q8(device const char *base) : p(base) {}
@@ -261,6 +301,25 @@ kernel void kernel_qwen4_hc_gate_mix(
     const W w(w_up);
     const uint64_t row = (uint64_t)(s * E + d) * args.n_rank;
     float acc = 0.0f;
+    if constexpr (qwen4_w_grouped<W>::value) {
+        /* q4_K: one lane per 32-element group (one scale/min unpack, 32
+         * contiguous packed bytes), d*sc*sum(q*a) - dmin*m*sum(a) */
+        for (uint g = lane; g < args.n_rank / 32u; g += 8) {
+            float dsc, dmn; uint nib;
+            device const uchar4 *q4 = (device const uchar4 *)w.group(row, g, dsc, dmn, nib);
+            float sq = 0.0f, sa = 0.0f;
+            for (uint k = 0; k < 8u; k++) {
+                const uchar4 q = q4[k];
+                const uint r = g * 32u + k * 4u;
+                const float a0 = qwen4_silu(l[r] / (float)hc), a1 = qwen4_silu(l[r + 1] / (float)hc);
+                const float a2 = qwen4_silu(l[r + 2] / (float)hc), a3 = qwen4_silu(l[r + 3] / (float)hc);
+                sq += (float)((q.x >> nib) & 15u) * a0 + (float)((q.y >> nib) & 15u) * a1 +
+                      (float)((q.z >> nib) & 15u) * a2 + (float)((q.w >> nib) & 15u) * a3;
+                sa += (a0 + a1) + (a2 + a3);
+            }
+            acc += dsc * sq - dmn * sa;
+        }
+    } else
     for (uint r = lane; r < args.n_rank; r += 8) {
         if constexpr (is_same<W, qwen4_w_f16>::value) {
 #pragma clang fp reassociate(off)
@@ -292,6 +351,8 @@ QWEN4_HC_MIX_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_INSTANCE(f32, qwen4_w_f32)
 QWEN4_HC_MIX_INSTANCE(q8, qwen4_w_q8)
 QWEN4_HC_MIX_INSTANCE(bf16, qwen4_w_bf16)
+QWEN4_HC_MIX_INSTANCE(q4k, qwen4_w_q4k)
+QWEN4_HC_MIX_INSTANCE(q4k_bad, qwen4_w_q4k_bad)
 
 /* F16 gate/mix with eight terms loaded ahead per lane round. The generic,
  * prefetched and reuse kernels all pin acc += (x*w)*sigmoid(x) without FMA;
@@ -438,6 +499,22 @@ kernel void kernel_qwen4_hc_gate_mix_pair(
     const W w(w_up);
     const uint64_t row = (uint64_t)(s * E + d) * rank;
     float2 acc = 0.0f;
+    if constexpr (qwen4_w_grouped<W>::value) {
+        for (uint g = lane; g < rank / 32u; g += 8) {
+            float dsc, dmn; uint nib;
+            device const uchar4 *q4 = (device const uchar4 *)w.group(row, g, dsc, dmn, nib);
+            float2 sq = 0.0f, sa = 0.0f;
+            for (uint k = 0; k < 8u; k++) {
+                const uchar4 q = q4[k];
+                const uint r = g * 32u + k * 4u;
+                const float2 a0 = activated[r], a1 = activated[r + 1], a2 = activated[r + 2], a3 = activated[r + 3];
+                sq += (float)((q.x >> nib) & 15u) * a0 + (float)((q.y >> nib) & 15u) * a1 +
+                      (float)((q.z >> nib) & 15u) * a2 + (float)((q.w >> nib) & 15u) * a3;
+                sa += (a0 + a1) + (a2 + a3);
+            }
+            acc += dsc * sq - dmn * sa;
+        }
+    } else
     for (uint r = lane; r < rank; r += 8) {
         if constexpr (is_same<W, qwen4_w_f16>::value) {
 #pragma clang fp reassociate(off)
@@ -523,6 +600,7 @@ QWEN4_HC_MIX_PAIR_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_PAIR_INSTANCE(f32, qwen4_w_f32)
 QWEN4_HC_MIX_PAIR_INSTANCE(q8, qwen4_w_q8)
 QWEN4_HC_MIX_PAIR_INSTANCE(bf16, qwen4_w_bf16)
+QWEN4_HC_MIX_PAIR_INSTANCE(q4k, qwen4_w_q4k)
 
 struct ds4_metal_args_qwen4_hc_combine {
     uint32_t n_tokens;
