@@ -754,6 +754,7 @@ def run_hsleak(args, tmp, tag, iters, extra_env):
     r["audits"] = len(audits)
     r["max_lost"] = max((int(a[5]) for a in audits), default=None)
     r["max_standalone"] = max((int(a[6]) for a in audits), default=None)
+    r["leaked"] = bool(r["max_lost"] or r["max_standalone"])   # the leak itself, as the audit sees it (not a request that merely failed)
     r["service_failed"] = len(re.findall(r"handshake2: layer \d+ expert service failed \((?!wait)", log))
     r["refused"] = "not committed (app in background)" in log
     r["clean"] = (r["turn_errors"] == 0 and r["audits"] >= iters and r["max_lost"] == 0 and r["max_standalone"] == 0
@@ -785,6 +786,7 @@ def run_loadfail(args, tmp, tag, extra_env, fail_at="5,60,200,400"):
     r["forced"] = log.count("DS4_TEST_QWEN_IOS_LOAD_FAIL_AT")
     r["max_lost"] = max((int(a[5]) for a in audits), default=None)
     r["max_standalone"] = max((int(a[6]) for a in audits), default=None)
+    r["leaked"] = bool(r["max_lost"] or r["max_standalone"])   # the leak itself, as the audit sees it (not a request that merely failed)
     r["service_failed"] = len(re.findall(r"handshake2: layer \d+ expert service failed \((?!wait)", log))
     r["bad_turns"] = sum(1 for st, fin, f in r["turns"] if not f and (st != 200 or fin not in ("stop", "length")))
     r["clean"] = r["forced"] >= 2 and r["max_lost"] == 0 and r["max_standalone"] == 0 and r["bad_turns"] == 0
@@ -919,9 +921,10 @@ def main():
         # scenario must really have hit a refused flush (else it tests nothing)
         # (the background scenario's known-bad is reported, not required: whether
         # the refused flush lands inside a layer's load is timing; the
-        # deterministic load-failure scenario carries the leak's known-bad)
+        # deterministic load-failure scenario carries the leak's known-bad, and
+        # only slots the audit reports lost / standalone catch it: failed turns do not)
         ok = (good["clean"] and good["refused"] and good["bg_stops"] >= a.hsleak_iters // 2
-              and lf["clean"] and not lfb["clean"] and lfb["forced"] >= 2
+              and lf["clean"] and lfb["leaked"] and lfb["forced"] >= 2
               and rec["recovered"] and not sticky["recovered"] and sticky["forced"])
         summary["pass"] = ok
         print(json.dumps(summary, indent=1))
