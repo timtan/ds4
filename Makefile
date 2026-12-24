@@ -1024,6 +1024,9 @@ tests/test_qwen4_kernels.o: tests/test_qwen4_kernels.c ds4_gpu.h ds4.h ds4_iq_gr
 $(QWEN4_KERNEL_TEST): tests/test_qwen4_kernels.o ds4_metal.o ds4_image.o
 	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
 
+tests/bench_qwen4_kbench: tests/bench_qwen4_kbench.c ds4_gpu.h ds4_metal.o ds4_image.o
+	$(CC) $(CFLAGS) -I. -o $@ tests/bench_qwen4_kbench.c ds4_metal.o ds4_image.o $(METAL_LDLIBS)
+
 endif
 
 tests/test_qwen4_vision.o: tests/test_qwen4_vision.c ds4.h
