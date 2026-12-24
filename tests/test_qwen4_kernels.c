@@ -202,7 +202,10 @@ static uint64_t arena_q4_K(arena_t *a, uint64_t rows, uint64_t cols, double **sh
         for (uint64_t b = 0; b < blocks; b++) {
             uint8_t *blk = w + (r * blocks + b) * 144u;
             /* per-group scale/min in 6 bits, block d/dmin as f16 */
-            const float d = scale / 63.0f / 15.0f, dmin = d;
+            /* d and dmin differ, and both change per block: a reader that swaps
+             * them or takes a neighbour block's pair must miss the reference */
+            const float base = scale / 63.0f / 15.0f;
+            const float d = base * (0.75f + 0.25f * frand()), dmin = base * (0.35f + 0.10f * frand());
             const uint16_t dh = f32_to_f16(d), mh = f32_to_f16(dmin);
             const float dq = f16_to_f32(dh), mq = f16_to_f32(mh);
             memcpy(blk, &dh, 2);
@@ -741,9 +744,22 @@ static void test_hc_up_dense(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, 
     double *g_up;
     const uint64_t up_off = type == 2u ? arena_q4_0(a, dim, rank, &g_up, 0.2f) : arena_q4_K(a, dim, rank, &g_up, 0.2f);
     if (type == 12u && getenv("DS4_TEST_QWEN4_HC_Q4K_CORRUPT")) {
-        /* row 5, first block: flip the 2 high bits of group 4's 6-bit scale (packed in scales[0]) */
-        uint8_t *blk = a->base + up_off + ((uint64_t)5 * (rank / 256u)) * 144u;
-        blk[4] ^= 0xC0u;
+        /* =swap: d <-> dmin in every block; =block: every block gets its neighbour's d / dmin;
+         * else row 5, first block: flip the 2 high bits of group 4's 6-bit scale (packed in scales[0]) */
+        const char *how = getenv("DS4_TEST_QWEN4_HC_Q4K_CORRUPT");
+        const uint64_t nb = (uint64_t)dim * (rank / 256u);
+        uint8_t *w0 = a->base + up_off, first[4];
+        memcpy(first, w0, 4);
+        if (!strcmp(how, "swap")) {
+            for (uint64_t i = 0; i < nb; i++) {
+                uint8_t t[2];
+                memcpy(t, w0 + i * 144u, 2); memcpy(w0 + i * 144u, w0 + i * 144u + 2, 2); memcpy(w0 + i * 144u + 2, t, 2);
+            }
+        } else if (!strcmp(how, "block")) {
+            for (uint64_t i = 0; i < nb; i++) memcpy(w0 + i * 144u, i + 1 < nb ? w0 + (i + 1) * 144u : first, 4);
+        } else {
+            w0[(uint64_t)5 * (rank / 256u) * 144u + 4] ^= 0xC0u;
+        }
     }
     float *xn = rand_vec((uint64_t)T * dim, 1.0f);
     float *lo = rand_vec((uint64_t)T * rank, 4.0f);

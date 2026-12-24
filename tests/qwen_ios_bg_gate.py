@@ -884,7 +884,8 @@ def main():
         bad = run_helperready(a, tmp, "hr-bad", 2, {"DS4_QWEN_IOS_CAP_WAIT_READY": "1"})
         badp = run_helperready(a, tmp, "hr-pending-bad", 2, {"DS4_QWEN_IOS_TEST_CAP_AT_HELPER_BEGIN": "2000",
                                                              "DS4_QWEN_IOS_CAP_WAIT_READY": "1"})
-        ok = (all(r["helper"] and r["same"] for r in good)
+        # no app cap: the helper's own cap must be lifted again (applied = none, not cap[1])
+        ok = (all(r["helper"] and r["same"] and r["end_applied"] in (0, 0xFFFFFFFF) for r in good)
               # the app's 2000 applied first, the helper stacks on it, and it is restored after
               and all(r["helper"] and r["same"] and r["cap"][0] == 2000 and r["end_applied"] == 2000 for r in pend)
               and all(not r["helper"] and r["why"] == "cap not applied" for r in bad)
