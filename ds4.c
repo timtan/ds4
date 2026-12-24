@@ -60980,8 +60980,8 @@ typedef struct ds4_qwen4_gpu_graph {
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_F32 ||
                  t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_Q4_0 ||
-                 (t->type == DS4_TENSOR_Q4_K && (t->dim[0] % 256u) == 0));   /* qwen_ios patch (C5) */
-    /* TODO(qwen-ios-q56k): Q5_K / Q6_K with dim[0] % 256 == 0, once their dense kernels land. */
+                 ((t->type == DS4_TENSOR_Q4_K || t->type == DS4_TENSOR_Q5_K || t->type == DS4_TENSOR_Q6_K) &&
+                  (t->dim[0] % 256u) == 0));   /* qwen_ios patch (C5); Q5_K/Q6_K: qwen_ios q56k */
 }
 
 /* qwen_ios R9: HC up projection (low rank -> hc*E gate rows) by weight type.
@@ -60995,7 +60995,7 @@ static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
  *          projection (Q4_K: patch C5's classic/pair2 matvec on Metal,
  *          matvec_dispatch on CUDA).  This is the route the non-Q8_0 prefill
  *          already took, so it adds no new kernel.
- * Adding a dense type (Q5_K/Q6_K): its dequantize + dense matvec/mm kernel
+ * Adding a dense type (as Q5_K/Q6_K did): its dequantize + dense matvec/mm kernel
  * instantiations in each backend (Metal: the name tables of
  * ds4_gpu_matmul_quant_impl_tensor; CUDA: matvec_dispatch / dense_mm), the
  * case in qwen4_gemv_rows, and the type in qwen4_graph_dense_ok -- which is
@@ -61049,7 +61049,7 @@ static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
 static bool qwen4_graph_weights_supported(const ds4_weights *w) {
     if (!qwen4_graph_dense_ok(w->token_embd) || !qwen4_graph_dense_ok(w->output) ||
         !qwen4_graph_dense_ok(w->output_hc_down) || !qwen4_graph_dense_ok(w->output_hc_up)) {
-        fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/Q4_K/F16/BF16/F32 dense weights\n");
+        fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/F16/BF16/F32 dense weights\n");
         return false;
     }
     if (!w->ple_embd || !qwen4_ngram_type_ok(w->ple_embd->type, w->ple_embd->dim[0])) {
@@ -61658,6 +61658,8 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
     case DS4_TENSOR_F16:  rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_F32:  rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_Q4_0:
+    case DS4_TENSOR_Q5_K:   /* qwen_ios q56k */
+    case DS4_TENSOR_Q6_K:
     case DS4_TENSOR_Q4_K: rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset, w->type, in_dim, out_dim, x, n_tok); break;
     case DS4_TENSOR_BF16: {
         ds4_gpu_tensor *outs[1] = { out };
@@ -72489,6 +72491,54 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
                 const uint8_t *qs = p + 16 + (g >> 1) * 32u;
                 const uint32_t shift = (g & 1u) * 4u;
                 for (uint32_t j = 0; j < 32u; j++) out[b * 256u + g * 32u + j] = ds * (float)((qs[j] >> shift) & 0xFu) - dm;
+            }
+        }
+        break;
+    }
+    case DS4_TENSOR_Q5_K: {
+        /* qwen_ios q56k: the element values of ds4_vec_dot_q5_K_f32 */
+        const uint64_t blocks = n / 256u;
+        const block_q5_K *x = (const block_q5_K *)tensor_data(m, t) + row * blocks;
+        for (uint64_t b = 0; b < blocks; b++) {
+            const float d = f16_to_f32(x[b].d), dmin = f16_to_f32(x[b].dmin);
+            for (int group = 0; group < QK_K / 32; group++) {
+                uint8_t sc_val, m_val;
+                q4_k_get_scale_min(group, x[b].scales, &sc_val, &m_val);
+                const int ql_base = (group >> 1) * 32, shift = (group & 1) * 4;
+                const uint8_t hmask = (uint8_t)(1u << group);
+                const float scale = d * (float)sc_val, minv = dmin * (float)m_val;
+                for (int l = 0; l < 32; l++) {
+                    const int q = ((x[b].qs[ql_base + l] >> shift) & 0x0F) + ((x[b].qh[l] & hmask) ? 16 : 0);
+                    out[b * 256u + (uint64_t)group * 32u + l] = scale * (float)q - minv;
+                }
+            }
+        }
+        break;
+    }
+    case DS4_TENSOR_Q6_K: {
+        /* qwen_ios q56k: the element values of ds4_vec_dot_q6_K_f32 */
+        const uint64_t blocks = n / 256u;
+        const block_q6_K *x = (const block_q6_K *)tensor_data(m, t) + row * blocks;
+        for (uint64_t b = 0; b < blocks; b++) {
+            const float d = f16_to_f32(x[b].d);
+            const uint8_t *ql = x[b].ql, *qh = x[b].qh;
+            const int8_t *scales = x[b].scales;
+            for (int n128 = 0; n128 < QK_K; n128 += 128) {
+                for (int l = 0; l < 32; l++) {
+                    const int is = l / 16;
+                    const int q1 = ((int)(ql[l + 0]  & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    const int q2 = ((int)(ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    const int q3 = ((int)(ql[l + 0]  >> 4)    | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    const int q4 = ((int)(ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    float *o = out + b * 256u + (uint64_t)n128;
+                    o[l + 0]  = d * (float)scales[is + 0] * (float)q1;
+                    o[l + 32] = d * (float)scales[is + 2] * (float)q2;
+                    o[l + 64] = d * (float)scales[is + 4] * (float)q3;
+                    o[l + 96] = d * (float)scales[is + 6] * (float)q4;
+                }
+                ql += 64;
+                qh += 32;
+                scales += 8;
             }
         }
         break;

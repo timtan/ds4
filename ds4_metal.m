@@ -21720,6 +21720,15 @@ int ds4_gpu_matmul_q8_0_decode_mpp_model_view_tensor(
                                              x, n_tok, true, false, false, 0, NULL);
 }
 
+/* qwen_ios q56k: dense Q5_K (176-byte) / Q6_K (210-byte) super-block rows.
+ * Kept out of ds4_gpu_quant_row_bytes, which the DeepSeek/GLM paths share. */
+static int ds4_gpu_q56k_row_bytes(uint32_t weight_type, uint64_t in_dim, uint64_t *row_bytes_out) {
+    if (in_dim == 0 || (in_dim % 256u) != 0) return 0;
+    if (weight_type == DS4_METAL_TENSOR_Q5_K) { *row_bytes_out = (in_dim / 256u) * 176u; return 1; }
+    if (weight_type == DS4_METAL_TENSOR_Q6_K) { *row_bytes_out = (in_dim / 256u) * 210u; return 1; }
+    return 0;
+}
+
 static const char *ds4_gpu_q4_mv_ext_name(uint32_t weight_type, int16_t r1ptg) {
     const char *prefix = NULL;
     if (weight_type == DS4_METAL_TENSOR_Q4_K) {
@@ -21750,6 +21759,8 @@ static const char *ds4_gpu_q4_mm_name(uint32_t weight_type) {
     switch (weight_type) {
     case DS4_METAL_TENSOR_Q4_0: return "kernel_mul_mm_q4_0_f32";
     case DS4_METAL_TENSOR_Q4_K: return "kernel_mul_mm_q4_K_f32";
+    case DS4_METAL_TENSOR_Q5_K: return "kernel_mul_mm_q5_K_f32";   /* qwen_ios q56k */
+    case DS4_METAL_TENSOR_Q6_K: return "kernel_mul_mm_q6_K_f32";
     default: return NULL;
     }
 }
@@ -21764,6 +21775,16 @@ static const char *ds4_gpu_q4_nax_name(uint32_t weight_type, uint64_t tile_n) {
         return tile_n == 128u ? "kernel_mul_mm_q4_K_f32_nax_direct_rhs_n128" :
                tile_n == 64u  ? "kernel_mul_mm_q4_K_f32_nax_direct_rhs_n64" :
                                  "kernel_mul_mm_q4_K_f32_nax_direct_rhs";
+    }
+    if (weight_type == DS4_METAL_TENSOR_Q5_K) {   /* qwen_ios q56k */
+        return tile_n == 128u ? "kernel_mul_mm_q5_K_f32_nax_direct_rhs_n128" :
+               tile_n == 64u  ? "kernel_mul_mm_q5_K_f32_nax_direct_rhs_n64" :
+                                 "kernel_mul_mm_q5_K_f32_nax_direct_rhs";
+    }
+    if (weight_type == DS4_METAL_TENSOR_Q6_K) {
+        return tile_n == 128u ? "kernel_mul_mm_q6_K_f32_nax_direct_rhs_n128" :
+               tile_n == 64u  ? "kernel_mul_mm_q6_K_f32_nax_direct_rhs_n64" :
+                                 "kernel_mul_mm_q6_K_f32_nax_direct_rhs";
     }
     return NULL;
 }
@@ -21798,7 +21819,8 @@ static int ds4_gpu_matmul_quant_impl_tensor(
     }
 
     uint64_t row_bytes = 0;
-    if (!ds4_gpu_quant_row_bytes(weight_type, (uint32_t)in_dim, &row_bytes)) {
+    if (!ds4_gpu_q56k_row_bytes(weight_type, in_dim, &row_bytes) &&
+        !ds4_gpu_quant_row_bytes(weight_type, (uint32_t)in_dim, &row_bytes)) {
         fprintf(stderr, "ds4: Metal quant matmul received unsupported type/dim (%u, in=%llu)\n",
                 weight_type,
                 (unsigned long long)in_dim);
@@ -21912,6 +21934,64 @@ static int ds4_gpu_matmul_quant_impl_tensor(
 
                 if (!ds4_gpu_finish_command_buffer(cb, owned, "Q4_K classic mul_mv")) return 0;
                 return 1;
+            }
+        }
+
+        /* qwen_ios q56k: Q5_K / Q6_K rows 1..8 (metal/dense.metal
+         * kernel_mul_mv_q{5,6}_K_dense_multi_f32): NT = n_tok rows per
+         * simdgroup for 1..4, two groups of four for 5..8; each weight block
+         * is read once per NT rows.  Rows are independent of NT. */
+        if ((weight_type == DS4_METAL_TENSOR_Q5_K || weight_type == DS4_METAL_TENSOR_Q6_K) &&
+            n_tok <= 8u && (in_dim % 256u) == 0 && (out_dim % 4u) == 0) {
+            const int16_t nsg = 2;
+            const uint32_t nt = n_tok <= 4u ? (uint32_t)n_tok : 4u;
+            static int q56_bad = -1;   /* test-only known-bad: wrong scale unpack, one row per simdgroup */
+            if (q56_bad < 0) { const char *e = getenv("DS4_TEST_QWEN4_Q56K_BAD_UNPACK"); q56_bad = e && e[0] == '1'; }
+            const bool q5 = weight_type == DS4_METAL_TENSOR_Q5_K;
+            static const char *const names[2][5] = {
+                { "kernel_mul_mv_q6_K_dense_bad_f32", "kernel_mul_mv_q6_K_dense_t1_f32", "kernel_mul_mv_q6_K_dense_t2_f32",
+                  "kernel_mul_mv_q6_K_dense_t3_f32", "kernel_mul_mv_q6_K_dense_t4_f32" },
+                { "kernel_mul_mv_q5_K_dense_bad_f32", "kernel_mul_mv_q5_K_dense_t1_f32", "kernel_mul_mv_q5_K_dense_t2_f32",
+                  "kernel_mul_mv_q5_K_dense_t3_f32", "kernel_mul_mv_q5_K_dense_t4_f32" },
+            };
+            const uint32_t grid_nt = q56_bad ? 1u : nt;
+            id<MTLComputePipelineState> pipeline =
+                ds4_gpu_get_mul_mv_ext_pipeline(names[q5][q56_bad ? 0 : nt], nsg, 8);
+            if (pipeline) {
+                ds4_gpu_q8_0_matvec_args args = {
+                    .ne00 = (int32_t)in_dim,
+                    .ne01 = (int32_t)out_dim,
+                    .ne02 = 1,
+                    .nb00 = 1,
+                    .nb01 = row_bytes,
+                    .nb02 = row_bytes * out_dim,
+                    .nb03 = row_bytes * out_dim,
+                    .ne10 = (int32_t)in_dim,
+                    .ne11 = (int32_t)n_tok,
+                    .ne12 = 1,
+                    .nb10 = sizeof(float),
+                    .nb11 = in_dim * sizeof(float),
+                    .nb12 = in_dim * n_tok * sizeof(float),
+                    .nb13 = in_dim * n_tok * sizeof(float),
+                    .ne0 = (int32_t)out_dim,
+                    .ne1 = (int32_t)n_tok,
+                    .nr0 = 2,
+                    .r2 = 1,
+                    .r3 = 1,
+                };
+                const uint64_t rows_ptg = (uint64_t)nsg * 2u;
+                id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:pipeline];
+                [enc setBytes:&args length:sizeof(args) atIndex:0];
+                [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+                [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+                [enc setThreadgroupMemoryLength:32 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(out_dim / rows_ptg),
+                                                      ((NSUInteger)n_tok + grid_nt - 1u) / grid_nt, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return ds4_gpu_finish_command_buffer(cb, owned, "Q5_K/Q6_K dense mul_mv") ? 1 : 0;
             }
         }
 
@@ -52623,6 +52703,8 @@ static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
     switch (weight_type) {
     case 8u:  return (in_dim / 32u) * 34u;   /* q8_0 */
     case 12u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 144u;   /* q4_K */
+    case 13u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 176u;   /* q5_K (qwen_ios q56k: dense rows only) */
+    case 14u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 210u;   /* q6_K (qwen_ios q56k: dense rows only) */
     case 10u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 84u;    /* q2_K */
     case 16u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 66u;    /* iq2_xxs */
     case 17u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 74u;    /* iq2_xs */
@@ -58240,7 +58322,7 @@ static const char *qwen4_kbench_type_name(uint32_t t) {
     switch (t) {
     case 8u: return "q8_0"; case 10u: return "q2_k"; case 12u: return "q4_k"; case 16u: return "iq2_xxs";
     case 17u: return "iq2_xs"; case 18u: return "iq3_xxs"; case 21u: return "iq3_s"; case 22u: return "iq2_s";
-    case 39u: return "mxfp4"; default: return "?";
+    case 39u: return "mxfp4"; case 13u: return "q5_k"; case 14u: return "q6_k"; default: return "?";
     }
 }
 
@@ -58413,7 +58495,7 @@ int ds4_gpu_qwen4_kernel_bench(void) {
     munmap(arena, arena_size);
     /* Dense decode matvecs whose type differs between the qwen_ios files:
      * the output head (2048 -> 248320) and ssm_out (4096 -> 2048, 32 copies
-     * rotated so they come from DRAM), Q8_0 vs Q4_K, through the same entry
+     * rotated so they come from DRAM), Q8_0 / Q4_K / Q5_K / Q6_K, through the same entry
      * points qwen4_gemv_rows uses.  DS4_QWEN4_KBENCH_DENSE=0 skips (~0.6 GiB transient). */
     const char *dense_env = getenv("DS4_QWEN4_KBENCH_DENSE");
     if (ok && !(dense_env && dense_env[0] == '0')) {
@@ -58436,10 +58518,11 @@ int ds4_gpu_qwen4_kernel_bench(void) {
             ok = dx && dout && ds4_gpu_tensor_write(dx, 0, xv, sizeof(xv)) && ds4_gpu_set_model_map(darena, dsize);
         }
         g_qwen4_kbench_on = true;
-        const uint32_t dtypes[2] = {8u, 12u};
+        /* qwen_ios q56k: + Q5_K / Q6_K (UD's output / ssm_out types) */
+        const uint32_t dtypes[4] = {8u, 12u, 13u, 14u};
         for (uint32_t pass = 0; darena && ok && pass < passes; pass++)
         for (uint32_t shape = 0; ok && shape < 2u; shape++)
-        for (uint32_t di = 0; ok && di < 2u; di++)
+        for (uint32_t di = 0; ok && di < 4u; di++)
         for (uint32_t T = 1; ok && T <= TMAX; T++) {
             const uint32_t type = dtypes[di];
             const uint64_t in = shape == 0 ? 2048u : 4096u, out = shape == 0 ? V : 2048u;
