@@ -3638,6 +3638,11 @@ kernel void kernel_mul_mv_q4_K_dense_multi_f32(
 template [[host_name("kernel_mul_mv_q4_K_dense_pair2_f32")]]
 kernel void kernel_mul_mv_q4_K_dense_multi_f32<2, 2, 0>(constant ds4_metal_args_mul_mv &, device const char *, device const char *,
         device char *, threadgroup char *, uint3, ushort, ushort);
+// qwen_ios phase 1b: the same form for a 3-row verify (MTP depth 3), each
+// weight block read once for the three rows; DS4_QWEN4_Q4_TRIPLE=1, default off.
+template [[host_name("kernel_mul_mv_q4_K_dense_triple_f32")]]
+kernel void kernel_mul_mv_q4_K_dense_multi_f32<2, 3, 0>(constant ds4_metal_args_mul_mv &, device const char *, device const char *,
+        device char *, threadgroup char *, uint3, ushort, ushort);
 template [[host_name("kernel_mul_mv_q4_K_dense_badunpack_f32")]]
 kernel void kernel_mul_mv_q4_K_dense_multi_f32<2, 1, 0, 1>(constant ds4_metal_args_mul_mv &, device const char *, device const char *,
         device char *, threadgroup char *, uint3, ushort, ushort);
