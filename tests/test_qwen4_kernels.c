@@ -2177,9 +2177,39 @@ static const struct {
      * index, the first 7 sign bits and the 4-bit scale of sub-block 0 */
     {"iq3_xxs-d", 18, 1, 0x04}, {"iq3_xxs-grid", 18, 2, 0xff},
     {"iq3_xxs-sign", 18, 66, 0x7f}, {"iq3_xxs-scale", 18, 69, 0xf0},
+    /* qwen_ios CUDA IQ2 (V): the remaining IQ2_XS / IQ2_S fields — f16 d
+     * exponent LSB, the 4-bit scale of sub-block 0 (IQ2_XS scales at 66,
+     * IQ2_S at 74) and an IQ2_S grid index (low 8 bits of qs[0]) */
+    {"iq2_xs-d", 17, 1, 0x04}, {"iq2_xs-scale", 17, 66, 0x0f},
+    {"iq2_s-d", 22, 1, 0x04}, {"iq2_s-grid", 22, 2, 0xff}, {"iq2_s-scale", 22, 74, 0x0f},
 };
 static int iq_fault = -1;
 static unsigned iq_role;
+/* qwen_ios CUDA IQ2 (V): <suite>_CORRUPT_SPAN=expert applies the fault to
+ * every block of expert 0 in that role (a decoder that misreads a field
+ * misreads it everywhere), not only to its first block; _CORRUPT_PART=decode|mm
+ * keeps only that path's checks, so the decode rows alone or the prefill tiles
+ * alone must catch the fault.  Tried on Metal first (2026-12-24, MacBook):
+ * one byte is caught everywhere, but in the tiles the weakest margin is 1.8x
+ * the 3e-3 tolerance (iq2_s-grid:up, T=100); the whole expert gives >= 33x.
+ * So the gates run decode with one byte and the tiles with span=expert. */
+static int iq_fault_expert;
+static int iq_part;   /* 0 all checks, 1 decode rows only, 2 prefill tiles only */
+
+static unsigned iq_block_bytes(uint32_t type) {
+    return type == 17u ? 74u : type == 22u ? 82u : type == 21u ? 110u : type == 18u ? 98u : 0u;
+}
+
+/* Reads <prefix>_CORRUPT_PART and _SPAN; returns 0 on a bad value. */
+static int iq_fault_options(const char *prefix) {
+    char k1[64], k2[64];
+    snprintf(k1, sizeof(k1), "%s_CORRUPT_PART", prefix);
+    snprintf(k2, sizeof(k2), "%s_CORRUPT_SPAN", prefix);
+    const char *part = getenv(k1), *span = getenv(k2);
+    iq_part = !part ? 0 : !strcmp(part, "decode") ? 1 : !strcmp(part, "mm") ? 2 : -1;
+    iq_fault_expert = span && !strcmp(span, "expert");
+    return iq_part >= 0 && (!span || iq_fault_expert || !strcmp(span, "block"));
+}
 static uint32_t test_shared_type = 8u;   /* Q8_0 unless a suite sets another shared-expert format */
 
 static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F,
@@ -2197,7 +2227,12 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
         down_off = arena_tier(a, dtype, (uint64_t)NE * E, DF, &down_w);
         if (iq_fault >= 0) {
             const uint64_t offsets[] = {gate_off, up_off, down_off};
-            a->base[offsets[iq_role] + iq_faults[iq_fault].offset] ^= iq_faults[iq_fault].mask;
+            const unsigned bb = iq_block_bytes(iq_faults[iq_fault].type);
+            /* expert 0 of the role: gate/up F rows of E, down E rows of DF */
+            const uint64_t nblk = !iq_fault_expert ? 1u :
+                iq_role == 2u ? (uint64_t)E * (DF / 256u) : (uint64_t)F * (E / 256u);
+            for (uint64_t b = 0; b < nblk; b++)
+                a->base[offsets[iq_role] + b * bb + iq_faults[iq_fault].offset] ^= iq_faults[iq_fault].mask;
         }
         if (test_shared_type != 8u) {
             /* qwen_ios CUDA parity: the shared expert in another format (the
@@ -2359,16 +2394,20 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     const char *dname = dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : dtype == 18u ? "iq3_xxs" :
                         dtype == 17u ? "iq2_xs" : dtype == 22u ? "iq2_s" : dtype == 21u ? "iq3_s" :
                         dtype == 16u ? "iq2_xxs" : q8 ? "q8_0" : "f32";
+    if (iq_part != 2) {   /* qwen_ios CUDA IQ2 (V): PART=mm skips the decode-row checks */
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: reduce+combine", dname, E, F, slots, T);
     check_tensor(name, gR, R_ref, (uint64_t)T * 4 * E, 2e-5);
+    }
     ds4_gpu_tensor_free(ginj); ds4_gpu_tensor_free(gR); free(R_ref); free(injv); free(R0);
+    if (iq_part != 2) {
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: mid (+shared)", tier_name, E, F, slots, T);
     check_tensor(name, gmid, mid, (uint64_t)T * n_out * F, 2e-5);
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: down (+shared)", dname, E, F, slots, T);
     check_tensor(name, gpart, part, (uint64_t)T * n_out * E, 2e-5);
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: out", dname, E, F, slots, T);
     check_tensor(name, gout, out, (uint64_t)T * E, 2e-5);
-    if (q8 && (E % 64) == 0 && (F % 64) == 0) {
+    }
+    if (iq_part != 1 && q8 && (E % 64) == 0 && (F % 64) == 0) {   /* PART=decode skips the tiles */
         /* prefill path: lists + tiled GEMMs over routed slots only (f16 tiles) */
         ds4_gpu_tensor *glists = ds4_gpu_tensor_alloc((uint64_t)NE * T * 4);
         ds4_gpu_tensor *gcounts = ds4_gpu_tensor_alloc((uint64_t)NE * 4);
@@ -2535,26 +2574,70 @@ static void iq2x_shape(arena_t *a, uint32_t NE, uint32_t T, uint32_t wtype, uint
  * gate/up + IQ2_S down. */
 static const uint32_t iq2x_products[][2] = {{16u, 17u}, {22u, 18u}, {17u, 22u}};
 
-/* STUB (K0): a first shape list that touches every dispatch family the K0
- * commit reaches.  Agent V supplies the final list (plan 3b G1b) and the
- * fault table (G1c) and replaces this. */
+/* qwen_ios CUDA IQ2 (V): the G1b shape list (plan 3b, review 3 and 6).
+ * - The three product pairings, plus 17/17 and 22/22 (the IQ_S_ONLY pairs).
+ * - T: moe_mv (<= 8 = mm_min), the 2 / 4 / 8 row variants, the tile edges
+ *   16/17, 32/33, 64/65, 100, 600, the 35B Q4_K 32 -> 64 token switch at
+ *   1535/1536 and the half-tile 32 -> 64 switch at 2047/2048.
+ * - NE 16 and the product 256 experts x 8 slots.
+ * - Shared expert Q8_0 (all of the above) and Q4_K (the MTP layer's).
+ * - Three prefill families, each with its own round and count check: the
+ *   default (half tiles once K2 lets 17/22 in, matrix_reg until then), EXACT
+ *   (matrix_reg) and NO_TF32 (matrix).  iq2x_shape asserts the family and the
+ *   six checks per shape; this suite asserts the totals. */
 static void test_iq2x_suite(arena_t *a) {
     iq2x_check_families();
+    const unsigned long long c0 = checks_passed;
     test_iq2x_grids();
-    const uint32_t Ts[] = {1u, 3u, 8u, 9u, 100u, 2048u};
-    for (unsigned p = 0; p < 3; p++)
-        for (unsigned i = 0; i < sizeof(Ts)/sizeof(Ts[0]); i++)
-            iq2x_shape(a, 16, Ts[i], iq2x_products[p][0], iq2x_products[p][1], IQ2X_DEFAULT);
+    if (checks_passed - c0 != 2) { fputs("G1a: grid checks did not run\n", stderr); exit(1); }
+    static const uint32_t Ts[] = {1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 100, 600, 1535, 1536, 2047, 2048};
+    static const uint32_t Tn[] = {1, 9, 65, 600, 1536, 2048};      /* NE=256 x 8 slots */
+    static const uint32_t Tm[] = {1, 9, 33, 100, 2047, 2048};      /* EXACT / NO_TF32 rounds */
+    static const uint32_t Tsh[] = {1, 3, 9, 100, 2048};            /* Q4_K shared expert */
+    static const uint32_t Tself[] = {1, 3, 37, 100};               /* 17/17 and 22/22 */
+    const int quick = getenv("DS4_TEST_QWEN4_IQ2X_QUICK") != NULL;   /* known-bad grid runs: first/last T only */
+#define IQ2X_N(x) (sizeof(x) / sizeof((x)[0]))
+#define IQ2X_SKIP(i, n) (quick && (i) && (i) + 1 < (n))
+    unsigned long long shapes = 0;
+    const unsigned long long c1 = checks_passed;
     for (unsigned p = 0; p < 3; p++) {
-        iq2x_shape(a, 16, 100u, iq2x_products[p][0], iq2x_products[p][1], IQ2X_EXACT);
-        iq2x_shape(a, 16, 100u, iq2x_products[p][0], iq2x_products[p][1], IQ2X_NO_TF32);
+        for (unsigned i = 0; i < IQ2X_N(Ts); i++) {
+            if (IQ2X_SKIP(i, IQ2X_N(Ts))) continue;
+            iq2x_shape(a, 16, Ts[i], iq2x_products[p][0], iq2x_products[p][1], IQ2X_DEFAULT); shapes++;
+        }
+        for (unsigned i = 0; i < IQ2X_N(Tn); i++) {
+            if (IQ2X_SKIP(i, IQ2X_N(Tn))) continue;
+            iq2x_shape(a, 256, Tn[i], iq2x_products[p][0], iq2x_products[p][1], IQ2X_DEFAULT); shapes++;
+        }
+        for (unsigned m = IQ2X_EXACT; m <= IQ2X_NO_TF32; m++)
+            for (unsigned i = 0; i < IQ2X_N(Tm); i++) {
+                if (IQ2X_SKIP(i, IQ2X_N(Tm))) continue;
+                iq2x_shape(a, 16, Tm[i], iq2x_products[p][0], iq2x_products[p][1], m); shapes++;
+            }
+        test_shared_type = 12u;   /* the MTP layer's Q4_K shared expert */
+        for (unsigned i = 0; i < IQ2X_N(Tsh); i++) {
+            if (IQ2X_SKIP(i, IQ2X_N(Tsh))) continue;
+            iq2x_shape(a, 16, Tsh[i], iq2x_products[p][0], iq2x_products[p][1], IQ2X_DEFAULT); shapes++;
+        }
+        test_shared_type = 8u;
     }
-    iq2x_shape(a, 16, 37u, 17u, 17u, IQ2X_DEFAULT);
-    iq2x_shape(a, 16, 37u, 22u, 22u, IQ2X_DEFAULT);
-    iq2x_shape(a, 256, 9u, 17u, 22u, IQ2X_DEFAULT);   /* the product expert count */
-    test_shared_type = 12u;   /* the MTP layer's Q4_K shared expert */
-    iq2x_shape(a, 16, 9u, 22u, 18u, IQ2X_DEFAULT);
-    test_shared_type = 8u;
+    for (unsigned t = 0; t < 2; t++)
+        for (unsigned i = 0; i < IQ2X_N(Tself); i++) {
+            if (IQ2X_SKIP(i, IQ2X_N(Tself))) continue;
+            const uint32_t ty = t ? 22u : 17u;
+            iq2x_shape(a, 16, Tself[i], ty, ty, IQ2X_DEFAULT); shapes++;
+        }
+    const unsigned long long want = quick ? 3 * (2 + 2 + 2 * 2 + 2) + 2 * 2 :
+        3 * (IQ2X_N(Ts) + IQ2X_N(Tn) + 2 * IQ2X_N(Tm) + IQ2X_N(Tsh)) + 2 * IQ2X_N(Tself);
+#undef IQ2X_SKIP
+#undef IQ2X_N
+    if (shapes != want || checks_passed - c1 != 6 * want) {
+        fprintf(stderr, "IQ2X_ONLY: %llu shapes / %llu checks ran, expected %llu / %llu\n",
+                shapes, checks_passed - c1, want, 6 * want);
+        exit(1);
+    }
+    printf("IQ2X_ONLY: %llu shapes, %llu parity checks, 2 grid checks (%s)\n", shapes, checks_passed - c1,
+           quick ? "quick" : "full");
 }
 #endif
 
@@ -5490,6 +5573,7 @@ int main(void) {
         if (bad) {
             const char *te = getenv("DS4_TEST_QWEN4_IQ2X_CORRUPT_T");
             const uint32_t T = te ? (uint32_t)atoi(te) : 3u;
+            if (!T || !iq_fault_options("DS4_TEST_QWEN4_IQ2X")) { fputs("bad IQ2X corruption T / PART / SPAN\n", stderr); return 2; }
             const char *roles[] = {"gate", "up", "down"};
             for (unsigned f = 0; f < sizeof(iq_faults)/sizeof(iq_faults[0]); f++) {
                 if (iq_faults[f].type != 17u && iq_faults[f].type != 22u) continue;
@@ -5499,8 +5583,10 @@ int main(void) {
                     if (strcmp(name, bad)) continue;
                     iq_fault = (int)f;
                     iq_role = r;
+                    const unsigned long long before = checks_passed;
                     test_moe_types(&arena, 16, 8, 2048, 512, T, iq_faults[f].type, iq_faults[f].type);
-                    fprintf(stderr, "corruption %s at T=%u escaped parity checks\n", bad, T);
+                    fprintf(stderr, "corruption %s at T=%u part=%d span=%s escaped parity checks (%llu checks ran)\n",
+                            bad, T, iq_part, iq_fault_expert ? "expert" : "block", checks_passed - before);
                     return 2;
                 }
             }
@@ -5522,6 +5608,10 @@ int main(void) {
         const char *bad = getenv("DS4_TEST_QWEN4_IQ_S_CORRUPT");
         if (bad) {
             if (!strcmp(bad, "1")) bad = "iq2_xs-sign:down";
+            /* qwen_ios CUDA IQ2 (V): T, path and span, as for IQ2X_CORRUPT (tried on Metal first) */
+            const char *te = getenv("DS4_TEST_QWEN4_IQ_S_CORRUPT_T");
+            const uint32_t T = te ? (uint32_t)atoi(te) : 3u;
+            if (!T || !iq_fault_options("DS4_TEST_QWEN4_IQ_S")) { fputs("bad IQ_S corruption T / PART / SPAN\n", stderr); return 2; }
             const char *roles[] = {"gate", "up", "down"};
             for (unsigned f = 0; f < sizeof(iq_faults)/sizeof(iq_faults[0]); f++) {
                 for (unsigned r = 0; r < 3; r++) {
@@ -5531,8 +5621,9 @@ int main(void) {
                     iq_fault = (int)f;
                     iq_role = r;
                     const uint32_t type = iq_faults[f].type;
-                    test_moe_types(&arena, 8, 8, 2048, 512, 3, type, type);
-                    fprintf(stderr, "corruption %s escaped parity checks\n", bad);
+                    test_moe_types(&arena, 8, 8, 2048, 512, T, type, type);
+                    fprintf(stderr, "corruption %s at T=%u part=%d span=%s escaped parity checks\n", bad, T, iq_part,
+                            iq_fault_expert ? "expert" : "block");
                     return 2;
                 }
             }
