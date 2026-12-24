@@ -3852,6 +3852,9 @@ int ds4_gpu_qwen4_moe_down_tensor(
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t ff_dim, uint32_t out_dim,
         uint64_t shared_down_offset, uint32_t shared_type);
+/* qwen_ios R10 diagnostic: DS4_QWEN4_KBENCH=1 times the routed-expert decode
+ * matvecs per quantization on synthetic weights (Metal only; no-op otherwise). */
+int ds4_gpu_qwen4_kernel_bench(void);
 int ds4_gpu_qwen4_moe_mid_grouped_tensor(
         ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t list_cap,
