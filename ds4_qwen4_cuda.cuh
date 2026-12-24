@@ -452,9 +452,11 @@ static int counted(int ok, unsigned type, unsigned family) {
 
 /* qwen_ios CUDA IQ2: rows per matrix_half_tile block.  The host's block count
  * and the kernel's template argument both come from here (review item 6).
- * IQ2_XS / IQ2_S half tiles read the grid from global memory (value4), so
- * they take 128 rows at NT=64 like IQ2_XXS; staging the 4 / 8 KiB grid at
- * 64 rows measured the same prefill on GB10 (K2, 2026-12-24). */
+ * NT=64 takes 128 rows for every type except Q2_K (10) and Q4_K (12), which
+ * stay at 64; NT=32 is 64 rows for all.  IQ2_XS / IQ2_S read the grid from
+ * global memory (value4), so they take the 128-row NT=64 tile like IQ2_XXS;
+ * staging the 4 / 8 KiB grid at 64 rows measured the same prefill on GB10
+ * (K2, 2026-12-24). */
 static constexpr unsigned half_tile_nr(unsigned type, unsigned nt) {
     return nt == 64 && type != 10 && type != 12 ? 128 : 64;
 }

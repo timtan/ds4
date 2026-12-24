@@ -2582,8 +2582,10 @@ static const uint32_t iq2x_products[][2] = {{16u, 17u}, {22u, 18u}, {17u, 22u}};
  * - NE 16 and the product 256 experts x 8 slots.
  * - Shared expert Q8_0 (all of the above) and Q4_K (the MTP layer's).
  * - Three prefill families, each with its own round and count check: the
- *   default (half tiles once K2 lets 17/22 in, matrix_reg until then), EXACT
- *   (matrix_reg) and NO_TF32 (matrix).  iq2x_shape asserts the family and the
+ *   default (half tiles by default: NT32 below 2048, NT64 from 2048), EXACT
+ *   (matrix_reg) and NO_TF32 (matrix).  Tile-level known-bads use
+ *   _CORRUPT_SPAN=expert: with SPAN=block the silu after gate/up damps one
+ *   block's error below the 3e-3 tile tolerance (K2 and V, 2026-12-24).  iq2x_shape asserts the family and the
  *   six checks per shape; this suite asserts the totals. */
 static void test_iq2x_suite(arena_t *a) {
     iq2x_check_families();
