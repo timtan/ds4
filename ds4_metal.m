@@ -22144,8 +22144,8 @@ static int ds4_gpu_kb_dense_row_shift(ds4_gpu_tensor *out, uint32_t weight_type,
     if (!had_batch) ok = ds4_gpu_end_commands() && ok;
     return ok;
 }
-#endif
 
+#endif
 int ds4_gpu_matmul_quant_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
