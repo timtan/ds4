@@ -3271,10 +3271,27 @@ static bool ds4_gpu_ported_m5_decode_feature_enabled(
     return pre_m5 || ds4_gpu_device_is_m5_apple_silicon();
 }
 
+/* R11 A/B: the Metal 4 tensor API (M5 neural accelerators) was compiled for
+ * macOS only, so iPadOS always ran the simdgroup tiles.  With an iOS 26 SDK the
+ * same detection is compiled in, but on iOS it is used only when
+ * DS4_METAL_IOS_TENSOR=1 (default off = unchanged). */
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000) || \
+    (TARGET_OS_IPHONE && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000)
+#define DS4_METAL4_DETECT 1
+#endif
+static int ds4_gpu_metal4_os_allowed(void) {
+#if TARGET_OS_IPHONE
+    const char *e = getenv("DS4_METAL_IOS_TENSOR");
+    return e && e[0] == '1';
+#else
+    return 1;
+#endif
+}
+
 static int ds4_gpu_compile_tensor_probe(void) {
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#ifdef DS4_METAL4_DETECT
     if (!g_device) return 0;
-    if (@available(macOS 26.0, *)) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
         const char *src =
             "#include <metal_stdlib>\n"
             "#include <metal_tensor>\n"
@@ -3341,8 +3358,10 @@ static void ds4_gpu_detect_metal4_features(void) {
 
     const int metal4_disabled = ds4_gpu_env_bool("DS4_METAL_DISABLE_METAL4") > 0;
 
-#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-    if (@available(macOS 26.0, *)) {
+#ifdef DS4_METAL4_DETECT
+    if (!ds4_gpu_metal4_os_allowed()) {
+        /* iOS without DS4_METAL_IOS_TENSOR=1: same as before (nothing detected) */
+    } else if (@available(macOS 26.0, iOS 26.0, *)) {
         g_metal4_runtime_available = 1;
         g_metal4_family_supported =
             !metal4_disabled && [g_device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
