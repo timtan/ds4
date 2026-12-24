@@ -769,6 +769,21 @@ static void test_hc_up_dense(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, 
     ds4_gpu_tensor *gact = upload(NULL, (uint64_t)T * rank);
     ds4_gpu_tensor *gu = upload(NULL, (uint64_t)T * dim);
     ds4_gpu_tensor *gmixed = upload(NULL, (uint64_t)T * E);
+    if (type == 12u && T <= 8u && rank % 256u == 0u && !getenv("DS4_TEST_QWEN4_HC_UP_SKIP_FUSED")) {
+        /* the fused Q4_K gate/mix (qwen4_w_q4k; the graph's decode route,
+         * ds4.c qwen4_hc_up_fused_type) against the same f64 reference;
+         * T = 2 is the paired kernel (its own rounding, like the Q8_0 pair;
+         * the graph's 3-row verify splits 2 + 1 so each row keeps its T <= 2
+         * rounding).  Runs before the dense route so a known-bad
+         * shows here first; DS4_TEST_QWEN4_HC_UP_SKIP_FUSED=1 shows the dense one. */
+        ds4_gpu_tensor *gf = upload(NULL, (uint64_t)T * E);
+        require_ok(ds4_gpu_qwen4_hc_gate_mix_tensor(gf, gxn, glo, a->base, a->size, up_off, 12u, T, E, hc, rank),
+                   "hc up q4_K fused gate mix");
+        char fname[96];
+        snprintf(fname, sizeof(fname), "hc up q4_K fused E=%u rank=%u T=%u: mixed", E, rank, T);
+        check_tensor(fname, gf, mixed, (uint64_t)T * E, 2e-5);
+        ds4_gpu_tensor_free(gf);
+    }
     require_ok(ds4_gpu_qwen4_hc_lo_act_tensor(gact, glo, T, hc, rank) &&
                hc_up_dense_mm(gu, gact, a, up_off, type, T, rank, dim) &&
                ds4_gpu_qwen4_hc_mix_rows_tensor(gmixed, gu, gxn, T, E, hc), "hc up dense route");
@@ -4345,8 +4360,8 @@ typedef struct { arena_t *a; uint64_t off[80]; uint32_t type, T; ds4_gpu_tensor 
 static int bench_hc_up_one(void *ud) {
     hcup_bench *b = ud;
     for (int i = 0; i < 80; i++) {
-        int ok = b->type == 8u
-            ? ds4_gpu_qwen4_hc_gate_mix_tensor(b->mixed, b->xn, b->lo, b->a->base, b->a->size, b->off[i], 8u, b->T, 2048, 4, 256)
+        int ok = b->type != 0u
+            ? ds4_gpu_qwen4_hc_gate_mix_tensor(b->mixed, b->xn, b->lo, b->a->base, b->a->size, b->off[i], b->type, b->T, 2048, 4, 256)
             : ds4_gpu_qwen4_hc_lo_act_tensor(b->act, b->lo, b->T, 4, 256) &&
               hc_up_dense_mm(b->u, b->act, b->a, b->off[i], 12u, b->T, 256, 8192) &&
               ds4_gpu_qwen4_hc_mix_rows_tensor(b->mixed, b->u, b->xn, b->T, 2048, 4);
@@ -4359,8 +4374,9 @@ static void bench_hc_up(arena_t *a) {
     hcup_bench b = { .a = a };
     b.xn = upload(NULL, 3u * 8192u); b.lo = upload(NULL, 3u * 256u); b.act = upload(NULL, 3u * 256u);
     b.u = upload(NULL, 3u * 8192u); b.mixed = upload(NULL, 3u * 2048u);
-    const uint32_t types[2] = { 8u, 12u };
-    for (int ti = 0; ti < 2; ti++) {
+    /* 8 = q8_0 fused, 12 = q4_K fused, 0 = q4_K dense route */
+    const uint32_t types[3] = { 8u, 12u, 0u };
+    for (int ti = 0; ti < 3; ti++) {
         b.type = types[ti];
         const uint64_t used = a->used;
         for (int i = 0; i < 80; i++) {
@@ -4371,9 +4387,10 @@ static void bench_hc_up(arena_t *a) {
         for (uint32_t T = 1; T <= 3; T++) {
             b.T = T;
             char name[64];
-            snprintf(name, sizeof(name), "hc up %s T=%u x80", b.type == 8u ? "q8_0 fused" : "q4_K dense", T);
+            const char *tn = b.type == 8u ? "q8_0_fused" : b.type == 12u ? "q4_k_fused" : "q4_k_dense";
+            snprintf(name, sizeof(name), "hc up %s T=%u x80", tn, T);
             const double us = bench_run(name, bench_hc_up_one, &b, 20);
-            printf("  kbench op=hc_up type=%s T=%u us_per_op=%.2f\n", b.type == 8u ? "q8_0" : "q4_k", T, us / 80.0);
+            printf("  kbench op=hc_up type=%s T=%u us_per_op=%.2f\n", tn, T, us / 80.0);
         }
         a->used = used;
     }

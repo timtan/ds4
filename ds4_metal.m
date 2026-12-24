@@ -52157,6 +52157,9 @@ enum {
     QWEN4_K_VIS_ATTENTION,
     QWEN4_K_VIS_BIAS_RESIDUAL,
     QWEN4_K_VIS_BIAS_ACT,
+    QWEN4_K_HC_GATE_MIX_Q4K,        /* qwen_ios R9 */
+    QWEN4_K_HC_GATE_MIX_PAIR_Q4K,
+    QWEN4_K_HC_GATE_MIX_Q4K_BAD,    /* DS4_TEST_QWEN4_Q4K_BAD_UNPACK only */
     QWEN4_K_COUNT,
 };
 
@@ -52289,6 +52292,9 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_vis_attention",
     "kernel_qwen4_vis_bias_residual",
     "kernel_qwen4_vis_bias_act",
+    "kernel_qwen4_hc_gate_mix_q4k",
+    "kernel_qwen4_hc_gate_mix_pair_q4k",
+    "kernel_qwen4_hc_gate_mix_q4k_bad",
 };
 
 typedef struct {
@@ -52593,6 +52599,13 @@ static uint64_t qwen4_hc_row_bytes(uint32_t weight_type, uint64_t n) {
     return (weight_type == 1u || weight_type == 30u) ? n * 2u : weight_type == 0u ? n * 4u : weight_type == 8u ? (n / 32u) * 34u : 0u;
 }
 
+/* qwen_ios R9: the HC up (gate/mix) row bytes also know q4_K; the hc norm
+ * (inject) path keeps qwen4_hc_row_bytes, so q4_K inject stays rejected. */
+static uint64_t qwen4_hc_up_row_bytes(uint32_t weight_type, uint64_t n) {
+    if (weight_type == 12u) return (n % 256u) ? 0u : (n / 256u) * 144u;
+    return qwen4_hc_row_bytes(weight_type, n);
+}
+
 static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kq8, int kbf16) {
     return weight_type == 1u ? k16 : weight_type == 0u ? k32 : weight_type == 30u ? kbf16 : kq8;
 }
@@ -52714,7 +52727,7 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         const void *model_map, uint64_t model_size, uint64_t up_offset,
         uint32_t weight_type, uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank) {
     const uint64_t dim = (uint64_t)n_embd * n_hc;
-    const uint64_t wrow = qwen4_hc_row_bytes(weight_type, n_rank);
+    const uint64_t wrow = qwen4_hc_up_row_bytes(weight_type, n_rank);
     struct { uint32_t n_tokens, n_embd, n_hc, n_rank; } args = { n_tokens, n_embd, n_hc, n_rank };
     qwen4_bind b[4];
     if (n_tokens == 0 || n_hc != 4 || (n_rank % 4) != 0 || wrow == 0 || (weight_type == 8u && (n_rank % 32) != 0) ||
@@ -52724,7 +52737,9 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         !qwen4_bind_tensor(&b[3], mixed, (uint64_t)n_tokens * n_embd * sizeof(float), "hc mixed")) {
         return 0;
     }
-    const bool pair = n_tokens == 2u && getenv("DS4_QWEN4_NO_HC_PAIR") == NULL;
+    static int q4k_bad = -1;
+    if (q4k_bad < 0) { const char *e = getenv("DS4_TEST_QWEN4_Q4K_BAD_UNPACK"); q4k_bad = e && e[0] == '1'; }
+    const bool pair = n_tokens == 2u && getenv("DS4_QWEN4_NO_HC_PAIR") == NULL && !(weight_type == 12u && q4k_bad);
     /* Register-prefetched F16 rows (same lane order and rounding, pinned
      * against the plain kernel by tests/test_qwen4_kernels.c); M5/M6 default. */
     const int prefetch_override = ds4_gpu_env_bool("DS4_QWEN4_HC_MIX_PREFETCH");
@@ -52735,7 +52750,9 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         prefetch_override < 0 && ds4_gpu_qwen4_legacy_tuning();
     const bool prefetch = weight_type == 1u &&
         (prefetch_override >= 0 ? prefetch_override > 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
-    const int kernel = pair ? (prefetch ? QWEN4_K_HC_GATE_MIX_PAIR_F16_PF
+    const int kernel = weight_type == 12u ? (q4k_bad ? QWEN4_K_HC_GATE_MIX_Q4K_BAD
+                                             : pair ? QWEN4_K_HC_GATE_MIX_PAIR_Q4K : QWEN4_K_HC_GATE_MIX_Q4K)
+                     : pair ? (prefetch ? QWEN4_K_HC_GATE_MIX_PAIR_F16_PF
                                         : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_PAIR_F16,
                                               QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_Q8, QWEN4_K_HC_GATE_MIX_PAIR_BF16))
                             : reuse ? QWEN4_K_HC_GATE_MIX_F16_REUSE
