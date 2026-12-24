@@ -58494,14 +58494,16 @@ int ds4_gpu_qwen4_kernel_bench(void) {
     g_model_mapped_max_tensor_bytes = 0;
     munmap(arena, arena_size);
     /* Dense decode matvecs whose type differs between the qwen_ios files:
-     * the output head (2048 -> 248320) and ssm_out (4096 -> 2048, 32 copies
-     * rotated so they come from DRAM), Q8_0 / Q4_K / Q5_K / Q6_K, through the same entry
+     * the output head (2048 -> 248320), ssm_out / attn_output (4096 -> 2048),
+     * attn_q (2048 -> 8192) and attn_k / attn_v (2048 -> 512; the graph runs
+     * those two through multi-gemv, so read them as a bound), several copies
+     * rotated so they come from DRAM, Q8_0 / Q4_K / Q5_K / Q6_K, through the same entry
      * points qwen4_gemv_rows uses.  DS4_QWEN4_KBENCH_DENSE=0 skips (~0.6 GiB transient). */
     const char *dense_env = getenv("DS4_QWEN4_KBENCH_DENSE");
     if (ok && !(dense_env && dense_env[0] == '0')) {
         const uint32_t V = (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_KBENCH_VOCAB", 248320u, 1024u, 262144u);
         const uint64_t head_q8 = (uint64_t)V * (2048u / 32u) * 34u, ssm_q8 = 32ull * (4096u / 32u) * 34u * 2048u;
-        const uint64_t dsize = ((head_q8 > ssm_q8 ? head_q8 : ssm_q8) + page) / page * page;
+        const uint64_t dsize = ((head_q8 > ssm_q8 ? head_q8 : ssm_q8) + page)   /* attn: 16 x 17 / 128 x 1.1 MiB, never above ssm_q8 */ / page * page;
         uint8_t *darena = mmap(NULL, dsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         ds4_gpu_tensor *dx = NULL, *dout = NULL;
         if (darena == MAP_FAILED) darena = NULL;
@@ -58521,13 +58523,15 @@ int ds4_gpu_qwen4_kernel_bench(void) {
         /* qwen_ios q56k: + Q5_K / Q6_K (UD's output / ssm_out types) */
         const uint32_t dtypes[4] = {8u, 12u, 13u, 14u};
         for (uint32_t pass = 0; darena && ok && pass < passes; pass++)
-        for (uint32_t shape = 0; ok && shape < 2u; shape++)
+        for (uint32_t shape = 0; ok && shape < 4u; shape++)
         for (uint32_t di = 0; ok && di < 4u; di++)
         for (uint32_t T = 1; ok && T <= TMAX; T++) {
             const uint32_t type = dtypes[di];
-            const uint64_t in = shape == 0 ? 2048u : 4096u, out = shape == 0 ? V : 2048u;
+            static const char *const dop[4] = {"head", "ssm_out", "attn_q", "attn_kv"};
+            const uint64_t in = shape == 1u ? 4096u : 2048u;
+            const uint64_t out = shape == 0 ? V : shape == 1u ? 2048u : shape == 2u ? 8192u : 512u;
             const uint64_t mat = (uint64_t)qwen4_expert_row_bytes(type, (uint32_t)in) * out;
-            const uint32_t copies = shape == 0 ? 1u : 32u, reps = shape == 0 ? 4u : REPS;
+            const uint32_t copies = shape == 0 ? 1u : shape == 2u ? 16u : shape == 3u ? 128u : 32u, reps = shape == 0 ? 4u : REPS;
             double us[64];
             uint32_t n_us = 0;
             for (uint32_t c = 0; ok && c < CBS + 2u; c++) {
@@ -58545,7 +58549,7 @@ int ds4_gpu_qwen4_kernel_bench(void) {
             qsort(us, n_us, sizeof(double), qwen4_kbench_cmp);
             const double med = us[n_us / 2];
             fprintf(stderr, "ds4: kbench op=dense_%s type=%s T=%u mode=cold us=%.2f min=%.2f max=%.2f bytes=%llu GBps=%.1f\n",
-                    shape == 0 ? "head" : "ssm_out", qwen4_kbench_type_name(type), T, med, us[0], us[n_us - 1],
+                    dop[shape], qwen4_kbench_type_name(type), T, med, us[0], us[n_us - 1],
                     (unsigned long long)mat, mat / (med * 1e3));
         }
         g_qwen4_kbench_on = false;
