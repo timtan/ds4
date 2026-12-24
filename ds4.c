@@ -61704,8 +61704,13 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                            inject ? inject->abs_offset : 0, inject ? inject->type : DS4_TENSOR_F32,
                                            T, DS4_N_EMBD, DS4_N_HC, inject ? DS4_N_HC : 0u, DS4_RMS_EPS) &&
               qwen4_gemv(g->lo, m, down, g->xn, T);
+    /* R11 A/B (default off = unchanged): DS4_QWEN4_HC_GEMM_Q8=1 sends Q8_0 HC up
+     * projections through the prefill GEMM too, instead of the per-token
+     * gate/mix kernel that re-reads the whole 2.2 MB weight for every row. */
+    static int hc_gemm_q8 = -1;
+    if (hc_gemm_q8 < 0) { const char *e = getenv("DS4_QWEN4_HC_GEMM_Q8"); hc_gemm_q8 = e && e[0] == '1'; }
     if (T > 8u &&
-        up->type != DS4_TENSOR_Q8_0) {
+        (up->type != DS4_TENSOR_Q8_0 || hc_gemm_q8)) {
         /* prefill: the up projection as a GEMM over the activated low-rank rows */
         return ok && ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
                qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
@@ -63249,6 +63254,7 @@ static bool qwen4_graph_forward_tokens_body(ds4_qwen4_gpu_graph *g,
         }
     }
     const double t0 = timing ? (inputs_staged ? stage_start : now_sec()) : 0.0;
+    if (T > 3u) ds4_rl_mark(2, (int)T);   /* R11 roofline: prefill forward begins (aux layer = T) */
 #ifdef __APPLE__
     /* Layer zero does not use n-grams. Overlap its work with disk
      * reads for single-token decode, MTP verification and long prompts.

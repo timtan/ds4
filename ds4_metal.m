@@ -67,8 +67,10 @@ static int ds4_rl_enabled(void) {
         g_rl_state = 0;
         if (e && e[0]) {
             g_rl_first = 20; g_rl_count = 12;
-            sscanf(e, "%d,%d", &g_rl_first, &g_rl_count);
-            g_rl_cap = 1u << 18;
+            unsigned cap_log2 = 18;   /* optional third field (R11 prefill windows): log2 event cap, 18..24 */
+            sscanf(e, "%d,%d,%u", &g_rl_first, &g_rl_count, &cap_log2);
+            if (cap_log2 < 18u || cap_log2 > 24u) cap_log2 = 18u;
+            g_rl_cap = 1u << cap_log2;
             g_rl_ev = calloc(g_rl_cap, sizeof(*g_rl_ev));
             g_rl_state = g_rl_ev != NULL;
         }
@@ -87,8 +89,19 @@ static void ds4_rl_push(double t, int kind, int layer, int aux) {
  * -3/-4 after them).  kind: 1 step begin; 10/11 sync wait begin/end; 12/13 pread begin/end;
  * 14 moe commit; 16/17 cb wait begin/end; 18/19 ngram begin/end;
  * 20/21 draft begin/end; 22/23 verify begin/end; 30/31 cb gpu start/end */
+/* R11: DS4_QWEN4_TRACE_PREFILL=1 makes every prefill forward (kind 2, T > 3
+ * rows, marked by ds4.c) a trace step, so <first_step>,<n_steps> count
+ * prefill chunks; decode steps keep counting after them. */
+static int g_rl_prefill_steps = -1;
 void ds4_rl_mark(int kind, int layer) {
     if (!ds4_rl_enabled()) return;
+    if (kind == 2) {
+        if (g_rl_prefill_steps < 0) {
+            const char *e = getenv("DS4_QWEN4_TRACE_PREFILL");
+            g_rl_prefill_steps = e && e[0] == '1';
+        }
+        if (g_rl_prefill_steps) kind = 1;
+    }
     if (kind == 1) {
         g_rl_step++;
         g_rl_active = g_rl_step >= g_rl_first && g_rl_step < g_rl_first + g_rl_count;
@@ -103,7 +116,7 @@ void ds4_rl_mark(int kind, int layer) {
         }
     }
     if (!g_rl_active) return;
-    ds4_rl_push(ds4_rl_now(), kind, kind == 1 ? g_rl_step : layer, 0);
+    ds4_rl_push(ds4_rl_now(), kind, kind == 1 ? g_rl_step : layer, kind == 1 ? layer : 0);
 }
 /* Worker-thread / aux marks (kinds 40+): 40 pool worker woke (layer=worker),
  * 41/42 one pread begin/end (layer=worker, aux=bytes / task index),
@@ -57397,6 +57410,8 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         if (ids[i] < 0 || (uint32_t)ids[i] >= table->n_total_expert) { ok = 0; break; }
         if (frequency[ids[i]]++ == 0) unique++;
     }
+    /* R11 roofline: unique experts this layer call touches (aux = unique, n_tokens in kind 44) */
+    if (ok && n_tokens > 3u) ds4_rl_mark_aux(56, (int)table->layer, (int)unique);
     if (ok && !mm && n_tokens == 1u) {
         /* Prefetch bookkeeping: compare this layer's routing with the forecast
          * made one layer earlier, and count misses left on the critical path. */
