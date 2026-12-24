@@ -6130,17 +6130,20 @@ static bool weights_qwen4_layer_has_required(const ds4_layer_weights *l, uint32_
 }
 
 /* Dense Qwen projections: Q8_0, F16 or F32, plus BF16 and Q4_0 from the upstream GGUF.
- * qwen_ios patch (C5): also Q4_K (same bytes as Q4_0, lower error). */
+ * qwen_ios patch (C5): also Q4_K (same bytes as Q4_0, lower error); qwen_ios
+ * q56k: Q5_K and Q6_K.  The graph's qwen4_graph_dense_ok adds the K-quant
+ * row rule (dim[0] % 256). */
 static bool tensor_type_is_qwen4_dense(uint32_t type) {
     return type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 ||
-           type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q4_0 || type == DS4_TENSOR_Q4_K;
+           type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q4_0 || type == DS4_TENSOR_Q4_K ||
+           type == DS4_TENSOR_Q5_K || type == DS4_TENSOR_Q6_K;
 }
 
 static void tensor_expect_qwen4_dense_layout(
         const ds4_tensor *t, uint32_t ndim, uint64_t d0, uint64_t d1, uint64_t d2) {
     if (!t) ds4_die("internal error: missing tensor while validating layout");
     if (!tensor_type_is_qwen4_dense(t->type)) {
-        fprintf(stderr, "ds4: tensor %.*s has type %u, expected Q8_0, Q4_0, Q4_K, F16, BF16 or F32\n",
+        fprintf(stderr, "ds4: tensor %.*s has type %u, expected Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, F16, BF16 or F32\n",
                 (int)t->name.len, t->name.ptr, t->type);
         exit(1);
     }
