@@ -77506,6 +77506,13 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = NULL;
             return 1;
         }
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        /* qwen_ios R10: DS4_QWEN4_KBENCH=1 times the routed-expert matvecs per type (diagnostic). */
+        if (getenv("DS4_QWEN4_KBENCH")) {
+            const int kb_ok = ds4_gpu_qwen4_kernel_bench();
+            if (getenv("DS4_QWEN4_KBENCH_EXIT")) exit(kb_ok ? 0 : 1);   /* bench-only runs */
+        }
+#endif
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
