@@ -37,7 +37,25 @@ typedef enum {
     DS4_KVSTORE_REASON_SHUTDOWN  = 4,
     DS4_KVSTORE_REASON_AGENT_SYSTEM  = 5,
     DS4_KVSTORE_REASON_AGENT_SESSION = 6,
+    /* qwen_ios prefix KV: a recurring fixed prompt prefix (system block, task
+     * frame, agent base prompt) stored at an automatic boundary; loaded only
+     * when its tokens equal the request's own tokenization (server side). */
+    DS4_KVSTORE_REASON_PREFIX        = 7,
 } ds4_kvstore_reason;
+
+/* qwen_ios: KV numerics version, folded into the store's model identity
+ * (ds4_kvstore_bind_model).  A checkpoint holds KV and recurrent state as the
+ * kernels of the writing build computed them; a build whose prefill / decode
+ * numerics differ must not resume from it (the result would no longer equal
+ * a fresh prefill of the same build).  BUMP THIS by one in any qwen_ios patch
+ * that changes the bits the engine writes into session state for the same
+ * model file and the same prompt: a kernel change that is not bit-identical
+ * (e.g. an exact-prefill / tile / accumulation-order change), a default flip
+ * of a numerics switch (DS4_QWEN4_*), or a session payload layout change that
+ * keeps KV_CACHE_PAYLOAD_ABI.  Bit-identical speedups do not bump it.  Old
+ * entries then miss with reason=model-mismatch and age out by LRU.
+ * DS4_TEST_KV_NUMERICS_TAG=<n> overrides it (tests: known-bad control). */
+#define DS4_KVSTORE_NUMERICS_TAG 1u
 
 typedef enum {
     DS4_KVSTORE_LOG_DEFAULT,
@@ -79,6 +97,9 @@ typedef struct {
     int continued_interval_tokens;
     int boundary_trim_tokens;
     int boundary_align_tokens;
+    /* qwen_ios prefix KV: minimum length of a reason=prefix entry (store and
+     * load); 0 turns prefix entries off. */
+    int prefix_min_tokens;
 } ds4_kvstore_options;
 
 typedef struct {
@@ -129,6 +150,7 @@ typedef struct {
     uint8_t ext_flags;
     double load_ms;
     char *path;
+    uint8_t reason;   /* qwen_ios: header reason of the loaded entry */
 } ds4_kvstore_load_result;
 
 ds4_kvstore_options ds4_kvstore_default_options(void);
@@ -148,6 +170,12 @@ void ds4_kvstore_bind_model(ds4_kvstore *kc, ds4_engine *engine);
  * files; DS4_TEST_KV_IGNORE_MODEL_ID=1 skips the identity compare: the
  * known-bad control of the model-mismatch tests.) */
 bool ds4_kvstore_entry_model_ok(const ds4_kvstore *kc, const ds4_kvstore_entry *e);
+/* qwen_ios: fold the numerics tag (DS4_KVSTORE_NUMERICS_TAG, or the test
+ * override) into a model fingerprint. */
+void ds4_kvstore_fold_numerics_tag(uint8_t fp[DS4_MODEL_FP_BYTES]);
+/* qwen_ios prefix KV: the smallest token count an entry of this reason may
+ * have to be stored or loaded. */
+int ds4_kvstore_min_tokens_for_reason(const ds4_kvstore *kc, uint8_t reason);
 void ds4_kvstore_clear(ds4_kvstore *kc);
 void ds4_kvstore_entry_free(ds4_kvstore_entry *e);
 

@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -43,6 +44,8 @@
 #define KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS 32
 #define KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS 2048
 #define KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS 10000
+/* qwen_ios prefix KV: the chat system block is ~370 tokens on the app. */
+#define KV_CACHE_DEFAULT_PREFIX_MIN_TOKENS 256
 /* Disk-hit counts are evidence that a checkpoint was useful, but only while
  * the workload still resembles the one that produced those hits. */
 #define KV_CACHE_MIN_EFFECTIVE_HITS 0.01
@@ -171,6 +174,7 @@ ds4_kvstore_options ds4_kvstore_default_options(void) {
         .continued_interval_tokens = KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS,
         .boundary_trim_tokens = KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS,
         .boundary_align_tokens = KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS,
+        .prefix_min_tokens = KV_CACHE_DEFAULT_PREFIX_MIN_TOKENS,
     };
 }
 
@@ -182,6 +186,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason) {
     if (!strcmp(reason, "shutdown")) return DS4_KVSTORE_REASON_SHUTDOWN;
     if (!strcmp(reason, "agent-system")) return DS4_KVSTORE_REASON_AGENT_SYSTEM;
     if (!strcmp(reason, "agent-session")) return DS4_KVSTORE_REASON_AGENT_SESSION;
+    if (!strcmp(reason, "prefix")) return DS4_KVSTORE_REASON_PREFIX;
     return DS4_KVSTORE_REASON_UNKNOWN;
 }
 
@@ -419,8 +424,34 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
     if (model_fp) memcpy(h + DS4_KVSTORE_MODEL_FP_OFFSET, model_fp, DS4_MODEL_FP_BYTES);
 }
 
+void ds4_kvstore_fold_numerics_tag(uint8_t fp[DS4_MODEL_FP_BYTES]) {
+    uint64_t tag = DS4_KVSTORE_NUMERICS_TAG;
+    const char *t = getenv("DS4_TEST_KV_NUMERICS_TAG");
+    if (t && t[0]) tag = strtoull(t, NULL, 10);
+    /* splitmix64 of a tagged word: any two tags give unrelated bytes */
+    uint64_t z = 0x6e756d6572696373ull ^ (tag * 0x9e3779b97f4a7c15ull);   /* "numerics" */
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    const uint64_t w = (z << 29) | (z >> 35);
+    for (int i = 0; i < 8; i++) {
+        fp[i] ^= (uint8_t)(z >> (8 * i));
+        fp[8 + i] ^= (uint8_t)(w >> (8 * i));
+    }
+}
+
 void ds4_kvstore_bind_model(ds4_kvstore *kc, ds4_engine *engine) {
-    if (kc && engine) ds4_engine_model_fingerprint(engine, kc->model_fp);
+    if (!kc || !engine) return;
+    ds4_engine_model_fingerprint(engine, kc->model_fp);
+    ds4_kvstore_fold_numerics_tag(kc->model_fp);
+}
+
+int ds4_kvstore_min_tokens_for_reason(const ds4_kvstore *kc, uint8_t reason) {
+    if (reason == DS4_KVSTORE_REASON_PREFIX) {
+        const int m = kc->opt.prefix_min_tokens;
+        return m > 0 ? m : INT_MAX;
+    }
+    return kc->opt.min_tokens;
 }
 
 static bool kv_ignore_model_identity(void) {
@@ -460,7 +491,7 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
         h[2] != KV_CACHE_MAGIC2 || h[3] != KV_CACHE_VERSION) return false;
     if (h[20] != KV_CACHE_PAYLOAD_ABI) return false;
     e->quant_bits = h[4];
-    e->reason = h[5] <= DS4_KVSTORE_REASON_AGENT_SESSION ? h[5] :
+    e->reason = h[5] <= DS4_KVSTORE_REASON_PREFIX ? h[5] :
                 DS4_KVSTORE_REASON_UNKNOWN;
     e->ext_flags = h[6];
     e->model_id = h[7];
@@ -494,7 +525,7 @@ static bool kv_read_legacy_entry(const char *path, const struct stat *st,
     ds4_kvstore_entry e = {0};
     e.legacy = true;
     e.quant_bits = h[4];
-    e.reason = h[5] <= DS4_KVSTORE_REASON_AGENT_SESSION ? h[5] : DS4_KVSTORE_REASON_UNKNOWN;
+    e.reason = h[5] <= DS4_KVSTORE_REASON_PREFIX ? h[5] : DS4_KVSTORE_REASON_UNKNOWN;
     e.ext_flags = h[6];
     e.model_id = h[7];
     e.tokens = ds4_kvstore_le_get32(h + 8);
@@ -607,6 +638,7 @@ static bool kv_cache_incoming_supersedes_continued(
 
 static bool kv_cache_reason_is_anchor(uint8_t reason) {
     return reason == DS4_KVSTORE_REASON_COLD ||
+           reason == DS4_KVSTORE_REASON_PREFIX ||
            reason == DS4_KVSTORE_REASON_EVICT ||
            reason == DS4_KVSTORE_REASON_SHUTDOWN;
 }
@@ -1155,7 +1187,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         char *err,
                                         size_t err_len) {
     if (!kc->enabled) return false;
-    if (!tokens || store_len < kc->opt.min_tokens) return false;
+    if (!tokens ||
+        store_len < ds4_kvstore_min_tokens_for_reason(kc, ds4_kvstore_reason_code(reason)))
+        return false;
     const int original_len = tokens->len;
 
     ds4_tokens store_tokens = {0};
@@ -1483,7 +1517,12 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     for (int i = 0; i < kc->len; i++) {
         ds4_kvstore_entry *e = &kc->entry[i];
         if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
-        if ((int)e->tokens < kc->opt.min_tokens) continue;
+        if ((int)e->tokens < ds4_kvstore_min_tokens_for_reason(kc, e->reason)) continue;
+        /* DS4_TEST_KV_PREFIX_NO_LOAD=1 (tests): prefix entries are stored as
+         * usual but never loaded -- the same prefill split without the disk,
+         * the reference of the prefix-KV lossless gate. */
+        if (e->reason == DS4_KVSTORE_REASON_PREFIX && getenv("DS4_TEST_KV_PREFIX_NO_LOAD") &&
+            !strcmp(getenv("DS4_TEST_KV_PREFIX_NO_LOAD"), "1")) continue;
         if (e->model_id != (uint8_t)model_id) continue;
         if (!ds4_kvstore_entry_model_ok(kc, e)) {
             /* qwen_ios: same architecture, another model file (or a v1 file
@@ -1637,6 +1676,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
             result->text_bytes = text_bytes;
             result->quant_bits = hdr.quant_bits;
             result->ext_flags = hdr.ext_flags;
+            result->reason = hdr.reason;
             result->load_ms = load_ms;
             result->path = kv_xstrdup(path);
         }

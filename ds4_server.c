@@ -12189,8 +12189,151 @@ static int kv_cache_find_text_prefix(kv_disk_cache *kc, const char *prompt_text,
 }
 #endif
 
+static bool qwen_ios_test_env_on(const char *name) {
+    const char *v = getenv(name);
+    return v && !strcmp(v, "1");
+}
+
+/* ===== qwen_ios prefix KV =====================================================
+ * A new chat, a quick task and an agent conversation start with long fixed
+ * text (the system block, the task frame and its rules, the agent base prompt
+ * and tools) followed by text of their own.  The prefill of a request stops at
+ * up to two automatic boundaries and stores the state there (reason=prefix);
+ * kv_cache_try_load_text then loads the longest stored one whose tokens equal
+ * the request's own tokens.  The boundaries:
+ *   1. the ChatML system anchor: the first "<|im_start|>user" (everything
+ *      before the first user turn);
+ *   2. the common token prefix with the live session this request replaces
+ *      (two requests of the same template share their frame up to the random
+ *      text marker), backed off to a boundary the tokenizer always splits:
+ *      next to a special token, or after a token ending in "\n" when the next
+ *      token (still shared) starts with a non-space byte.  No pretokenizer
+ *      pattern continues past "\n" into a non-space byte, so the tokens before
+ *      it are the same for every prompt that shares those bytes.
+ *      Kept only when it is QWEN_IOS_PREFIX_MIN_GAIN tokens past boundary 1.
+ * Both are at least --kv-cache-prefix-min-tokens (default 256; 0 = off).
+ * DS4_QWEN_IOS_PREFIX_KV=0 turns it off; DS4_TEST_KV_PREFIX_NO_BACKOFF=1 uses
+ * the raw common prefix (known-bad: the token check must reject the entry). */
+#define QWEN_IOS_PREFIX_MIN_GAIN 64
+
+typedef struct {
+    bool special;     /* a chat control token (its own segment) */
+    bool ends_nl;     /* the token's bytes end with '\n' */
+    bool starts_ws;   /* the token's bytes start with a space / tab / newline */
+} prefix_tok_class;
+
+typedef bool (*prefix_tok_class_fn)(void *ud, int token, prefix_tok_class *out);
+
+/* Largest p < limit (so token p is still shared) where the split before
+ * token p is stable; 0 when there is none. */
+static int prefix_kv_backoff(const ds4_tokens *prompt, int limit,
+                             prefix_tok_class_fn cls, void *ud) {
+    if (!prompt || limit > prompt->len) limit = prompt ? prompt->len : 0;
+    for (int p = limit - 1; p >= 1; p--) {
+        prefix_tok_class a = {0}, b = {0};
+        if (!cls(ud, prompt->v[p - 1], &a) || !cls(ud, prompt->v[p], &b)) return 0;
+        if (a.special || b.special) return p;
+        if (a.ends_nl && !b.starts_ws) return p;
+    }
+    return 0;
+}
+
+/* Index of the first im_start token followed by a "user" token; -1 if none. */
+static int prefix_kv_system_anchor(const ds4_tokens *prompt, int im_start_id,
+                                   int user_role_id) {
+    if (!prompt || im_start_id < 0 || user_role_id < 0) return -1;
+    for (int i = 0; i + 1 < prompt->len; i++)
+        if (prompt->v[i] == im_start_id && prompt->v[i + 1] == user_role_id) return i;
+    return -1;
+}
+
+/* The boundaries above, ascending; returns how many (0..2). */
+static int prefix_kv_points(const ds4_tokens *prompt, int live_common,
+                            int min_tokens, int im_start_id, int user_role_id,
+                            bool no_backoff, prefix_tok_class_fn cls, void *ud,
+                            int out[2]) {
+    int n = 0;
+    if (!prompt || min_tokens <= 0) return 0;
+    const int a = prefix_kv_system_anchor(prompt, im_start_id, user_role_id);
+    if (a >= min_tokens && a < prompt->len) out[n++] = a;
+    if (live_common > 1) {
+        const int lim = live_common < prompt->len ? live_common : prompt->len;
+        const int b = no_backoff ? lim : prefix_kv_backoff(prompt, lim, cls, ud);
+        const int floor = n ? out[0] + QWEN_IOS_PREFIX_MIN_GAIN : min_tokens;
+        if (b >= floor && b >= min_tokens && b < prompt->len) out[n++] = b;
+    }
+    return n;
+}
+
+static int qwen_ios_single_token(ds4_engine *e, const char *text) {
+    ds4_tokens t = {0};
+    ds4_tokenize_rendered_chat(e, text, &t);
+    const int id = t.len == 1 ? t.v[0] : -1;
+    ds4_tokens_free(&t);
+    return id;
+}
+
+typedef struct {
+    ds4_engine *engine;
+    int special[6];
+} prefix_tok_ctx;
+
+static bool prefix_tok_class_engine(void *ud, int token, prefix_tok_class *out) {
+    prefix_tok_ctx *c = ud;
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < 6; i++)
+        if (c->special[i] >= 0 && token == c->special[i]) { out->special = true; return true; }
+    size_t len = 0;
+    char *piece = ds4_token_text(c->engine, token, &len);
+    if (!piece) return false;
+    if (len > 0) {
+        const char f = piece[0];
+        out->starts_ws = f == ' ' || f == '\t' || f == '\n' || f == '\r';
+        out->ends_nl = piece[len - 1] == '\n';
+    }
+    free(piece);
+    return true;
+}
+
+static bool qwen_ios_prefix_kv_on(const server *s) {
+    static int env = -1;
+    if (env < 0) {
+        const char *v = getenv("DS4_QWEN_IOS_PREFIX_KV");
+        env = !(v && !strcmp(v, "0"));
+    }
+    return env && s && s->kv.enabled && s->kv.opt.prefix_min_tokens > 0 &&
+           s->engine && ds4_engine_is_qwen4(s->engine);
+}
+
+static int qwen_ios_prefix_points(server *s, const ds4_tokens *prompt,
+                                  int live_common, int out[2]) {
+    static prefix_tok_ctx ctx;
+    static int user_role_id = -2;
+    if (user_role_id == -2) {   /* the worker thread only */
+        ctx.engine = s->engine;
+        const char *sp[6] = {"<|im_start|>", "<|im_end|>", "<think>", "</think>",
+                             "<tool_call>", "</tool_call>"};
+        for (int i = 0; i < 6; i++) ctx.special[i] = qwen_ios_single_token(s->engine, sp[i]);
+        /* the role word as the renderer's "<|im_start|>user\n" segment spells it */
+        ds4_tokens t = {0};
+        ds4_tokenize_rendered_chat(s->engine, "<|im_start|>user\n", &t);
+        user_role_id = t.len >= 2 && t.v[0] == ctx.special[0] ? t.v[1] : -1;
+        ds4_tokens_free(&t);
+    }
+    const int n = prefix_kv_points(prompt, live_common, s->kv.opt.prefix_min_tokens,
+                                   ctx.special[0], user_role_id,
+                                   qwen_ios_test_env_on("DS4_TEST_KV_PREFIX_NO_BACKOFF"),
+                                   prefix_tok_class_engine, &ctx, out);
+    if (n > 0)
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: kv cache prefix points n=%d first=%d last=%d live_common=%d prompt=%d",
+                   n, out[0], out[n - 1], live_common, prompt->len);
+    return n;
+}
+
 static int kv_cache_try_load_text(server *s, server_slot *slot,
                                   const char *prompt_text,
+                                  const ds4_tokens *canonical_prompt,
                                   ds4_tokens *effective_prompt,
                                   char **loaded_path_out,
                                   uint8_t *loaded_ext_flags_out,
@@ -12212,6 +12355,37 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
                                            prompt_text, effective_prompt, &lr,
                                            &hooks, responses_protocol);
+    /* qwen_ios prefix KV: a prefix entry is used only when its exact tokens
+     * are the first tokens of this request's own tokenization; the request
+     * then runs on its canonical tokens (the suffix is not re-tokenized from
+     * text), so the result equals a prefill split at the same position.  A
+     * mismatch (a tampered payload, a boundary BPE merges across, a renderer
+     * or tokenizer change behind the same bytes) is a miss and the entry is
+     * dropped so the next request stores a correct one.
+     * DS4_TEST_KV_PREFIX_NO_TOKEN_CHECK=1 skips the check (known-bad). */
+    if (loaded > 0 && lr.reason == DS4_KVSTORE_REASON_PREFIX) {
+        const ds4_tokens *lt = ds4_session_tokens(slot->session);
+        const bool same = canonical_prompt && lt && lt->len == loaded &&
+                          canonical_prompt->len >= loaded &&
+                          !memcmp(lt->v, canonical_prompt->v, (size_t)loaded * sizeof(lt->v[0]));
+        if (!same && !qwen_ios_test_env_on("DS4_TEST_KV_PREFIX_NO_TOKEN_CHECK")) {
+            int at = 0;
+            while (lt && canonical_prompt && at < loaded && at < lt->len &&
+                   at < canonical_prompt->len && lt->v[at] == canonical_prompt->v[at]) at++;
+            ds4_session_invalidate(slot->session);
+            if (lr.path) unlink(lr.path);
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache miss reason=prefix-token-mismatch tokens=%d first_diff=%d file=%s (dropped)",
+                       loaded, at, lr.path ? lr.path : "?");
+            loaded = 0;
+        } else if (effective_prompt && canonical_prompt) {
+            ds4_tokens_free(effective_prompt);
+            ds4_tokens_copy(effective_prompt, canonical_prompt);
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache hit prefix tokens=%d token-check=%s load=%.1f ms",
+                       loaded, same ? "ok" : "SKIPPED(test)", lr.load_ms);
+        }
+    }
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     if (loaded > 0) {
@@ -12227,6 +12401,7 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
                              char **loaded_path_out,
                              uint8_t *loaded_ext_flags_out) {
     return kv_cache_try_load_text(s, slot, req ? req->prompt_text : NULL,
+                                  req ? &req->prompt : NULL,
                                   effective_prompt,
                                   loaded_path_out,
                                   loaded_ext_flags_out,
@@ -13860,7 +14035,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
         ds4_tokens effective = {0};
         int loaded = kv_cache_try_load_text(s, slot,
                                             rendered.ptr ? rendered.ptr : "",
-                                            &effective, &path, NULL, false);
+                                            &canonical, &effective, &path, NULL, false);
         if (loaded == 0) {
             pthread_mutex_lock(&s->inference_mu);
             ds4_session_invalidate(slot->session);
@@ -14542,6 +14717,59 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, server_progress_cb, &progress);
     ds4_session_set_display_progress(slot->session, server_progress_cb, &progress);
 
+    /* qwen_ios prefix KV (qwen_ios_prefix_points): split the prefill at the
+     * recurring fixed prefixes of this prompt and store each as a reason=prefix
+     * entry, so a later request with the same prefix loads it instead of
+     * prefilling it.  Only on the request's canonical tokens (no live / disk
+     * text-tier rebuild in front), and the split points do not depend on what
+     * is on disk, so a prefix loaded later is exactly the state a prefill split
+     * at the same points computes. */
+    int prefix_pts[2] = {0, 0};
+    int n_prefix = 0;
+    if (!multimodal && slot_kv_disk(s, slot) && qwen_ios_prefix_kv_on(s) &&
+        prompt_for_sync->len == j->req.prompt.len &&
+        (prompt_for_sync == &j->req.prompt ||
+         !memcmp(prompt_for_sync->v, j->req.prompt.v,
+                 (size_t)j->req.prompt.len * sizeof(j->req.prompt.v[0]))))
+    {
+        n_prefix = qwen_ios_prefix_points(s, &j->req.prompt, common, prefix_pts);
+    }
+    int prefix_pos = cached;
+    for (int k = 0; k < n_prefix; k++) {
+        const int pt = prefix_pts[k];
+        if (pt <= prefix_pos || pt >= prompt_for_sync->len) continue;
+        ds4_tokens prefix = {0};
+        tokens_copy_prefix(&prefix, prompt_for_sync, pt);
+        const uint64_t lc_sync0 = lifecycle_failures_now();
+        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
+            ds4_tokens_free(&prefix);
+            ds4_tokens_free(&effective_prompt);
+            ds4_session_set_progress(slot->session, NULL, NULL);
+            ds4_session_set_display_progress(slot->session, NULL, NULL);
+            const int kept = bg_prefill_kept(s, slot, j, lc_sync0);
+            if (!kept) kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+            free(disk_cache_path);
+            if (job_cancelled(j)) {
+                request_live_state_clear(s, slot);
+                trace_event(s, trace_id, "cancelled during prefill");
+                return;
+            }
+            if (app_backgrounded() || job_lifecycle_failed(j)) {
+                request_live_state_clear(s, slot);
+                trace_event(s, trace_id, "prefill stopped: app in background");
+                if (kept) server_log(DS4_LOG_DEFAULT, "ds4-server: chat ctx=%s session kept at %d tokens (last completed prefill chunk)", ctx_span, kept);
+                send_background_prefill_stop(s, j, &progress, ctx_span);
+                return;
+            }
+            trace_event(s, trace_id, "prefill failed: %s", err);
+            send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
+            return;
+        }
+        kv_cache_store_live_prefix(s, slot, prompt_for_sync, pt, "prefix");
+        ds4_tokens_free(&prefix);
+        prefix_pos = pt;
+    }
+
     int cold_store_len = 0;
     if (!multimodal && cached == 0 &&
         slot_kv_disk(s, slot) &&
@@ -14554,6 +14782,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                                     ds4_token_assistant(s->engine));
         cold_store_len = anchor >= s->kv.opt.min_tokens ?
                          anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
+        /* qwen_ios prefix KV: the whole-prompt cold copy (a prompt under
+         * align + trim tokens) ends in this request's own text, so no other
+         * request can load it; with a prefix entry written for this prompt it
+         * is only disk churn (~75-115 MiB per quick task).  A cold point at
+         * or before the prefix boundary is the same kind of copy.
+         * DS4_TEST_KV_PREFIX_KEEP_COLD=1 keeps the old copy (bytes A/B). */
+        if (n_prefix > 0 && (cold_store_len == prompt_for_sync->len ||
+                             cold_store_len <= prefix_pos) &&
+            !qwen_ios_test_env_on("DS4_TEST_KV_PREFIX_KEEP_COLD")) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache cold store dropped tokens=%d: prefix entry at %d supersedes it",
+                       cold_store_len, prefix_pts[n_prefix - 1]);
+            cold_store_len = 0;
+        }
     }
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {
@@ -14569,6 +14811,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     if (slot_kv_disk(s, slot) &&
         cold_store_len >= s->kv.opt.min_tokens &&
+        cold_store_len > prefix_pos &&
         cold_store_len < prompt_for_sync->len)
     {
         ds4_tokens prefix = {0};
@@ -17488,6 +17731,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache.boundary_trim_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-boundary-align-tokens")) {
             c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--kv-cache-prefix-min-tokens")) {
+            c.kv_cache.prefix_min_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
             c.kv_cache_reject_different_quant = true;
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
@@ -18837,7 +19082,7 @@ static void test_qwen_ios_sub_slot_no_kv_disk(void) {
     TEST_ASSERT(!kv_cache_store_live_prefix_text(&s, &slots[1], &t, 4, "evict", NULL, 0, NULL));
     TEST_ASSERT(kv_cache_slot_continued_target(&s, &slots[1], 100000) == 0);
     ds4_tokens eff = {0};
-    TEST_ASSERT(kv_cache_try_load_text(&s, &slots[1], "hello", &eff, NULL, NULL, false) == 0);
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slots[1], "hello", NULL, &eff, NULL, NULL, false) == 0);
     TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &slots[1]), 0, 4096, 512) == 0);
     TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &slots[0]), 0, 4096, 512) == 1);
     s.batched_mode = false;   /* single slot: slot 0 path, unchanged */
@@ -18890,7 +19135,7 @@ static void test_qwen_ios_helper_session(void) {
     TEST_ASSERT(!kv_cache_store_live_prefix_text(&s, &helper, &t, 4, "cold", NULL, 0, NULL));
     TEST_ASSERT(kv_cache_slot_continued_target(&s, &helper, 100000) == 0);
     ds4_tokens eff = {0};
-    TEST_ASSERT(kv_cache_try_load_text(&s, &helper, "hello", &eff, NULL, NULL, false) == 0);
+    TEST_ASSERT(kv_cache_try_load_text(&s, &helper, "hello", NULL, &eff, NULL, NULL, false) == 0);
     TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &helper), 0, 4096, 512) == 0);
     TEST_ASSERT(kv_cache_evict_save_wanted(false, true, slot_kv_disk(&s, &main_slot), 0, 4096, 512) == 1);
 
@@ -23986,6 +24231,79 @@ static void test_model_metadata_reports_modalities(void) {
     }
 }
 
+
+/* qwen_ios prefix KV: boundaries from fake token classes. */
+typedef struct { int id; prefix_tok_class c; } fake_tok;
+static bool fake_tok_class(void *ud, int token, prefix_tok_class *out) {
+    const fake_tok *t = ud;
+    for (int i = 0; t[i].id; i++) if (t[i].id == token) { *out = t[i].c; return true; }
+    memset(out, 0, sizeof(*out));
+    return true;   /* plain word piece */
+}
+
+static void test_qwen_ios_prefix_kv_points(void) {
+    enum { IM = 1, USER = 2, NL = 3, NLNL = 4, OPEN = 5, WORD = 6, SPW = 7, ID1 = 8, ID2 = 9 };
+    const fake_tok cls[] = {
+        {IM, {true, false, false}}, {NL, {false, true, true}}, {NLNL, {false, true, true}},
+        {SPW, {false, false, true}}, {0, {false, false, false}},
+    };
+    void *ud = (void *)cls;
+    /* [sys x300] IM USER NL [frame x100] NLNL OPEN WORD ID... */
+    ds4_tokens a = {0}, b = {0};
+    for (int i = 0; i < 300; i++) ds4_tokens_push(&a, WORD);
+    ds4_tokens_push(&a, IM); ds4_tokens_push(&a, USER); ds4_tokens_push(&a, NL);
+    for (int i = 0; i < 100; i++) ds4_tokens_push(&a, i % 7 ? WORD : SPW);
+    ds4_tokens_push(&a, NLNL);             /* 403 */
+    ds4_tokens_push(&a, OPEN);             /* 404: the boundary */
+    ds4_tokens_push(&a, WORD);             /* 405 */
+    ds4_tokens_copy(&b, &a);
+    ds4_tokens_push(&a, ID1); ds4_tokens_push(&a, WORD);
+    ds4_tokens_push(&b, ID2); ds4_tokens_push(&b, WORD);
+    const int common = 406;                /* a and b share 0..405 */
+    TEST_ASSERT(prefix_kv_system_anchor(&a, IM, USER) == 300);
+    TEST_ASSERT(prefix_kv_system_anchor(&a, IM, -1) == -1);
+    /* backoff: from 406 down to the token after "\n\n" (404) */
+    TEST_ASSERT(prefix_kv_backoff(&a, common, fake_tok_class, ud) == 404);
+    int pts[2] = {0, 0};
+    TEST_ASSERT(prefix_kv_points(&a, common, 256, IM, USER, false, fake_tok_class, ud, pts) == 2);
+    TEST_ASSERT(pts[0] == 300 && pts[1] == 404);
+    /* no live session: only the system anchor */
+    TEST_ASSERT(prefix_kv_points(&a, 0, 256, IM, USER, false, fake_tok_class, ud, pts) == 1 && pts[0] == 300);
+    /* min tokens above the anchor: only the common-prefix boundary */
+    TEST_ASSERT(prefix_kv_points(&a, common, 350, IM, USER, false, fake_tok_class, ud, pts) == 1 && pts[0] == 404);
+    /* a common prefix within the minimum gain of the anchor is dropped */
+    TEST_ASSERT(prefix_kv_points(&a, 303, 256, IM, USER, false, fake_tok_class, ud, pts) == 1 && pts[0] == 300);
+    /* known-bad switch: the raw common prefix */
+    TEST_ASSERT(prefix_kv_points(&a, common, 256, IM, USER, true, fake_tok_class, ud, pts) == 2 && pts[1] == 406);
+    /* off */
+    TEST_ASSERT(prefix_kv_points(&a, common, 0, IM, USER, false, fake_tok_class, ud, pts) == 0);
+    /* "\n" followed by a token starting with a space is not a stable split */
+    ds4_tokens c = {0};
+    for (int i = 0; i < 10; i++) ds4_tokens_push(&c, WORD);
+    ds4_tokens_push(&c, NL); ds4_tokens_push(&c, SPW); ds4_tokens_push(&c, WORD);
+    TEST_ASSERT(prefix_kv_backoff(&c, 13, fake_tok_class, ud) == 0);
+    ds4_tokens_free(&a); ds4_tokens_free(&b); ds4_tokens_free(&c);
+
+    /* reason codes, per-reason minimum, numerics tag */
+    kv_disk_cache kc = {0};
+    kc.opt = kv_cache_default_options();
+    TEST_ASSERT(kc.opt.prefix_min_tokens == 256);
+    TEST_ASSERT(ds4_kvstore_reason_code("prefix") == DS4_KVSTORE_REASON_PREFIX);
+    TEST_ASSERT(ds4_kvstore_min_tokens_for_reason(&kc, DS4_KVSTORE_REASON_PREFIX) == 256);
+    TEST_ASSERT(ds4_kvstore_min_tokens_for_reason(&kc, DS4_KVSTORE_REASON_COLD) == 512);
+    kc.opt.prefix_min_tokens = 0;
+    TEST_ASSERT(ds4_kvstore_min_tokens_for_reason(&kc, DS4_KVSTORE_REASON_PREFIX) == INT_MAX);
+    uint8_t f1[DS4_MODEL_FP_BYTES] = {0}, f2[DS4_MODEL_FP_BYTES] = {0}, f3[DS4_MODEL_FP_BYTES] = {0};
+    ds4_kvstore_fold_numerics_tag(f1);
+    ds4_kvstore_fold_numerics_tag(f2);
+    TEST_ASSERT(!memcmp(f1, f2, sizeof(f1)));          /* deterministic */
+    TEST_ASSERT(memcmp(f1, f3, sizeof(f1)) != 0);      /* changes the identity */
+    setenv("DS4_TEST_KV_NUMERICS_TAG", "2", 1);
+    ds4_kvstore_fold_numerics_tag(f3);
+    unsetenv("DS4_TEST_KV_NUMERICS_TAG");
+    TEST_ASSERT(memcmp(f1, f3, sizeof(f1)) != 0);      /* another tag, another identity */
+}
+
 static void test_live_prefix_rewind_target(void) {
     TEST_ASSERT(live_prefix_rewind_target(true, 17, 8, 8) == 7);
     TEST_ASSERT(live_prefix_rewind_target(true, 49826, 48379, 48379) == 48378);
@@ -26255,6 +26573,7 @@ static void ds4_server_unit_tests_run(void) {
     test_model_metadata_clamps_completion_to_context();
     test_model_metadata_reports_modalities();
     test_live_prefix_rewind_target();
+    test_qwen_ios_prefix_kv_points();
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
     test_cancelled_progress_callback_is_inert();
