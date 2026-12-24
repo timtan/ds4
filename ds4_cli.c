@@ -53,6 +53,15 @@ static bool cli_greedy_fast_attention_requested(void) {
     return false;
 }
 
+/* DS4_TEST_IGNORE_EOS=1 (test hook, one-shot CLI only): never stop on a stop
+ * token, so every run decodes exactly -n tokens (fixed-length speed A/B).
+ * Stop tokens are fed back like any other token and the speculative path gets
+ * no EOS id, so the decode path is the same as without the hook.  Off by
+ * default; with it unset the output is unchanged. */
+static bool cli_ignore_eos_requested(void) {
+    return cli_env_flag_enabled("DS4_TEST_IGNORE_EOS", false);
+}
+
 static bool cli_greedy_argmax_requested(bool speculative_requested) {
     if (cli_greedy_fast_attention_requested()) return true;
     if (speculative_requested) return false;
@@ -599,6 +608,8 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
         cli_greedy_argmax_requested(speculative_argmax);
     bool have_greedy_next = false;
     int greedy_next = -1;
+    const bool ignore_eos = cli_ignore_eos_requested();
+    int stops_seen = 0;
     const double t_decode0 = cli_now_sec();
     while (generated < max_tokens && !cli_interrupt_requested()) {
         int token;
@@ -609,7 +620,10 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             token = ds4_session_sample(session, cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
                                        cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng);
         }
-        if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
+        if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) {
+            if (!ignore_eos) break;
+            stops_seen++;
+        }
 
         int toks[17];
         int ntok = 0;
@@ -618,7 +632,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
                 session, token, max_tokens - generated,
-                ds4_token_eos(engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                ignore_eos ? -1 : ds4_token_eos(engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
                 cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
@@ -654,8 +668,12 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
         bool stop = false;
         for (int j = 0; j < ntok; j++) {
             if (ds4_token_is_stop_for_think_mode(engine, toks[j], think_mode)) {
-                stop = true;
-                break;
+                if (ignore_eos) {
+                    if (j > 0) stops_seen++;   /* toks[0] is the token counted above */
+                } else {
+                    stop = true;
+                    break;
+                }
             }
             size_t piece_len = 0;
             ds4_session_note_output(session, toks[j]);
@@ -671,6 +689,9 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     const double t_decode1 = cli_now_sec();
     generation_done(&printer);
     if (cli_interrupt_requested()) cli_interrupt_clear();
+    if (ignore_eos)
+        fprintf(stderr, "ds4: ignore-eos: generated %d of %d tokens, stop tokens passed %d\n",
+                generated, max_tokens, stops_seen);
 
     const double prefill_s = t_prefill1 - t_prefill0;
     const double decode_s = t_decode1 - t_decode0;
