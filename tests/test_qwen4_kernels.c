@@ -5653,6 +5653,11 @@ int main(void) {
         const char *bad = getenv("DS4_TEST_QWEN4_IQ3_CORRUPT");
         const char *te = getenv("DS4_TEST_QWEN4_IQ3_CORRUPT_T");
         const uint32_t T = te ? (uint32_t)atoi(te) : 3u;
+        /* qwen_ios CUDA IQ2 (V): _PART / _SPAN as for IQ2X_CORRUPT.  One byte of
+         * iq3_xxs-grid:up at T=3 escapes (exit 2, already on 3707368, Metal and
+         * CUDA); SPAN=expert flips that grid index in every block of expert 0
+         * and is caught on both.  The gates run every IQ3 fault both ways. */
+        if (!T || !iq_fault_options("DS4_TEST_QWEN4_IQ3")) { fputs("bad IQ3 corruption T / PART / SPAN\n", stderr); return 2; }
         const char *roles[] = {"gate", "up", "down"};
         for (unsigned f = 0; f < sizeof(iq_faults)/sizeof(iq_faults[0]); f++) {
             if (iq_faults[f].type != 18u) continue;
@@ -5663,7 +5668,8 @@ int main(void) {
                 iq_fault = (int)f;
                 iq_role = r;
                 test_moe_types(&arena, 16, 8, 2048, 512, T, r == 2 ? 16u : 18u, r == 2 ? 18u : 12u);
-                fprintf(stderr, "corruption %s at T=%u escaped parity checks\n", bad, T);
+                fprintf(stderr, "corruption %s at T=%u part=%d span=%s escaped parity checks\n", bad, T, iq_part,
+                        iq_fault_expert ? "expert" : "block");
                 return 2;
             }
         }
