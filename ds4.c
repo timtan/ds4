@@ -6157,6 +6157,10 @@ static bool qwen4_metal_iq_expert(uint32_t type) {
 static bool qwen4_extended_iq_expert(uint32_t type) {
 #ifdef DS4_HAS_QWEN4_METAL
     if (qwen4_metal_iq_expert(type)) return true;
+#elif defined(DS4_HAS_QWEN4_GPU) && !defined(DS4_ROCM_BUILD)
+    /* qwen_ios CUDA IQ2: the CUDA routed-expert kernels take IQ2_XS and IQ2_S
+     * (Unsloth UD files); IQ3_S stays Metal-only, ROCm has no kernels. */
+    if (type == DS4_TENSOR_IQ2_XS || type == DS4_TENSOR_IQ2_S) return true;
 #endif
     return type == DS4_TENSOR_IQ3_XXS;
 }
@@ -6172,9 +6176,17 @@ static void tensor_expect_qwen4_expert_layout(
             exit(1);
         }
 #ifndef DS4_HAS_QWEN4_METAL
+#if defined(DS4_HAS_QWEN4_GPU) && !defined(DS4_ROCM_BUILD)
+        if (!qwen4_extended_iq_expert(t->type)) {   /* qwen_ios CUDA IQ2: CUDA takes IQ2_XS / IQ2_S */
+            fprintf(stderr, "ds4: Qwen4 expert %.*s uses %s, which requires a Metal build\n",
+                    (int)t->name.len, t->name.ptr, tensor_type_name(t->type));
+            exit(1);
+        }
+#else
         fprintf(stderr, "ds4: Qwen4 expert %.*s uses %s, which requires a Metal build\n",
                 (int)t->name.len, t->name.ptr, tensor_type_name(t->type));
         exit(1);
+#endif
 #endif
     }
     if (!tensor_is_routed_expert_type(t->type) && !qwen4_extended_iq_expert(t->type) &&

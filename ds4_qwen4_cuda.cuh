@@ -2,6 +2,7 @@
  * and temporary allocations have the same lifetime as the other CUDA paths. */
 
 #include "ds4_qwen4_vision.h"
+#include "ds4_iq2s_tables_cuda.inc"   /* qwen_ios CUDA IQ2: cuda_iq2xs_grid, cuda_iq2s_grid */
 
 namespace qwen4_cuda {
 
@@ -319,6 +320,8 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
     case 12: return n % 256 ? 0 : n / 256 * 144;
     case 16: return n % 256 ? 0 : n / 256 * 66;
     case 18: return n % 256 ? 0 : n / 256 * 98;   /* qwen_ios: IQ3_XXS */
+    case 17: return n % 256 ? 0 : n / 256 * 74;   /* qwen_ios CUDA IQ2: IQ2_XS */
+    case 22: return n % 256 ? 0 : n / 256 * 82;   /* qwen_ios CUDA IQ2: IQ2_S */
     case 13: return n % 256 ? 0 : n / 256 * 176;  /* qwen_ios q56k: Q5_K (dense) */
     case 14: return n % 256 ? 0 : n / 256 * 210;  /* qwen_ios q56k: Q6_K (dense) */
     default: return 0;
@@ -374,6 +377,90 @@ static int q56k_test_bad(unsigned type) {
            cuda_ok(cudaDeviceSynchronize(), "Q56K bad flag sync");
 }
 
+/* qwen_ios CUDA IQ2 test hook (known-bad): DS4_TEST_CUDA_IQ2X_BAD_GRID=<17|22>:N
+ * swaps the first N adjacent pairs of the device IQ2_XS (17, N in 1..256) or
+ * IQ2_S (22, N in 1..512) grid once, before the first dispatch of that type;
+ * 17:256 and 22:512 swap the whole table.  Unset: nothing is touched.  A
+ * malformed value fails every IQ2_XS / IQ2_S dispatch, so a typo cannot turn
+ * a known-bad run into a clean one. */
+static int iq2x_test_grid(unsigned type) {
+    static std::atomic<int> done{0};
+    if ((type != 17 && type != 22) || done.load(std::memory_order_acquire)) return 1;
+    const char *e = getenv("DS4_TEST_CUDA_IQ2X_BAD_GRID");
+    if (!e || !e[0]) { done.store(1, std::memory_order_release); return 1; }
+    char *end = NULL;
+    const long t = strtol(e, &end, 10);
+    long n = 0;
+    if (*end == ':') n = strtol(end + 1, &end, 10);
+    const long entries = t == 17 ? 512 : 1024;
+    if ((t != 17 && t != 22) || *end || n < 1 || n > entries / 2) {
+        fprintf(stderr, "ds4: DS4_TEST_CUDA_IQ2X_BAD_GRID=%s: expected 17:N (N 1..256) or 22:N (N 1..512)\n", e);
+        return 0;
+    }
+    if ((unsigned)t != type) return 1;   /* wait for the named type */
+    /* Exactly one caller swaps (CAS): a second swap would restore the grid. */
+    int expected = 0;
+    if (!done.compare_exchange_strong(expected, 1)) return 1;
+    uint64_t grid[1024];
+    const size_t bytes = (size_t)entries * sizeof(uint64_t);
+    if (!cuda_ok(cudaDeviceSynchronize(), "IQ2X grid sync") ||
+        !cuda_ok(t == 17 ? cudaMemcpyFromSymbol(grid, cuda_iq2xs_grid, bytes)
+                         : cudaMemcpyFromSymbol(grid, cuda_iq2s_grid, bytes), "IQ2X grid read")) return 0;
+    for (long i = 0; i < n; i++) {
+        const uint64_t s = grid[2 * i]; grid[2 * i] = grid[2 * i + 1]; grid[2 * i + 1] = s;
+    }
+    fprintf(stderr, "ds4: TEST known-bad: DS4_TEST_CUDA_IQ2X_BAD_GRID=%ld:%ld swapped %s grid pairs\n",
+            t, n, t == 17 ? "IQ2_XS" : "IQ2_S");
+    return cuda_ok(t == 17 ? cudaMemcpyToSymbol(cuda_iq2xs_grid, grid, bytes)
+                           : cudaMemcpyToSymbol(cuda_iq2s_grid, grid, bytes), "IQ2X grid write") &&
+           cuda_ok(cudaDeviceSynchronize(), "IQ2X grid sync");
+}
+
+/* qwen_ios CUDA IQ2 coverage (skip != pass): every successful routed-expert
+ * or matrix dispatch adds one to counts[type][family].  The kernel tests read
+ * the cells through ds4_gpu_qwen4_test_type_count; with
+ * DS4_TEST_CUDA_QWEN4_TYPE_COUNTS=1 the nonzero cells are also printed at
+ * exit ("ds4: TYPE_COUNTS type=<id> family=<name> n=<count>").  One relaxed
+ * host-side add per launch; no kernel changes. */
+enum {
+    FAMILY_MOE_MV, FAMILY_HALF_NT32, FAMILY_HALF_NT64, FAMILY_HALF_NT96, FAMILY_Q4_REGISTER,
+    FAMILY_MATRIX_REG, FAMILY_MATRIX_EXPERT, FAMILY_MATRIX_TC_DENSE, FAMILY_MATRIX_DENSE, FAMILY_COUNT
+};
+static const char *const family_names[FAMILY_COUNT] = {
+    "moe_mv", "half_tile_nt32", "half_tile_nt64", "half_tile_nt96", "q4_register",
+    "matrix_reg", "matrix", "matrix_tc_dense", "matrix_dense",
+};
+static std::atomic<unsigned long long> type_counts[64][FAMILY_COUNT];
+
+static void type_counts_print(void) {
+    for (unsigned t = 0; t < 64; t++)
+        for (unsigned f = 0; f < FAMILY_COUNT; f++) {
+            const unsigned long long n = type_counts[t][f].load(std::memory_order_relaxed);
+            if (n) fprintf(stderr, "ds4: TYPE_COUNTS type=%u family=%s n=%llu\n", t, family_names[f], n);
+        }
+}
+
+static int counted(int ok, unsigned type, unsigned family) {
+    static std::atomic<int> armed{0};
+    if (!armed.load(std::memory_order_relaxed) && !armed.exchange(1)) {
+        const char *e = getenv("DS4_TEST_CUDA_QWEN4_TYPE_COUNTS");
+        if (e && !strcmp(e, "1")) atexit(type_counts_print);
+    }
+    if (ok && type < 64) type_counts[type][family].fetch_add(1, std::memory_order_relaxed);
+    return ok;
+}
+
+/* qwen_ios CUDA IQ2: rows per matrix_half_tile block.  The host's block count
+ * and the kernel's template argument both come from here (review item 6).
+ * NT=64 takes 128 rows for every type except Q2_K (10) and Q4_K (12), which
+ * stay at 64; NT=32 is 64 rows for all.  IQ2_XS / IQ2_S read the grid from
+ * global memory (value4), so they take the 128-row NT=64 tile like IQ2_XXS;
+ * staging the 4 / 8 KiB grid at 64 rows measured the same prefill on GB10
+ * (K2, 2026-12-24). */
+static constexpr unsigned half_tile_nr(unsigned type, unsigned nt) {
+    return nt == 64 && type != 10 && type != 12 ? 128 : 64;
+}
+
 __device__ __forceinline__ float sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
     return x;
@@ -397,6 +484,43 @@ __device__ __forceinline__ float sigmoid(float x) {
 __device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
 __device__ __forceinline__ float softplus(float x) {
     return x > 20 ? x : x < -20 ? expf(x) : log1pf(expf(x));
+}
+
+/* qwen_ios CUDA IQ2: one 8-value group of an IQ2_XS (74-byte) or IQ2_S
+ * (82-byte) super-block of 256 values; ib32 is the 32-value sub-block, j the
+ * group (0..3) in it.  Decode follows llama.cpp dequantize_row_iq2_xs/s (MIT):
+ * the same products as Metal's qwen4_iq_group8 and the CPU reference
+ * (ds4.c qwen4_ref_row).  The blocks are only 2-byte aligned, so this makes
+ * byte and u16 reads only.  IQ2_XS: u16 qs[32] (low 9 bits grid index, high 7
+ * a ksigns_iq2xs index), scales at 66.  IQ2_S: qs[0..31] low 8 grid bits,
+ * qs[32..63] the sign bytes, qh[8] at 66 (2 high grid bits per group),
+ * scales at 74.  Value v of the group is dl * byte v of grid, negated when
+ * bit v of signs is set. */
+struct iq2x8 { uint64_t grid; unsigned signs; float dl; };
+
+/* Staging is an explicit opt-in: only a kernel that holds the full table
+ * (512 entries for 17, 1024 for 22) passes it here. */
+__device__ __forceinline__ iq2x8 iq2x_group8_staged(const uint8_t *blk, unsigned ib32, unsigned j,
+        unsigned type, const uint64_t *grid) {
+    iq2x8 g;
+    const unsigned k = 4 * ib32 + j;
+    if (type == 17) {
+        const unsigned q = ((const uint16_t *)(blk + 2))[k];
+        g.grid = grid[q & 511];
+        g.signs = cuda_ksigns_iq2xs[q >> 9];
+    } else {
+        const unsigned high = (blk[66 + ib32] >> (2 * j)) & 3;
+        g.grid = grid[blk[2 + k] | (high << 8)];
+        g.signs = blk[34 + k];
+    }
+    const unsigned scale = blk[(type == 17 ? 66 : 74) + ib32];
+    g.dl = dev_f16_to_f32(*(const uint16_t *)blk) * (.5f + (float)((scale >> (4 * (j / 2))) & 15)) * .25f;
+    return g;
+}
+
+/* The default: the global (__device__) grid. */
+__device__ __forceinline__ iq2x8 iq2x_group8(const uint8_t *blk, unsigned ib32, unsigned j, unsigned type) {
+    return iq2x_group8_staged(blk, ib32, j, type, type == 17 ? cuda_iq2xs_grid : cuda_iq2s_grid);
 }
 
 /* These readers preserve the GGUF values, including padded Q2_K down rows.
@@ -472,6 +596,16 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
         const float g = (float)((grid >> (8 * (k % 4))) & 255);
         return db * ((signs >> k) & 1 ? -g : g);
     }
+    if (TYPE == 17 || TYPE == 22) {
+        /* qwen_ios CUDA IQ2: IQ2_XS / IQ2_S, see iq2x_group8.  grid_table and
+         * sign_table are ignored on purpose: the kernels' shared tables hold
+         * one entry unless a kernel stages the full grid (review item 6). */
+        const uint8_t *b = (const uint8_t *)row + (i / 256) * (TYPE == 17 ? 74 : 82);
+        const unsigned j = i % 256, k = j % 8;
+        const iq2x8 g = iq2x_group8(b, j / 32, j % 32 / 8, TYPE);
+        const float v = (float)((g.grid >> (8 * k)) & 255);
+        return g.dl * ((g.signs >> k) & 1 ? -v : v);
+    }
     if (TYPE == 13) {
         /* qwen_ios q56k: Q5_K, 176-byte super-blocks: f16 d, f16 dmin, the
          * Q4_K 6-bit scale/min pairs, qh[32] (bit g of qh[l] = element
@@ -518,6 +652,8 @@ __device__ __forceinline__ float scalar(const char *row, unsigned i, unsigned ty
     case 12: return value<12>(row, i);
     case 16: return value<16>(row, i);
     case 18: return value<18>(row, i);
+    case 17: return value<17>(row, i);   /* qwen_ios CUDA IQ2 (no shipped shared expert uses them) */
+    case 22: return value<22>(row, i);
     case 13: return value<13>(row, i);   /* qwen_ios q56k: Q5_K/Q6_K shared expert */
     case 14: return value<14>(row, i);
     default: return 0;
@@ -588,6 +724,18 @@ __device__ __forceinline__ float4 value4(const char *row, unsigned i,
         for (unsigned k = 0; k < 4; k++) {
             const float g = (float)((grid>>(8*k))&255);
             v[k] = db*((signs>>k)&1 ? -g : g);
+        }
+    } else if (TYPE == 17 || TYPE == 22) {
+        /* qwen_ios CUDA IQ2: four values from one half of a group (i % 4 == 0),
+         * always from the global grid; see value<17/22>. */
+        const uint8_t *b = (const uint8_t *)row+(i/256)*(TYPE == 17 ? 74 : 82);
+        const unsigned j = i%256, h = (j%8)/4;
+        const iq2x8 g = iq2x_group8(b,j/32,(j%32)/8,TYPE);
+        const unsigned grid = (unsigned)(g.grid>>(32*h)), signs = g.signs>>(4*h);
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            const float q = (float)((grid>>(8*k))&255);
+            v[k] = g.dl*((signs>>k)&1 ? -q : q);
         }
     } else if (TYPE == 10 || TYPE == 12) {
         const unsigned j = i%256;
@@ -740,7 +888,7 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
-    if (!iq3_test_grid(type)) return 0;
+    if (!iq3_test_grid(type) || !iq2x_test_grid(type)) return 0;
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
 #define QWEN_MOE_CALL(TYPE, BF16) \
@@ -755,11 +903,12 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         else { QWEN_MOE_CALL(12, false); }
         break;
     QWEN_MOE(16); QWEN_MOE(18); QWEN_MOE(30); QWEN_MOE(39);
+    QWEN_MOE(17); QWEN_MOE(22);   /* qwen_ios CUDA IQ2 */
     default: return 0;
     }
 #undef QWEN_MOE
 #undef QWEN_MOE_CALL
-    return launched();
+    return counted(launched(), type, FAMILY_MOE_MV);
 }
 
 __global__ void moe_reduce(float *out, float *R, const float *inj, const float *part,
@@ -1048,8 +1197,13 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     __half (*a)[72] = (__half (*)[72])tile.ab;
     __half (*u)[72] = a+NR;
     __half (*b)[72] = a+NR+(DOWN ? 0 : NR);
+    /* Only IQ2_XXS / IQ3_XXS stage their grids.  For every other type these
+     * are one entry that value4 never indexes (IQ2_XS / IQ2_S read the
+     * global grid, review item 6). */
     __shared__ uint64_t grid_table[TYPE == 16 || TYPE == 18 ? 256 : 1];
     __shared__ uint8_t sign_table[TYPE == 16 || TYPE == 18 ? 128 : 1];
+    static_assert(sizeof(Tile)+sizeof(grid_table)+sizeof(sign_table) <= 48*1024,
+                  "matrix_half_tile: static shared memory over 48 KiB");
     if (TYPE == 16 || TYPE == 18) {
         for (unsigned i = tid; i < 256; i += 256)
             grid_table[i] = TYPE == 16 ? cuda_iq2xxs_grid[i] : (uint64_t)cuda_iq3xxs_grid[i];
@@ -1262,12 +1416,12 @@ static bool qwen4_exact_moe_prefill(void) {
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
-    if (!iq3_test_grid(type)) return 0;
+    if (!iq3_test_grid(type) || !iq2x_test_grid(type)) return 0;
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
         if (lists && !g_quality_mode && !qwen4_exact_moe_prefill() &&
-            (type == 16 || type == 18 || type == 10 || type == 12 || type == 39)) {
+            (type == 16 || type == 18 || type == 17 || type == 22 || type == 10 || type == 12 || type == 39)) {
             /* The 35B routes eight slots over 256 experts. At 1536 tokens
              * and up, 64x64 tiles balance token padding and weight reuse. */
             const bool q4_35b = type == 12 && NE == 256 && NS == 8;
@@ -1281,8 +1435,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             const bool reg = q4_35b && NO == 8 &&
                 !(((uintptr_t)x | (uintptr_t)w0 | (uintptr_t)w1) & 15) &&
                 (down ? K == 512 && M == 2048 : K == 2048 && M == 512);
-            const unsigned nr = reg ? (down ? 128 : 64) :
-                nt == 64 && type != 10 && type != 12 ? 128 : 64;
+            const unsigned nr = reg ? (down ? 128 : 64) : half_tile_nr(type, nt);
             const uint64_t blocks = (((uint64_t)T*NS+nt-1)/nt+NE)*((M+nr-1)/nr);
             if (blocks > INT_MAX) return 0;
             if (reg) {
@@ -1295,17 +1448,24 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
                     else QWEN_Q4(false,32);
                 }
 #undef QWEN_Q4
-                return launched();
+                return counted(launched(), type, FAMILY_Q4_REGISTER);
             }
 #define QWEN_HALF(TYPE, DOWN) \
-            if (TYPE == 12 && nt == 96) matrix_half_tile<12,DOWN,96><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-            else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 || TYPE == 12 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-            else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
+            if (TYPE == 12 && nt == 96) matrix_half_tile<12,DOWN,96,half_tile_nr(12,96)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+            else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,half_tile_nr(TYPE,64)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+            else matrix_half_tile<TYPE,DOWN,32,half_tile_nr(TYPE,32)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
 #define QWEN_HALF_TYPE(TYPE) case TYPE: if (down) { QWEN_HALF(TYPE,true); } else { QWEN_HALF(TYPE,false); } break
-            switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(18); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
+            /* qwen_ios CUDA IQ2: a type let in by the condition above but
+             * missing here used to launch nothing and still report success. */
+            switch (type) {
+            QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(18); QWEN_HALF_TYPE(17); QWEN_HALF_TYPE(22);
+            QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39);
+            default: return 0;
+            }
 #undef QWEN_HALF_TYPE
 #undef QWEN_HALF
-            return launched();
+            return counted(launched(), type,
+                           nt == 96 ? FAMILY_HALF_NT96 : nt == 64 ? FAMILY_HALF_NT64 : FAMILY_HALF_NT32);
         }
         unsigned *tiles = NULL;
         dim3 tcgrid((M+63)/64,1,std::min(8u,(T+15)/16));
@@ -1327,10 +1487,11 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         QWEN_TC(0); QWEN_TC(1); QWEN_TC(2); QWEN_TC(8); QWEN_TC(10);
         QWEN_TC(12); QWEN_TC(16); QWEN_TC(18); QWEN_TC(30); QWEN_TC(39);
         QWEN_TC(13); QWEN_TC(14);   /* qwen_ios q56k */
+        QWEN_TC(17); QWEN_TC(22);   /* qwen_ios CUDA IQ2 */
         default: return 0;
         }
 #undef QWEN_TC
-        return launched();
+        return counted(launched(), type, lists ? FAMILY_MATRIX_REG : FAMILY_MATRIX_TC_DENSE);
     }
 #define QWEN_MM(TYPE) case TYPE: \
     if (!lists) matrix<TYPE,false,false><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb); \
@@ -1340,10 +1501,11 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     QWEN_MM(0); QWEN_MM(1); QWEN_MM(2); QWEN_MM(8); QWEN_MM(10);
     QWEN_MM(12); QWEN_MM(16); QWEN_MM(18); QWEN_MM(30); QWEN_MM(39);
     QWEN_MM(13); QWEN_MM(14);   /* qwen_ios q56k */
+    QWEN_MM(17); QWEN_MM(22);   /* qwen_ios CUDA IQ2 */
     default: return 0;
     }
 #undef QWEN_MM
-    return launched();
+    return counted(launched(), type, lists ? FAMILY_MATRIX_EXPERT : FAMILY_MATRIX_DENSE);
 }
 
 template<unsigned TYPE>
@@ -1462,7 +1624,7 @@ __global__ void matvec_q8(float *out, const char *w, const float *x,
 
 static int matvec_dispatch(float *out, const char *w, const float *x,
                            unsigned type, unsigned T, unsigned K, unsigned M) {
-    if (!iq3_test_grid(type)) return 0;
+    if (!iq3_test_grid(type) || !iq2x_test_grid(type)) return 0;
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
@@ -1691,7 +1853,7 @@ static int dense_q8_blas(float *out, const float *x, const char *w,
  * of each projection. cuBLAS uses FP32 math, including FP32 activations. */
 static int dense_blas(float *out, const float *x, const char *w,
         unsigned type, unsigned T, unsigned K, unsigned M) {
-    if (!iq3_test_grid(type)) return 0;
+    if (!iq3_test_grid(type) || !iq2x_test_grid(type)) return 0;
     const unsigned tile = std::min(M, (unsigned)std::max(UINT64_C(1), (UINT64_C(64)*1024*1024)/((uint64_t)K*4)));
     float *scratch = type ? (float *)cuda_tmp_alloc((uint64_t)tile*K*4, "Qwen dense FP32 tile") : NULL;
     if (type && !scratch) return 0;
@@ -2271,6 +2433,32 @@ extern "C" int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *dst,
 /* Test only: the device IQ3_XXS grid, for a direct compare with the CPU table. */
 extern "C" int ds4_gpu_qwen4_test_iq3_grid(uint32_t out[256]) {
     return cuda_ok(cudaMemcpyFromSymbol(out, cuda_iq3xxs_grid, 256 * sizeof(uint32_t)), "IQ3 grid test read");
+}
+
+/* Test only (qwen_ios CUDA IQ2): the device IQ2_XS (type 17, n = 512) or
+ * IQ2_S (type 22, n = 1024) grid, for G1a's compare with the CPU and the
+ * vendored llama.cpp tables.  Any other (type, n) fails.  Runs the
+ * BAD_GRID hook first, as a dispatch would, so the readback shows the
+ * table the kernels read. */
+extern "C" int ds4_gpu_qwen4_test_iq2x_grid(uint32_t type, uint64_t *out, uint32_t n) {
+    if (!out || !((type == 17 && n == 512) || (type == 22 && n == 1024))) return 0;
+    if (!qwen4_cuda::iq2x_test_grid(type)) return 0;
+    return cuda_ok(cudaDeviceSynchronize(), "IQ2X grid test sync") &&
+           cuda_ok(type == 17 ? cudaMemcpyFromSymbol(out, cuda_iq2xs_grid, (size_t)n * sizeof(uint64_t))
+                              : cudaMemcpyFromSymbol(out, cuda_iq2s_grid, (size_t)n * sizeof(uint64_t)),
+                   "IQ2X grid test read");
+}
+
+/* Test only (qwen_ios CUDA IQ2): the dispatch counters (see counted()).
+ * family_name returns NULL past the last family, so a test can check its
+ * own copy of the names against these. */
+extern "C" const char *ds4_gpu_qwen4_test_family_name(uint32_t family) {
+    return family < qwen4_cuda::FAMILY_COUNT ? qwen4_cuda::family_names[family] : NULL;
+}
+
+extern "C" unsigned long long ds4_gpu_qwen4_test_type_count(uint32_t type, uint32_t family) {
+    return type < 64 && family < qwen4_cuda::FAMILY_COUNT ?
+        qwen4_cuda::type_counts[type][family].load(std::memory_order_relaxed) : 0;
 }
 
 extern "C" void ds4_gpu_qwen4_set_rope(const float *freq, uint32_t n, float scale) {
