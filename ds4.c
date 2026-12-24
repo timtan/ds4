@@ -5779,10 +5779,22 @@ static bool ds4_streaming_prefill_headroom_bytes(
 }
 
 /* qwen_ios patch (C7): expert-cache size classes for Qwen4 SSD streaming.
- * Up to three per-expert (gate, down) byte sizes, most common first; every
+ * Up to four per-expert (gate, down) byte sizes, most common first; every
  * layer whose size is one of them is served by the cache.  Other models and
- * DS4_STREAM_EXPERT_SINGLE_CLASS=1 keep the single dominant class. */
-enum { DS4_EXPERT_MAX_CLASSES = 3 };
+ * DS4_STREAM_EXPERT_SINGLE_CLASS=1 keep the single dominant class.
+ * The loop covers every layer, including the Qwen4 MTP/nextn layer (blk.40).
+ * Four, not three: a GGUF whose 40 main layers already use three sizes (UD
+ * t16h8: 0.805 / 1.023 / 0.898 MiB) has an MTP layer of a fourth size
+ * (IQ3_XXS + Q4_K, 1.328 MiB); with a cap of three it fell out of every class
+ * and each draft step read its 8 experts through mapped views (handshake
+ * fallback).  With at most three sizes in total the layout is unchanged.
+ * DS4_QWEN4_TEST_CLASSES3=1 restores the old cap of three (known-bad test). */
+enum { DS4_EXPERT_MAX_CLASSES = 4 };
+static uint32_t ds4_expert_max_classes(void) {
+    static int cap = -1;
+    if (cap < 0) cap = getenv("DS4_QWEN4_TEST_CLASSES3") ? 3 : DS4_EXPERT_MAX_CLASSES;
+    return (uint32_t)cap;
+}
 typedef struct {
     uint32_t n;
     uint64_t gate[DS4_EXPERT_MAX_CLASSES], down[DS4_EXPERT_MAX_CLASSES];
@@ -5806,7 +5818,7 @@ static uint32_t ds4_expert_classes_of(const ds4_weights *w, ds4_expert_classes *
         cnt[k]++;
     }
     /* most layers first; ties keep the earliest layer's size */
-    for (uint32_t c = 0; c < DS4_EXPERT_MAX_CLASSES && c < n; c++) {
+    for (uint32_t c = 0; c < ds4_expert_max_classes() && c < n; c++) {
         uint32_t best = UINT32_MAX;
         for (uint32_t k = 0; k < n; k++) {
             bool taken = false;

@@ -1369,8 +1369,9 @@ static uint64_t g_stream_expert_cache_slab_slot_bytes;
  * slot budget; LRU victims are always taken from the same class (entries are
  * reused only for the same gate/down byte sizes).  Budgets: the configured
  * expert count is converted to bytes with class 0's slot size and split
- * statically by (#layers x slot bytes) per class. */
-enum { DS4_STREAM_EXPERT_MAX_CLASSES = 3 };
+ * statically by (#layers x slot bytes) per class, so every cached layer,
+ * the one-layer MTP class included, gets the same bytes per layer. */
+enum { DS4_STREAM_EXPERT_MAX_CLASSES = 4 };
 static uint32_t g_sec_n_classes;
 static uint64_t g_sec_class_gate[DS4_STREAM_EXPERT_MAX_CLASSES];
 static uint64_t g_sec_class_down[DS4_STREAM_EXPERT_MAX_CLASSES];
@@ -5134,7 +5135,7 @@ void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
     g_stream_expert_cache_expert_bytes = bytes;
 }
 
-/* qwen_ios patch (C7): register up to three expert size classes (class 0 =
+/* qwen_ios patch (C7): register up to four expert size classes (class 0 =
  * the dominant one, which also sizes the configured expert-count budget).
  * n = 0 restores the single-class cache.  Clears the cache. */
 void ds4_gpu_set_streaming_expert_cache_classes(uint32_t n, const uint64_t *gate_bytes,
