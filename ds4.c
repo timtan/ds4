@@ -5788,12 +5788,16 @@ static bool ds4_streaming_prefill_headroom_bytes(
  * (IQ3_XXS + Q4_K, 1.328 MiB); with a cap of three it fell out of every class
  * and each draft step read its 8 experts through mapped views (handshake
  * fallback).  With at most three sizes in total the layout is unchanged.
- * DS4_QWEN4_TEST_CLASSES3=1 restores the old cap of three (known-bad test). */
+ * The fourth class exists only when the engine drafts (--mtp): without a draft
+ * nothing would ever fill it, its slots would be wasted, and decode borrow
+ * (which waits until every class is allocated) would never open.
+ * DS4_QWEN4_TEST_CLASSES3 (present) restores the old cap of three (known-bad test). */
 enum { DS4_EXPERT_MAX_CLASSES = 4 };
+static bool g_ds4_expert_mtp_class;   /* set at engine open from opt->glm_mtp */
 static uint32_t ds4_expert_max_classes(void) {
     static int cap = -1;
     if (cap < 0) cap = getenv("DS4_QWEN4_TEST_CLASSES3") ? 3 : DS4_EXPERT_MAX_CLASSES;
-    return (uint32_t)cap;
+    return g_ds4_expert_mtp_class ? (uint32_t)cap : 3u;
 }
 typedef struct {
     uint32_t n;
@@ -61017,9 +61021,14 @@ static bool qwen4_hc_inject_type_ok(uint32_t type) {
 
 /* Every dense type the graph accepts is an HC up type: the fused kernel for
  * its four types, the dense route for the rest (Q4_0, Q4_K, and any type
- * added to qwen4_graph_dense_ok later). */
+ * added to qwen4_graph_dense_ok later).  ROCm's gate/mix has only the four
+ * (rocm/ds4_rocm_qwen4.cuh): refuse at load, not at the first token. */
 static bool qwen4_graph_hc_up_ok(const ds4_tensor *t) {
+#ifdef DS4_ROCM_BUILD
+    return t && qwen4_hc_up_legacy_type(t->type) && qwen4_graph_dense_ok(t);
+#else
     return qwen4_graph_dense_ok(t);
+#endif
 }
 
 /* expert types the tiled prefill GEMM stages (kernel_qwen4_moe_mm_*) */
@@ -76588,6 +76597,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->backend = opt->backend;
     e->quality = opt->quality;
     e->glm_mtp = opt->glm_mtp;
+    g_ds4_expert_mtp_class = opt->glm_mtp;
     e->glm_mtp_timing = opt->glm_mtp_timing;
     e->dspark = opt->dspark;
     e->dspark_strict = opt->dspark_strict;
