@@ -77431,16 +77431,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = NULL;
             return 1;
         }
+        ds4_gpu_set_quality(e->quality);
+        ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
+        ds4_gpu_set_ssd_streaming(e->ssd_streaming);
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-        /* qwen_ios R10: DS4_QWEN4_KBENCH=1 times the routed-expert matvecs per type (diagnostic). */
+        /* qwen_ios R10: DS4_QWEN4_KBENCH=1 times the routed-expert matvecs per type
+         * (diagnostic), after the dispatch state is set and before the model is mapped. */
         if (getenv("DS4_QWEN4_KBENCH")) {
             const int kb_ok = ds4_gpu_qwen4_kernel_bench();
             if (getenv("DS4_QWEN4_KBENCH_EXIT")) exit(kb_ok ? 0 : 1);   /* bench-only runs */
         }
 #endif
-        ds4_gpu_set_quality(e->quality);
-        ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
-        ds4_gpu_set_ssd_streaming(e->ssd_streaming);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         /* Device selection must precede the Spark-specific default. Keep
          * unmeasured layouts and checkpoints on their existing policy. */
