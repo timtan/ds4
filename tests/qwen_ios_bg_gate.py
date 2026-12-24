@@ -255,11 +255,16 @@ def run_baseline(args, tmp):
     srv = Server(args.server, args.model, tmp / "baseline.log", {"DS4_LOCK_FILE": str(tmp / "b.lock")})
     try:
         out = {}
+
+        def ok(k, res):   # a failed or empty baseline would make every "== baseline" check meaningless
+            st, text, fin, _ = res
+            assert st == 200 and text and fin in ("stop", "length"), (k, st, fin, text[:60])
+            out[k] = text
         for k in ("prefill", "decode"):
-            out[k] = request(srv.url, PROMPTS[k], N_CMP[k])[1]
-        out["helper"] = request(srv.url, PROMPTS["helper"], N_CMP["helper"], slot=1)[1]
-        out["t1"] = request(srv.url, PROMPTS["t1"], N_CMP["t1"])[1]
-        out["t2"] = request(srv.url, t2_messages(out["t1"]), 48)[1]
+            ok(k, request(srv.url, PROMPTS[k], N_CMP[k]))
+        ok("helper", request(srv.url, PROMPTS["helper"], N_CMP["helper"], slot=1))
+        ok("t1", request(srv.url, PROMPTS["t1"], N_CMP["t1"]))
+        ok("t2", request(srv.url, t2_messages(out["t1"]), 48))
         return out
     finally:
         srv.stop()
@@ -275,7 +280,8 @@ def run_gate(args, tmp, base, gate_on, cases):
     res = {}
     try:
         # warm both slots' expert cache a little and create the helper once (cap state like the app)
-        request(srv.url, PROMPTS["t1"], 4)
+        w = request(srv.url, PROMPTS["t1"], 4)
+        assert w[0] == 200 and w[2] in ("stop", "length"), ("warm-up", w[0], w[2])
         for case in ("prefill", "decode", "helper", "capshrink", "capgrow"):
             start = srv.mark()
             r = {"case": case}
@@ -467,7 +473,7 @@ def run_bgfail(args, tmp, base):
     srv = Server(args.server, args.model, tmp / "bgfail.log", env, extra)
     try:
         st, a1, _, _ = request(srv.url, PROMPTS["t1"], N_CMP["t1"])
-        r["t1_equal"] = a1 == base["t1"]
+        r["t1_equal"] = st == 200 and bool(a1) and a1 == base["t1"]
         srv.wait_log(r"kv cache stored tokens=\d+ trimmed=\d+ reason=cold")
         shutil.copytree(kv, snap)   # the store before turn 2
         start = srv.mark()
@@ -542,7 +548,7 @@ def run_bgfail(args, tmp, base):
             st, a2c, _, _ = request(srv.url, t2_messages(a1), 48)
             log = srv.text()
             r["corrupt_rejected"] = bool(re.search(r"kv cache[^\n]*(reject|invalid|corrupt|failed|mismatch)", log))
-            r["corrupt_differs"] = a2c != (ref_t2 if live_ref is None else live_ref)
+            r["corrupt_differs"] = st == 200 and a2c != (ref_t2 if live_ref is None else live_ref)
             r["corrupt_caught"] = r["corrupt_rejected"] or r["corrupt_differs"]
         finally:
             srv.stop()
@@ -567,8 +573,8 @@ def cs_prompt():
 def cs_baseline(args, tmp, msgs, tag="cs-baseline"):
     srv = Server(args.server, args.model, tmp / f"{tag}.log", {"DS4_LOCK_FILE": str(tmp / f"{tag}.lock")})
     try:
-        st, text, _, _ = request(srv.url, msgs, CS_N)
-        assert st == 200, st
+        st, text, fin, _ = request(srv.url, msgs, CS_N)
+        assert st == 200 and text and fin in ("stop", "length"), (st, fin, text[:60])
         return text
     finally:
         srv.stop()
@@ -709,6 +715,18 @@ def run_chunksave(args, tmp, base_text, mode, k, msgs=None):
     return r
 
 
+def cs_bad_reason(r, mode, k):
+    """The chunk-save known-bad failed the check it is meant to fail (not just any check)."""
+    want = k * 512
+    if mode == "bad":        # stores the wrong length
+        return r["server_kept"] != want or r["bg_save"] != ["stored", want]
+    if mode == "badstate":   # right length, wrong state: the reload hits it and answers differently
+        return r["bg_save"] == ["stored", want] and r["reload_hit_tokens"] == want and not r["reload_equal"]
+    if mode == "off":        # no background chunk save at all
+        return r["bg_save"] is None or r["bg_save"][0] != "stored"
+    return False
+
+
 HSLEAK_CAPS = [2979, 1069, 3282, 1325, 2405, 1069, 2676, 1325]
 AUDIT_RE = r"cache audit (\w+): slots (\d+) entries (\d+) free (\d+) unused (\d+) lost (-?\d+) standalone (\d+)"
 
@@ -738,7 +756,7 @@ def run_hsleak(args, tmp, tag, iters, extra_env):
             st, text, finish, err = request(srv.url, PROMPTS["decode"], 400, stream=True, on_token=on_tok)
             if fired.is_set():
                 srv.wait_log(r"test app active again", start=start, timeout=120)
-                r["turn_errors"] += st != 200 or finish not in ("background", "stop", "length")
+                r["turn_errors"] += st != 200 or finish not in ("background", "stop", "length") or err is not None
             else:   # died before token k (the known-bad does, once enough slots leaked): never went to the background
                 r["turn_errors"] += 1
             msgs = [SYS, {"role": "user", "content": long_text(2 + (i * 5) % 18, f"L{i}") + "\n\nSummarize briefly."}]
@@ -754,8 +772,8 @@ def run_hsleak(args, tmp, tag, iters, extra_env):
         srv.stop()
     audits = re.findall(AUDIT_RE, log)
     r["audits"] = len(audits)
-    r["max_lost"] = max((int(a[5]) for a in audits), default=None)
-    r["max_standalone"] = max((int(a[6]) for a in audits), default=None)
+    r["max_lost"] = max((abs(int(a[5])) for a in audits), default=None)   # abs: a negative count is wrong too
+    r["max_standalone"] = max((abs(int(a[6])) for a in audits), default=None)
     r["leaked"] = bool(r["max_lost"] or r["max_standalone"])   # the leak itself, as the audit sees it (not a request that merely failed)
     r["service_failed"] = len(re.findall(r"handshake2: layer \d+ expert service failed \((?!wait)", log))
     r["refused"] = "not committed (app in background)" in log
@@ -786,8 +804,8 @@ def run_loadfail(args, tmp, tag, extra_env, fail_at="5,60,200,400"):
         srv.stop()
     audits = re.findall(AUDIT_RE, log)
     r["forced"] = log.count("DS4_TEST_QWEN_IOS_LOAD_FAIL_AT")
-    r["max_lost"] = max((int(a[5]) for a in audits), default=None)
-    r["max_standalone"] = max((int(a[6]) for a in audits), default=None)
+    r["max_lost"] = max((abs(int(a[5])) for a in audits), default=None)   # abs: a negative count is wrong too
+    r["max_standalone"] = max((abs(int(a[6])) for a in audits), default=None)
     r["leaked"] = bool(r["max_lost"] or r["max_standalone"])   # the leak itself, as the audit sees it (not a request that merely failed)
     r["service_failed"] = len(re.findall(r"handshake2: layer \d+ expert service failed \((?!wait)", log))
     r["bad_turns"] = sum(1 for st, fin, f in r["turns"] if not f and (st != 200 or fin not in ("stop", "length")))
@@ -805,6 +823,7 @@ def run_hsrecover(args, tmp, tag, extra_env):
     try:
         first = request(srv.url, PROMPTS["decode"], 64)
         again = [request(srv.url, PROMPTS["t1"], 24), request(srv.url, PROMPTS["decode"], 24)]
+        r["again_ok"] = [a[0] == 200 and a[2] in ("stop", "length") and bool(a[1]) for a in again]
         log = srv.text()
     finally:
         srv.stop()
@@ -815,7 +834,7 @@ def run_hsrecover(args, tmp, tag, extra_env):
     r["cap_applied"] = bool(re.search(r"cache cap set(?: \(idle\))?: slots \d+ -> \d+ \(cap 2405\)", log))
     r["cap_failed"] = bool(re.search(r"cache cap \d+ failed", log))
     r["recovered"] = (r["forced"] and (first[0] != 200 or first[2] == "error")
-                      and all(a[0] == 200 and a[2] in ("stop", "length") for a in again)
+                      and all(r["again_ok"])
                       and r["cap_applied"] and not r["cap_failed"])
     return r
 
@@ -886,6 +905,8 @@ def main():
         CTX = 131072
         APP_ENV["DS4_QWEN4_KV_POOL_BLOCKS"] = "4096"
         n = a.helperready_runs
+        if n < 1:
+            sys.exit("--helperready-runs must be at least 1")
         good = run_helperready(a, tmp, "hr", n, {})
         pend = run_helperready(a, tmp, "hr-pending", 3, {"DS4_QWEN_IOS_TEST_CAP_AT_HELPER_BEGIN": "2000"})
         bad = run_helperready(a, tmp, "hr-bad", 2, {"DS4_QWEN_IOS_CAP_WAIT_READY": "1"})
@@ -927,7 +948,9 @@ def main():
         # only slots the audit reports lost / standalone catch it: failed turns do not)
         ok = (good["clean"] and good["refused"] and good["bg_stops"] >= a.hsleak_iters // 2
               and lf["clean"] and lfb["leaked"] and lfb["forced"] >= 2
-              and rec["recovered"] and not sticky["recovered"] and sticky["forced"])
+              # the sticky known-bad: forced, first request failed, and a later request fails too
+              and rec["recovered"] and sticky["forced"] and not all(sticky["again_ok"])
+              and (sticky["first"][0] != 200 or sticky["first"][1] == "error"))
         summary["pass"] = ok
         print(json.dumps(summary, indent=1))
         if ok and not a.keep:
@@ -949,11 +972,15 @@ def main():
             mode, k = spec.split(":")
             r = run_chunksave(a, tmp, base_text, mode, int(k))
             summary["chunksave"].append(r)
-            # good runs must pass; each known-bad must fail
-            ok = ok and (r["ok"] if mode in ("gate", "bgfail") else not r["ok"])
+            # good runs must pass; each known-bad must fail, and for its own reason
+            ok = ok and (r["ok"] if mode in ("gate", "bgfail") else (not r["ok"] and cs_bad_reason(r, mode, int(k))))
+        if not a.hstail and not any(s.split(":")[0] in ("gate", "bgfail") for s in a.chunksave_runs.split(",")):
+            ok = False   # known-bads alone prove nothing
         summary["pass"] = ok
         print(json.dumps(summary, indent=1))
         sys.exit(0 if ok else 1)
+    if a.no_gate and not (a.known_bad or a.hsrace or a.bgfail):
+        sys.exit("--no-gate with nothing else runs no check")
     base = run_baseline(a, tmp)
     print(json.dumps({"baseline": {k: v[:60] for k, v in base.items()}}), flush=True)
     summary = {"logs": str(tmp)}
@@ -976,7 +1003,9 @@ def main():
     if a.bgfail:
         bf = run_bgfail(a, tmp, base)
         summary["bgfail"] = bf
-        ok = ok and bf["ok"] and bf.get("corrupt_caught") is not False
+        # a store with entries must give the reload an entry to corrupt: None (no file= in the
+        # reload log, e.g. a changed log format) is not a pass then
+        ok = ok and bf["ok"] and (bf.get("corrupt_caught") is True or (bf["kv_files"] == 0 and bf.get("corrupt_caught") is None))
         fa = run_bgfail_active(a, tmp)
         summary["bgfail_active"] = fa
         ok = ok and fa["ok"]
