@@ -3523,7 +3523,9 @@ kernel void kernel_mul_mv_q4_K_dense_pair_f32(
 // "m2_2_0"), while kernel_mul_mv_q4_K_dense_pair_f32 is not bit-identical on
 // the iPad and is ~25% slower there. Do not "simplify" the expressions: under
 // fast-math, small source changes alter the generated FP sequence.
-template<int NR0, int NT, int VEC>
+// BAD (qwen_ios R9 known-bad, DS4_TEST_QWEN4_Q4K_BAD_UNPACK=1 only): drop the
+// two high bits of the upper four groups' 6-bit scales/mins.
+template<int NR0, int NT, int VEC, int BAD = 0>
 kernel void kernel_mul_mv_q4_K_dense_multi_f32(
         constant ds4_metal_args_mul_mv & args,
         device const char * src0,
@@ -3588,6 +3590,7 @@ kernel void kernel_mul_mv_q4_K_dense_multi_f32(
             sc16[1] = sc[2] & kmask1;
             sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
             sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+            if (BAD) { sc16[2] = (sc[4] >> 0) & kmask2; sc16[3] = (sc[4] >> 4) & kmask2; }
             device const uint16_t *q2 = q1 + 32;
             uint16_t w1[4], w2[4];
             if (VEC) {
@@ -3634,6 +3637,9 @@ kernel void kernel_mul_mv_q4_K_dense_multi_f32(
 
 template [[host_name("kernel_mul_mv_q4_K_dense_pair2_f32")]]
 kernel void kernel_mul_mv_q4_K_dense_multi_f32<2, 2, 0>(constant ds4_metal_args_mul_mv &, device const char *, device const char *,
+        device char *, threadgroup char *, uint3, ushort, ushort);
+template [[host_name("kernel_mul_mv_q4_K_dense_badunpack_f32")]]
+kernel void kernel_mul_mv_q4_K_dense_multi_f32<2, 1, 0, 1>(constant ds4_metal_args_mul_mv &, device const char *, device const char *,
         device char *, threadgroup char *, uint3, ushort, ushort);
 
 // DS4 attention output low projection, specialized for the fixed block

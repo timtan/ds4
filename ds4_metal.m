@@ -21859,8 +21859,13 @@ static int ds4_gpu_matmul_quant_impl_tensor(
              * ne12 = 1, nr0 = N_R0_Q4_K, grid y = z = 1. */
             const int pair2 = q4_pair2 && n_tok == 2u;
             const int pair = !pair2 && q4_pair && n_tok == 2u;
+            /* qwen_ios R9 known-bad (tests only): a one-token-per-row Q4_K
+             * matvec with a wrong scale/min unpack; must fail every check. */
+            static int q4_bad = -1;
+            if (q4_bad < 0) { const char *e = getenv("DS4_TEST_QWEN4_Q4K_BAD_UNPACK"); q4_bad = e && e[0] == '1'; }
             id<MTLComputePipelineState> pipeline =
-                ds4_gpu_get_mul_mv_ext_pipeline(pair2 ? "kernel_mul_mv_q4_K_dense_pair2_f32" :
+                ds4_gpu_get_mul_mv_ext_pipeline(q4_bad ? "kernel_mul_mv_q4_K_dense_badunpack_f32" :
+                                                pair2 ? "kernel_mul_mv_q4_K_dense_pair2_f32" :
                                                 pair ? "kernel_mul_mv_q4_K_dense_pair_f32" : "kernel_mul_mv_q4_K_dense_f32", nsg, 8);
             if (pipeline) {
                 ds4_gpu_q8_0_matvec_args args = {
@@ -21894,7 +21899,7 @@ static int ds4_gpu_matmul_quant_impl_tensor(
                 [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
                 [enc setThreadgroupMemoryLength:32 atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + rows_ptg - 1u) / rows_ptg,
-                                                      (pair || pair2) ? 1u : (NSUInteger)n_tok,
+                                                      (!q4_bad && (pair || pair2)) ? 1u : (NSUInteger)n_tok,
                                                       1)
                      threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
                 ds4_gpu_end_compute_encoder(cb, enc);

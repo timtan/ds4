@@ -60947,6 +60947,7 @@ typedef struct ds4_qwen4_gpu_graph {
     /* qwen_ios patch: next-layer expert forecast scratch (DS4_QWEN4_PREFETCH),
      * allocated on first use; never shared with the real computation. */
     ds4_gpu_tensor *pf_router, *pf_selected, *pf_weights, *pf_xn, *pf_lo, *pf_inj, *pf_mixed;
+    ds4_gpu_tensor *pf_hc_u, *pf_hc_act;   /* qwen_ios R9: dense-type HC up scratch for the forecast */
     /* qwen_ios E4: per attention layer pager + pool (k/v caches are views
      * into it) + GPU block table; ik ring mask */
     qwen4_kv_pager *kvp[DS4_MAX_LAYER];
@@ -60964,6 +60965,37 @@ static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_F32 ||
                  t->type == DS4_TENSOR_BF16 || t->type == DS4_TENSOR_Q4_0 ||
                  (t->type == DS4_TENSOR_Q4_K && (t->dim[0] % 256u) == 0));   /* qwen_ios patch (C5) */
+}
+
+/* qwen_ios R9: HC up projection (low rank -> hc*E gate rows) by weight type.
+ *   fused: F16/F32/BF16/Q8_0 keep kernel_qwen4_hc_gate_mix_* (the up rows
+ *          are read inside the gate/mix kernel), with their historical
+ *          prefill split (T > 8 non-Q8_0 below);
+ *   dense: every other accepted type runs silu(lo/hc) -> qwen4_gemv ->
+ *          sigmoid/mix (kernel_qwen4_hc_lo_act / _mix_rows), i.e. the same
+ *          type-generic dense dispatch and kernels as every other Qwen dense
+ *          projection (Q4_K: patch C5's classic/pair2 matvec on Metal,
+ *          matvec_dispatch on CUDA).  This is the route the non-Q8_0 prefill
+ *          already took, so it adds no new kernel.
+ * Adding a dense type (R9 phase 2, Q5_K/Q6_K once hotexp's KLD picks them):
+ * its dequantize + dense matvec/mm kernel instantiations in each backend, the
+ * type in qwen4_graph_dense_ok, and the type in qwen4_hc_up_dense_type. */
+static bool qwen4_hc_up_fused_type(uint32_t type) {
+    return type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 || type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0;
+}
+
+/* kernel_qwen4_hc_norm* reads the inject rows: F16/F32/Q8_0/BF16 forms only */
+static bool qwen4_hc_inject_type_ok(uint32_t type) {
+    return type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 || type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0;
+}
+
+static bool qwen4_hc_up_dense_type(uint32_t type) {
+    /* TODO(R9 phase 2): DS4_TENSOR_Q5_K / DS4_TENSOR_Q6_K, after their dense kernels. */
+    return type == DS4_TENSOR_Q4_K;
+}
+
+static bool qwen4_graph_hc_up_ok(const ds4_tensor *t) {
+    return t && (qwen4_hc_up_fused_type(t->type) || (qwen4_hc_up_dense_type(t->type) && qwen4_graph_dense_ok(t)));
 }
 
 /* expert types the tiled prefill GEMM stages (kernel_qwen4_moe_mm_*) */
@@ -60994,9 +61026,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
     if (DS4_N_NEXTN_PREDICT != 0) {
         const ds4_layer_weights *l = &w->layer[DS4_N_LAYER - 1u];
         const bool head_ok = l->nextn_hc_head_down && l->nextn_hc_head_up &&
-            qwen4_graph_dense_ok(l->nextn_hc_head_down) &&
-            (l->nextn_hc_head_up->type == DS4_TENSOR_F16 || l->nextn_hc_head_up->type == DS4_TENSOR_F32 ||
-             l->nextn_hc_head_up->type == DS4_TENSOR_Q8_0 || l->nextn_hc_head_up->type == DS4_TENSOR_BF16);
+            qwen4_graph_dense_ok(l->nextn_hc_head_down) && qwen4_graph_hc_up_ok(l->nextn_hc_head_up);
         if (!qwen4_graph_dense_ok(l->nextn_eh_proj) || !head_ok) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph: unsupported nextn weight types\n");
             return false;
@@ -61004,10 +61034,15 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
     }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
-        const ds4_tensor *hc[4] = { l->hc_attn_up, l->hc_attn_inject, l->hc_ffn_up, l->hc_ffn_inject };
-        for (int i = 0; i < 4; i++) {
-            if (hc[i]->type != DS4_TENSOR_F16 && hc[i]->type != DS4_TENSOR_F32 && hc[i]->type != DS4_TENSOR_Q8_0 && hc[i]->type != DS4_TENSOR_BF16) {
-                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0 hc up/inject weights (layer %u)\n", il);
+        if (!qwen4_graph_hc_up_ok(l->hc_attn_up) || !qwen4_graph_hc_up_ok(l->hc_ffn_up)) {
+            fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0/Q4_K hc up weights (layer %u)\n", il);
+            return false;
+        }
+        /* (the Unsloth UD files keep their inject rows Q8_0) */
+        const ds4_tensor *inj[2] = { l->hc_attn_inject, l->hc_ffn_inject };
+        for (int i = 0; i < 2; i++) {
+            if (!qwen4_hc_inject_type_ok(inj[i]->type)) {
+                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0 hc inject weights (layer %u)\n", il);
                 return false;
             }
         }
@@ -61057,6 +61092,7 @@ static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
         &g->snap_tail_R, &g->snap2_tail_R, &g->snap0_tail_R, &g->pos3,
         &g->draft_head, &g->steer_dirs,
         &g->pf_router, &g->pf_selected, &g->pf_weights, &g->pf_xn, &g->pf_lo, &g->pf_inj, &g->pf_mixed,
+        &g->pf_hc_u, &g->pf_hc_act,
     };
     if (g->owns_scratch) {
         ds4_gpu_tensor **scratch[] = {
@@ -61696,6 +61732,24 @@ static int qwen4_idx_select(ds4_gpu_tensor *sel, const ds4_gpu_tensor *score, co
                      : ds4_gpu_qwen4_idx_select_tensor(sel, score, tile_max, n_blocks, n_tokens, top_k);
 }
 
+/* mixed = mean_s sigmoid(up[s*E+d] . silu(lo/hc)) * xn[s*E+d]: the fused
+ * gate/mix kernel for its types, the dense dispatch otherwise (see
+ * qwen4_hc_up_fused_type).  u [T][hc*E] and act [T][rank] are scratch for
+ * the dense route only. */
+static bool qwen4_hc_up_mix(const ds4_model *m, const ds4_tensor *up, ds4_gpu_tensor *mixed,
+                            const ds4_gpu_tensor *xn, const ds4_gpu_tensor *lo,
+                            ds4_gpu_tensor *u, ds4_gpu_tensor *act, uint32_t T) {
+    if (qwen4_hc_up_fused_type(up->type) && !(T > 8u && up->type != DS4_TENSOR_Q8_0)) {
+        return ds4_gpu_qwen4_hc_gate_mix_tensor(mixed, xn, lo, m->map, m->size, up->abs_offset,
+                                                up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK) != 0;
+    }
+    /* prefill of the fused types, and every row count of the dense types */
+    return u && act &&
+           ds4_gpu_qwen4_hc_lo_act_tensor(act, lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
+           qwen4_gemv(u, m, up, act, T) &&
+           ds4_gpu_qwen4_hc_mix_rows_tensor(mixed, u, xn, T, DS4_N_EMBD, DS4_N_HC);
+}
+
 /* grouped norm -> low-rank gate -> mixed; inject may be NULL (final mixer) */
 static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                const ds4_tensor *norm, const ds4_tensor *down,
@@ -61704,14 +61758,9 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                            inject ? inject->abs_offset : 0, inject ? inject->type : DS4_TENSOR_F32,
                                            T, DS4_N_EMBD, DS4_N_HC, inject ? DS4_N_HC : 0u, DS4_RMS_EPS) &&
               qwen4_gemv(g->lo, m, down, g->xn, T);
-    if (T > 8u &&
-        up->type != DS4_TENSOR_Q8_0) {
-        /* prefill: the up projection as a GEMM over the activated low-rank rows */
-        return ok && ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
-               qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
-               ds4_gpu_qwen4_hc_mix_rows_tensor(g->mixed, g->hc_u, g->xn, T, DS4_N_EMBD, DS4_N_HC);
-    }
-    if (T == 3u && g->verify_rows_exact) {
+    /* The dense route needs no 2+1 split: its matvec rows are computed
+     * independently of the row count (classic Q4_K; pair2 is bit-identical). */
+    if (T == 3u && g->verify_rows_exact && qwen4_hc_up_fused_type(up->type)) {
         /* Split the 3-row gate/mix into the exact 2-row pair kernel plus the
          * 1-row generic kernel, so every row matches its T <= 2 rounding. */
         const uint64_t dim = (uint64_t)DS4_N_EMBD * DS4_N_HC;
@@ -61738,8 +61787,7 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
         ds4_gpu_tensor_free(xn1);
         return ok1;
     }
-    return ok && ds4_gpu_qwen4_hc_gate_mix_tensor(g->mixed, g->xn, g->lo, m->map, m->size, up->abs_offset,
-                                                  up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
+    return ok && qwen4_hc_up_mix(m, up, g->mixed, g->xn, g->lo, g->hc_u, g->hc_lo_act, T);
 }
 
 static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
@@ -62353,6 +62401,11 @@ static bool qwen4_graph_prefetch_forecast(ds4_qwen4_gpu_graph *g, const ds4_mode
         g->pf_mixed = ds4_gpu_tensor_alloc((uint64_t)DS4_N_EMBD * sizeof(float));
         if (!g->pf_xn || !g->pf_lo || !g->pf_inj || !g->pf_mixed) return false;
     }
+    if (mode == 2 && !qwen4_hc_up_fused_type(ln->hc_ffn_up->type) && !g->pf_hc_u) {
+        g->pf_hc_u = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float));
+        g->pf_hc_act = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HC_LOWRANK * sizeof(float));
+        if (!g->pf_hc_u || !g->pf_hc_act) return false;
+    }
     uint64_t gate_bytes = 0, down_bytes = 0;
     if (!streaming_layer_gate_down_expert_bytes(ln, &gate_bytes, &down_bytes) ||
         ln->ffn_gate_exps->type != ln->ffn_up_exps->type ||
@@ -62363,9 +62416,7 @@ static bool qwen4_graph_prefetch_forecast(ds4_qwen4_gpu_graph *g, const ds4_mode
         ok = ds4_gpu_qwen4_hc_norm_tensor(g->pf_xn, g->pf_inj, g->R, m->map, m->size, ln->hc_ffn_norm->abs_offset,
                                           0, DS4_TENSOR_F32, 1u, DS4_N_EMBD, DS4_N_HC, 0u, DS4_RMS_EPS) &&
              qwen4_gemv(g->pf_lo, m, ln->hc_ffn_down, g->pf_xn, 1u) &&
-             ds4_gpu_qwen4_hc_gate_mix_tensor(g->pf_mixed, g->pf_xn, g->pf_lo, m->map, m->size,
-                                              ln->hc_ffn_up->abs_offset, ln->hc_ffn_up->type, 1u,
-                                              DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
+             qwen4_hc_up_mix(m, ln->hc_ffn_up, g->pf_mixed, g->pf_xn, g->pf_lo, g->pf_hc_u, g->pf_hc_act, 1u);
         x = g->pf_mixed;
     }
     ok = ok && qwen4_gemv(g->pf_router, m, ln->ffn_gate_inp, x, 1u) &&
@@ -63340,9 +63391,9 @@ qwen_encode_layer:
                  * buffers have the same capacity, including for later prefill. */
                 ds4_gpu_tensor *swap = g->R; g->R = g->hc_u; g->hc_u = swap;
                 swap = g->inj; g->inj = g->inj_alt; g->inj_alt = swap;
+                /* after the swap hc_u holds the consumed residual: free scratch */
                 ok = qwen4_gemv(g->lo, m, l->hc_ffn_down, g->xn, T) &&
-                    ds4_gpu_qwen4_hc_gate_mix_tensor(g->mixed, g->xn, g->lo, m->map, m->size,
-                        l->hc_ffn_up->abs_offset, l->hc_ffn_up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
+                    qwen4_hc_up_mix(m, l->hc_ffn_up, g->mixed, g->xn, g->lo, g->hc_u, g->hc_lo_act, T);
             }
         } else {
             if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC) != 0;

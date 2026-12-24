@@ -717,6 +717,104 @@ static void test_hc(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, uint32_t 
     free(g_gamma); free(g_down); free(g_up); free(g_inj);
 }
 
+/* qwen_ios R9: a dense-type (Q4_K) HC up runs as the graph's dense route,
+ * silu(lo/hc) -> the type-generic dense matvec -> sigmoid/mix
+ * (ds4.c qwen4_hc_up_mix).  Reference: the f64 shadow of the dequantized
+ * Q4_K rows (arena_q4_K: d*sc*q - dmin*m from the packed fields) times
+ * silu(lo/hc) in f64.  Rows of a T-row call must equal the same rows run
+ * one at a time byte for byte (the graph skips the 2+1 verify split for this
+ * route).  DS4_TEST_QWEN4_HC_Q4K_CORRUPT=1 flips the high scale bits of one
+ * packed block after the shadow is taken (data-side known-bad);
+ * DS4_TEST_QWEN4_Q4K_BAD_UNPACK=1 (Metal) swaps in a wrong scale/min unpack
+ * (kernel-side known-bad).  Either must fail. */
+static int hc_up_dense_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, arena_t *a, uint64_t off,
+                          uint32_t type, uint32_t T, uint32_t K, uint32_t M) {
+#ifdef __APPLE__
+    return ds4_gpu_matmul_quant_tensor(out, a->base, a->size, off, type, K, M, x, T);
+#else
+    return ds4_gpu_qwen4_dense_mm_tensor(out, x, a->base, a->size, off, type, T, K, M);
+#endif
+}
+
+static void test_hc_up_dense(arena_t *a, uint32_t E, uint32_t rank, uint32_t T) {
+    const uint32_t hc = 4, dim = E * hc, type = 12u;
+    double *g_up;
+    const uint64_t up_off = arena_q4_K(a, dim, rank, &g_up, 0.2f);
+    if (getenv("DS4_TEST_QWEN4_HC_Q4K_CORRUPT")) {
+        /* row 5, first block: flip the 2 high bits of group 4's 6-bit scale (packed in scales[0]) */
+        uint8_t *blk = a->base + up_off + ((uint64_t)5 * (rank / 256u)) * 144u;
+        blk[4] ^= 0xC0u;
+    }
+    float *xn = rand_vec((uint64_t)T * dim, 1.0f);
+    float *lo = rand_vec((uint64_t)T * rank, 4.0f);
+    double *u = malloc((uint64_t)T * dim * sizeof(double));
+    double *mixed = malloc((uint64_t)T * E * sizeof(double));
+    double *act = malloc(rank * sizeof(double));
+    for (uint32_t t = 0; t < T; t++) {
+        for (uint32_t r = 0; r < rank; r++) act[r] = silu_d((double)lo[t * rank + r] / hc);
+        for (uint32_t j = 0; j < dim; j++) {
+            double acc = 0.0;
+            for (uint32_t r = 0; r < rank; r++) acc += g_up[(uint64_t)j * rank + r] * act[r];
+            u[(uint64_t)t * dim + j] = acc;
+        }
+        for (uint32_t d = 0; d < E; d++) {
+            double m = 0.0;
+            for (uint32_t s = 0; s < hc; s++)
+                m += sigmoid_d(u[(uint64_t)t * dim + s * E + d]) * xn[(uint64_t)t * dim + s * E + d];
+            mixed[(uint64_t)t * E + d] = m / hc;
+        }
+    }
+    ds4_gpu_tensor *gxn = upload(xn, (uint64_t)T * dim);
+    ds4_gpu_tensor *glo = upload(lo, (uint64_t)T * rank);
+    ds4_gpu_tensor *gact = upload(NULL, (uint64_t)T * rank);
+    ds4_gpu_tensor *gu = upload(NULL, (uint64_t)T * dim);
+    ds4_gpu_tensor *gmixed = upload(NULL, (uint64_t)T * E);
+    require_ok(ds4_gpu_qwen4_hc_lo_act_tensor(gact, glo, T, hc, rank) &&
+               hc_up_dense_mm(gu, gact, a, up_off, type, T, rank, dim) &&
+               ds4_gpu_qwen4_hc_mix_rows_tensor(gmixed, gu, gxn, T, E, hc), "hc up dense route");
+    char name[96];
+    /* T <= 8: f32 matvec rows (~1e-7 measured); prefill: the tiled GEMM
+     * stages activations in half (~3e-4), like every Q4_K dense prefill */
+    const double tol = T <= 8u ? 2e-6 : 1.5e-3;
+    snprintf(name, sizeof(name), "hc up q4_K E=%u rank=%u T=%u: up rows", E, rank, T);
+    check_tensor(name, gu, u, (uint64_t)T * dim, tol);
+    snprintf(name, sizeof(name), "hc up q4_K E=%u rank=%u T=%u: mixed", E, rank, T);
+    check_tensor(name, gmixed, mixed, (uint64_t)T * E, tol);
+    if (T > 1 && T <= 8u) {
+        /* each decode/verify row alone, byte-exact against its row of the
+         * T-row call (the prefill GEMM rounds differently by design) */
+        float *all = download(gmixed, (uint64_t)T * E);
+        for (uint32_t t = 0; t < T; t++) {
+            ds4_gpu_tensor *x1 = upload(xn + (uint64_t)t * dim, dim);
+            ds4_gpu_tensor *l1 = upload(lo + (uint64_t)t * rank, rank);
+            ds4_gpu_tensor *a1 = upload(NULL, rank), *u1 = upload(NULL, dim), *m1 = upload(NULL, E);
+            require_ok(ds4_gpu_qwen4_hc_lo_act_tensor(a1, l1, 1, hc, rank) &&
+                       hc_up_dense_mm(u1, a1, a, up_off, type, 1, rank, dim) &&
+                       ds4_gpu_qwen4_hc_mix_rows_tensor(m1, u1, x1, 1, E, hc), "hc up dense single row");
+            float *one = download(m1, E);
+            if (memcmp(one, all + (uint64_t)t * E, (size_t)E * sizeof(float)) != 0) {
+                fprintf(stderr, "hc up q4_K T=%u: row %u differs from its 1-row run\n", T, t);
+                exit(1);
+            }
+            free(one);
+            ds4_gpu_tensor_free(m1); ds4_gpu_tensor_free(u1); ds4_gpu_tensor_free(a1);
+            ds4_gpu_tensor_free(l1); ds4_gpu_tensor_free(x1);
+        }
+        free(all);
+        printf("  %-44s ok  (each row == its 1-row run, bytewise)\n", "hc up q4_K rows independent of T");
+    }
+    ds4_gpu_tensor_free(gmixed); ds4_gpu_tensor_free(gu); ds4_gpu_tensor_free(gact);
+    ds4_gpu_tensor_free(glo); ds4_gpu_tensor_free(gxn);
+    free(act); free(mixed); free(u); free(lo); free(xn); free(g_up);
+}
+
+static void test_hc_up_dense_suite(arena_t *a) {
+    const uint32_t Ts[] = {1u, 2u, 3u, 8u, 16u, 37u};
+    for (unsigned i = 0; i < sizeof(Ts) / sizeof(Ts[0]); i++) test_hc_up_dense(a, 2048, 256, Ts[i]);
+    test_hc_up_dense(a, 64, 512, 2u);
+    test_hc_up_dense(a, 64, 512, 3u);
+}
+
 /* ---- gated delta net ---- */
 
 static void gdn_reference(uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t K, uint32_t T,
@@ -4752,6 +4850,17 @@ int main(void) {
     require_ok(ds4_gpu_init(), "GPU initialization");
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
+    if (getenv("DS4_TEST_QWEN4_HC_UP_ONLY")) {
+        test_hc_up_dense_suite(&arena);
+        if (getenv("DS4_TEST_QWEN4_HC_Q4K_CORRUPT") || getenv("DS4_TEST_QWEN4_Q4K_BAD_UNPACK")) {
+            fputs("hc up q4_K known-bad escaped the checks\n", stderr);
+            return 2;
+        }
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        puts("all Qwen Q4_K HC up dense-route tests passed");
+        return 0;
+    }
 
 #ifdef __APPLE__
     if (run_q8_rows) {
@@ -5000,6 +5109,7 @@ int main(void) {
 #endif
     test_hc(&arena, 64, 8, 1, 8u);
     test_hc(&arena, 64, 8, 3, 8u);
+    test_hc_up_dense_suite(&arena);
     printf("gated delta net\n");
     test_gdn(&arena, 16, 48, 128, 5);
     test_gdn(&arena, 16, 48, 128, 40);
