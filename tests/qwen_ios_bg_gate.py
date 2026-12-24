@@ -735,7 +735,10 @@ def run_hsleak(args, tmp, tag, iters, extra_env):
                     fired.set()
                     srv.background()
             st, text, finish, err = request(srv.url, PROMPTS["decode"], 400, stream=True, on_token=on_tok)
-            srv.wait_log(r"test app active again", start=start, timeout=120)
+            if fired.is_set():
+                srv.wait_log(r"test app active again", start=start, timeout=120)
+            else:   # died before token k (the known-bad does, once enough slots leaked): never went to the background
+                r["turn_errors"] += 1
             msgs = [SYS, {"role": "user", "content": long_text(2 + (i * 5) % 18, f"L{i}") + "\n\nSummarize briefly."}]
             st2, t2, fin2, b2 = request(srv.url, msgs, 24)
             it = {"i": i, "bg_finish": finish, "turn": [st2, fin2]}
