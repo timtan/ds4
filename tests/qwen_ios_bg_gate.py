@@ -724,7 +724,8 @@ def run_hsleak(args, tmp, tag, iters, extra_env):
     srv = Server(args.server, args.model, tmp / f"{tag}.log", env)
     r = {"case": tag, "iters": [], "turn_errors": 0, "bg_stops": 0}
     try:
-        request(srv.url, PROMPTS["t1"], 4)
+        w = request(srv.url, PROMPTS["t1"], 4)
+        r["turn_errors"] += w[0] != 200 or w[2] not in ("stop", "length")
         for i in range(iters):
             start = srv.mark()
             k = 3 + (i * 7) % 15
@@ -737,13 +738,14 @@ def run_hsleak(args, tmp, tag, iters, extra_env):
             st, text, finish, err = request(srv.url, PROMPTS["decode"], 400, stream=True, on_token=on_tok)
             if fired.is_set():
                 srv.wait_log(r"test app active again", start=start, timeout=120)
+                r["turn_errors"] += st != 200 or finish not in ("background", "stop", "length")
             else:   # died before token k (the known-bad does, once enough slots leaked): never went to the background
                 r["turn_errors"] += 1
             msgs = [SYS, {"role": "user", "content": long_text(2 + (i * 5) % 18, f"L{i}") + "\n\nSummarize briefly."}]
             st2, t2, fin2, b2 = request(srv.url, msgs, 24)
             it = {"i": i, "bg_finish": finish, "turn": [st2, fin2]}
             r["bg_stops"] += finish == "background"
-            if st2 != 200 or fin2 not in ("stop", "length"):
+            if st2 != 200 or fin2 not in ("stop", "length") or not t2:
                 r["turn_errors"] += 1
             r["iters"].append(it)
             print(json.dumps({tag: it}), flush=True)
