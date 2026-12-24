@@ -12378,9 +12378,14 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                        "ds4-server: kv cache miss reason=prefix-token-mismatch tokens=%d first_diff=%d file=%s (dropped)",
                        loaded, at, lr.path ? lr.path : "?");
             loaded = 0;
-        } else if (effective_prompt && canonical_prompt) {
-            ds4_tokens_free(effective_prompt);
-            ds4_tokens_copy(effective_prompt, canonical_prompt);
+        } else {
+            /* same: run on the canonical tokens; the known-bad switch keeps
+             * the text-suffix rebuild (the stored tokens + the re-tokenized
+             * suffix), i.e. what would run without the check */
+            if (same && effective_prompt && canonical_prompt) {
+                ds4_tokens_free(effective_prompt);
+                ds4_tokens_copy(effective_prompt, canonical_prompt);
+            }
             server_log(DS4_LOG_KVCACHE,
                        "ds4-server: kv cache hit prefix tokens=%d token-check=%s load=%.1f ms",
                        loaded, same ? "ok" : "SKIPPED(test)", lr.load_ms);
