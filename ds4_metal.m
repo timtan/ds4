@@ -52415,11 +52415,15 @@ static uint32_t qwen4_moe_mv_groups(uint32_t type, uint32_t width) {
 /* resident: buffers the kernel reaches through GPU addresses rather than
  * bindings (the decode batch's per-session caches); they are made resident
  * for this dispatch. */
+static bool g_qwen4_kbench_on;
+static int g_qwen4_kbench_kernel;
+static MTLSize g_qwen4_kbench_grid, g_qwen4_kbench_tg;
 static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len,
                                    const qwen4_bind *binds, int n_binds,
                                    MTLSize grid, MTLSize tg, NSUInteger tg_mem,
                                    const qwen4_bind *resident, uint32_t n_resident) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (g_qwen4_kbench_on) { g_qwen4_kbench_kernel = kernel; g_qwen4_kbench_grid = grid; g_qwen4_kbench_tg = tg; }
     @autoreleasepool {
         const bool addresses = g_qwen4_stream_weights && g_qwen4_stream_weights->addresses;
         const bool q4_mid = kernel == QWEN4_K_MOE_MID_Q4K || kernel == QWEN4_K_MOE_MID_Q4K_NR1;
@@ -52461,6 +52465,8 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
                     fprintf(stderr, "ds4: Qwen MoE decode pipeline failed: %s\n", [[error localizedDescription] UTF8String]);
                     return 0;
                 }
+                /* DS4_METAL_ENCODER_TIMELINE: name the specialization (weight type etc.), not just the function. */
+                ds4_gpu_timeline_note_pso_name(pipeline, key);
                 [g_pipeline_cache setObject:pipeline forKey:key];
             }
         } else if (kernel >= QWEN4_K_MOE_MM_MID && kernel <= QWEN4_K_MOE_MM_DOWN_NAXC64) {
@@ -52495,6 +52501,7 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
                             [[error localizedDescription] UTF8String]);
                     return 0;
                 }
+                ds4_gpu_timeline_note_pso_name(pipeline, key);
                 [g_pipeline_cache setObject:pipeline forKey:key];
             }
         } else {
@@ -58174,4 +58181,229 @@ int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor
     }
     return qwen4_dispatch(QWEN4_K_HC_MIX_ROWS, &args, sizeof(args), b, 3,
                           MTLSizeMake((n_embd + 255) / 256, n_tokens, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+/* qwen_ios R10: DS4_QWEN4_KBENCH=1 times the routed-expert decode matvecs
+ * (ds4_gpu_qwen4_moe_mid_tensor / _down_tensor, i.e. the production dispatch
+ * policy of this device and environment) on synthetic random weights of each
+ * quantization at Qwen4-35B-A3B shapes (2048 -> 512 gate/up, 512 -> 2048
+ * down, 8 routed slots, no shared slot), once, from engine open before the
+ * model is mapped.  GPU time per command buffer of REPS back-to-back
+ * dispatches (GPUStartTime..GPUEndTime) / REPS; "cold" rotates through
+ * DS4_QWEN4_KBENCH_EXPERTS experts (default 128) so weights come from DRAM,
+ * "warm" reuses the same 8.  One "ds4: kbench" line per case.  Off = one
+ * getenv at engine open; inference never reads anything it sets. */
+static const char *qwen4_kbench_type_name(uint32_t t) {
+    switch (t) {
+    case 8u: return "q8_0"; case 10u: return "q2_k"; case 12u: return "q4_k"; case 16u: return "iq2_xxs";
+    case 17u: return "iq2_xs"; case 18u: return "iq3_xxs"; case 21u: return "iq3_s"; case 22u: return "iq2_s";
+    case 39u: return "mxfp4"; default: return "?";
+    }
+}
+
+static int qwen4_kbench_cmp(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+int ds4_gpu_qwen4_kernel_bench(void) {
+    const char *on = getenv("DS4_QWEN4_KBENCH");
+    if (!on || on[0] != '1') return 1;
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (g_model_map_ptr || g_model_view_count) {
+        fprintf(stderr, "ds4: kbench skipped: a model is already mapped\n");
+        return 1;
+    }
+    const uint32_t E = 2048u, F = 512u, S = 8u, TMAX = 3u;
+    const uint32_t NE = (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_KBENCH_EXPERTS", 128u, 16u, 256u);
+    const uint32_t REPS = (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_KBENCH_REPS", 32u, 1u, 64u);
+    const uint32_t CBS = (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_KBENCH_CBS", 9u, 1u, 64u);
+    uint32_t types[16], n_types = 0;
+    {
+        const char *tl = getenv("DS4_QWEN4_KBENCH_TYPES");
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", tl && tl[0] ? tl : "16,17,22,18,10,12");
+        for (char *s = strtok(buf, ","); s && n_types < 16u; s = strtok(NULL, ",")) {
+            const uint32_t t = (uint32_t)atoi(s);
+            if (qwen4_expert_row_bytes(t, F) && qwen4_expert_row_bytes(t, E)) types[n_types++] = t;
+        }
+    }
+    uint64_t max_expert = 0;
+    for (uint32_t i = 0; i < n_types; i++) {
+        const uint64_t b = 2ull * qwen4_expert_row_bytes(types[i], E) * F +
+                           (uint64_t)qwen4_expert_row_bytes(types[i], types[i] == 10u ? (F + 255u) / 256u * 256u : F) * E;
+        if (b > max_expert) max_expert = b;
+    }
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t arena_size = (max_expert * NE + 4096u + page - 1) / page * page;
+    uint8_t *arena = mmap(NULL, arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (arena == MAP_FAILED) return 0;
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    for (uint64_t i = 0; i + 8 <= arena_size; i += 8) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        memcpy(arena + i, &rng, 8);
+    }
+    const double t_start = ds4_gpu_now_ms();
+    fprintf(stderr, "ds4: kbench device=%s experts=%u reps=%u cbs=%u arena=%.1f MiB env IQ2_MID=%s IQ3XXS_DOWN_TG=%s Q2K_DOWN=%s MV_SPECIALIZE=%s\n",
+            g_metal_device_name, NE, REPS, CBS, arena_size / 1048576.0,
+            getenv("DS4_QWEN4_IQ2_MID") ? getenv("DS4_QWEN4_IQ2_MID") : "-",
+            getenv("DS4_QWEN4_IQ3XXS_DOWN_TG") ? getenv("DS4_QWEN4_IQ3XXS_DOWN_TG") : "-",
+            getenv("DS4_QWEN4_Q2K_DOWN") ? getenv("DS4_QWEN4_Q2K_DOWN") : "-",
+            getenv("DS4_QWEN4_MOE_MV_SPECIALIZE") ? getenv("DS4_QWEN4_MOE_MV_SPECIALIZE") : "-");
+    int ok = ds4_gpu_set_model_map(arena, arena_size);
+    enum { KB_SEL = 64 };
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc((uint64_t)TMAX * E * sizeof(float));
+    ds4_gpu_tensor *mid = ds4_gpu_tensor_alloc((uint64_t)TMAX * S * F * sizeof(float));
+    ds4_gpu_tensor *part = ds4_gpu_tensor_alloc((uint64_t)TMAX * S * E * sizeof(float));
+    ds4_gpu_tensor *sel[KB_SEL + 1];
+    for (uint32_t r = 0; r <= KB_SEL; r++) sel[r] = ds4_gpu_tensor_alloc((uint64_t)TMAX * S * sizeof(int32_t));
+    ok = ok && x && mid && part;
+    if (ok) {
+        float xv[3 * 2048], mv[3 * 8 * 512];
+        for (uint32_t i = 0; i < TMAX * E; i++) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; xv[i] = (float)((int64_t)(rng >> 40) - (1 << 23)) / (float)(1 << 23); }
+        for (uint32_t i = 0; i < TMAX * S * F; i++) mv[i] = 0.25f * xv[i % (TMAX * E)];
+        ok = ds4_gpu_tensor_write(x, 0, xv, sizeof(xv)) && ds4_gpu_tensor_write(mid, 0, mv, sizeof(mv));
+        /* sel[0..KB_SEL-1]: cold rotation, distinct experts per token; sel[KB_SEL]: warm (fixed). */
+        for (uint32_t r = 0; ok && r <= KB_SEL; r++) {
+            int32_t ids[3 * 8];
+            for (uint32_t t = 0; t < TMAX; t++)
+                for (uint32_t s = 0; s < S; s++)
+                    ids[t * S + s] = r == KB_SEL ? (int32_t)((t * S + s) % NE) : (int32_t)(((r * TMAX + t) * S + s) % NE);
+            ok = ds4_gpu_tensor_write(sel[r], 0, ids, sizeof(ids));
+        }
+    }
+    /* The encoder timeline (one pass per dispatch) would distort these numbers. */
+    const BOOL timeline_was = g_timeline_enabled;
+    g_timeline_enabled = NO;
+    g_qwen4_kbench_on = true;
+    /* Pass 0 only warms the GPU clock and builds the pipelines (not printed). */
+    const uint32_t passes = (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_KBENCH_PASSES", 2u, 1u, 8u);
+    for (uint32_t pass = 0; ok && pass < passes; pass++)
+    for (uint32_t ti = 0; ok && ti < n_types; ti++) {
+        const uint32_t type = types[ti];
+        const uint32_t down_dim = type == 10u ? (F + 255u) / 256u * 256u : F;
+        const uint64_t gate_exp = (uint64_t)qwen4_expert_row_bytes(type, E) * F;
+        const uint64_t down_exp = (uint64_t)qwen4_expert_row_bytes(type, down_dim) * E;
+        const uint64_t gate_off = 0, up_off = gate_exp * NE, down_off = 2u * gate_exp * NE;
+        for (uint32_t op = 0; ok && op < 2u; op++) {
+            for (uint32_t T = 1; ok && T <= TMAX; T++) {
+                for (uint32_t warm = 0; ok && warm < 2u; warm++) {
+                    double us[64];
+                    uint32_t n_us = 0;
+                    for (uint32_t c = 0; ok && c < CBS + 2u; c++) {
+                        if (!ds4_gpu_begin_commands()) { ok = 0; break; }
+                        id<MTLCommandBuffer> cb = g_batch_cb;
+                        for (uint32_t r = 0; ok && r < REPS; r++) {
+                            const ds4_gpu_tensor *sl = sel[warm ? KB_SEL : (c * REPS + r) % KB_SEL];
+                            ok = op == 0 ?
+                                ds4_gpu_qwen4_moe_mid_tensor(mid, x, sl, arena, arena_size, gate_off, up_off, type, NE, T, S,
+                                                             E, F, 0, 0, UINT32_MAX) :
+                                ds4_gpu_qwen4_moe_down_tensor(part, mid, sl, arena, arena_size, down_off, type, NE, T, S,
+                                                              F, E, 0, UINT32_MAX);
+                        }
+                        if (!ds4_gpu_end_commands()) ok = 0;
+                        if (ok && c >= 2u && n_us < 64u) us[n_us++] = (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / REPS;
+                    }
+                    if (!ok || !n_us) break;
+                    if (pass + 1u < passes) continue;
+                    qsort(us, n_us, sizeof(double), qwen4_kbench_cmp);
+                    const double med = us[n_us / 2];
+                    const uint64_t bytes = (uint64_t)T * S * (op == 0 ? 2u * gate_exp : down_exp);
+                    const int k = g_qwen4_kbench_kernel;
+                    g_qwen4_kbench_kernel = -1;
+                    fprintf(stderr, "ds4: kbench op=%s type=%s T=%u mode=%s us=%.2f min=%.2f max=%.2f us_per_expert=%.3f bytes=%llu GBps=%.1f kernel=%s grid=%lux%lux%lu tg=%lu\n",
+                            op == 0 ? "mid" : "down", qwen4_kbench_type_name(type), T, warm ? "warm" : "cold",
+                            med, us[0], us[n_us - 1], med / (T * S), (unsigned long long)bytes, bytes / (med * 1e3),
+                            k >= 0 && k < QWEN4_K_COUNT ? qwen4_kernel_names[k] : "?",
+                            (unsigned long)g_qwen4_kbench_grid.width, (unsigned long)g_qwen4_kbench_grid.height,
+                            (unsigned long)g_qwen4_kbench_grid.depth, (unsigned long)g_qwen4_kbench_tg.width);
+                }
+            }
+        }
+    }
+    g_qwen4_kbench_on = false;
+    for (uint32_t r = 0; r <= KB_SEL; r++) if (sel[r]) ds4_gpu_tensor_free(sel[r]);
+    if (x) ds4_gpu_tensor_free(x);
+    if (mid) ds4_gpu_tensor_free(mid);
+    if (part) ds4_gpu_tensor_free(part);
+    /* Leave no trace for the model mapping that follows. */
+    ds4_gpu_model_residency_clear();
+    ds4_gpu_model_views_remove_map(arena);
+    g_model_map_ptr = NULL;
+    g_model_map_size = 0;
+    g_model_mapped_offset = 0;
+    g_model_mapped_size = 0;
+    g_model_mapped_max_tensor_bytes = 0;
+    munmap(arena, arena_size);
+    /* Dense decode matvecs whose type differs between the qwen_ios files:
+     * the output head (2048 -> 248320) and ssm_out (4096 -> 2048, 32 copies
+     * rotated so they come from DRAM), Q8_0 vs Q4_K, through the same entry
+     * points qwen4_gemv_rows uses.  DS4_QWEN4_KBENCH_DENSE=0 skips (~0.6 GiB transient). */
+    const char *dense_env = getenv("DS4_QWEN4_KBENCH_DENSE");
+    if (ok && !(dense_env && dense_env[0] == '0')) {
+        const uint32_t V = (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_KBENCH_VOCAB", 248320u, 1024u, 262144u);
+        const uint64_t head_q8 = (uint64_t)V * (2048u / 32u) * 34u, ssm_q8 = 32ull * (4096u / 32u) * 34u * 2048u;
+        const uint64_t dsize = ((head_q8 > ssm_q8 ? head_q8 : ssm_q8) + page) / page * page;
+        uint8_t *darena = mmap(NULL, dsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        ds4_gpu_tensor *dx = NULL, *dout = NULL;
+        if (darena == MAP_FAILED) darena = NULL;
+        if (darena) {
+            for (uint64_t i = 0; i + 8 <= dsize; i += 8) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                uint64_t v = rng & 0x3bff3bff3bff3bffull;   /* keep f16 scales finite either way */
+                memcpy(darena + i, &v, 8);
+            }
+            dx = ds4_gpu_tensor_alloc(3u * 4096u * sizeof(float));
+            dout = ds4_gpu_tensor_alloc((uint64_t)3u * V * sizeof(float));
+            float xv[3 * 4096];
+            for (uint32_t i = 0; i < 3u * 4096u; i++) xv[i] = (float)((int)(i * 2654435761u >> 20) - 2048) / 2048.0f;
+            ok = dx && dout && ds4_gpu_tensor_write(dx, 0, xv, sizeof(xv)) && ds4_gpu_set_model_map(darena, dsize);
+        }
+        g_qwen4_kbench_on = true;
+        const uint32_t dtypes[2] = {8u, 12u};
+        for (uint32_t pass = 0; darena && ok && pass < passes; pass++)
+        for (uint32_t shape = 0; ok && shape < 2u; shape++)
+        for (uint32_t di = 0; ok && di < 2u; di++)
+        for (uint32_t T = 1; ok && T <= TMAX; T++) {
+            const uint32_t type = dtypes[di];
+            const uint64_t in = shape == 0 ? 2048u : 4096u, out = shape == 0 ? V : 2048u;
+            const uint64_t mat = (uint64_t)qwen4_expert_row_bytes(type, (uint32_t)in) * out;
+            const uint32_t copies = shape == 0 ? 1u : 32u, reps = shape == 0 ? 4u : REPS;
+            double us[64];
+            uint32_t n_us = 0;
+            for (uint32_t c = 0; ok && c < CBS + 2u; c++) {
+                if (!ds4_gpu_begin_commands()) { ok = 0; break; }
+                id<MTLCommandBuffer> cb = g_batch_cb;
+                for (uint32_t r = 0; ok && r < reps; r++) {
+                    const uint64_t off = (uint64_t)((c * reps + r) % copies) * mat;
+                    ok = type == 8u ? ds4_gpu_qwen4_matmul_q8_0_tensor(dout, darena, dsize, off, in, out, dx, T)
+                                    : ds4_gpu_matmul_quant_tensor(dout, darena, dsize, off, type, in, out, dx, T);
+                }
+                if (!ds4_gpu_end_commands()) ok = 0;
+                if (ok && c >= 2u && n_us < 64u) us[n_us++] = (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / reps;
+            }
+            if (!ok || !n_us || pass + 1u < passes) continue;
+            qsort(us, n_us, sizeof(double), qwen4_kbench_cmp);
+            const double med = us[n_us / 2];
+            fprintf(stderr, "ds4: kbench op=dense_%s type=%s T=%u mode=cold us=%.2f min=%.2f max=%.2f bytes=%llu GBps=%.1f\n",
+                    shape == 0 ? "head" : "ssm_out", qwen4_kbench_type_name(type), T, med, us[0], us[n_us - 1],
+                    (unsigned long long)mat, mat / (med * 1e3));
+        }
+        g_qwen4_kbench_on = false;
+        if (dx) ds4_gpu_tensor_free(dx);
+        if (dout) ds4_gpu_tensor_free(dout);
+        if (darena) {
+            ds4_gpu_model_residency_clear();
+            ds4_gpu_model_views_remove_map(darena);
+            g_model_map_ptr = NULL;
+            g_model_map_size = 0;
+            g_model_mapped_offset = 0;
+            g_model_mapped_size = 0;
+            g_model_mapped_max_tensor_bytes = 0;
+            munmap(darena, dsize);
+        }
+    }
+    g_timeline_enabled = timeline_was;
+    fprintf(stderr, "ds4: kbench %s in %.0f ms\n", ok ? "done" : "FAILED", ds4_gpu_now_ms() - t_start);
+    return ok;
 }
