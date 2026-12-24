@@ -22101,6 +22101,51 @@ static int ds4_gpu_matmul_quant_impl_tensor(
     return 1;
 }
 
+#ifdef QWEN_KNOWN_BAD_DENSE_ROW_SHIFT
+/* qwen_ios known-bad for S5, compile-time only (ios/build.sh / device.sh
+ * KNOWN_BAD=DENSE_ROW_SHIFT; host: make OBJCFLAGS='... -DQWEN_KNOWN_BAD_DENSE_ROW_SHIFT').
+ * Shipping and normal test builds do not contain it.  After every Metal
+ * Q4_K / Q5_K / Q6_K dense matmul (simdgroup mul_mm above 8 rows; mv_ext /
+ * the classic matvec at 8 or fewer) the output moves by one float: output
+ * row (feature) j of a token takes the value of row j + 1, a token's last row
+ * takes the next token's first, the very last value stays.  The result is
+ * wrong; the run still completes.  DS4_TEST_QWEN4_DENSE_SHIFT=mm (calls of
+ * more than 8 rows only) or =mv (8 or fewer only) narrows it to one kernel
+ * family; anything else, or unset, shifts both. */
+static ds4_gpu_tensor *g_kb_dense_shift_scratch;
+static uint64_t g_kb_dense_shift_bytes;
+
+static int ds4_gpu_kb_dense_row_shift(ds4_gpu_tensor *out, uint32_t weight_type,
+                                      uint64_t out_dim, uint64_t n_tok) {
+    if (weight_type != DS4_METAL_TENSOR_Q4_K && weight_type != DS4_METAL_TENSOR_Q5_K &&
+        weight_type != DS4_METAL_TENSOR_Q6_K) return 1;
+    static int mode = -1;   /* 0 both, 1 mul_mm only (> 8 rows), 2 mv only (<= 8 rows) */
+    if (mode < 0) {
+        const char *e = getenv("DS4_TEST_QWEN4_DENSE_SHIFT");
+        mode = e && strcmp(e, "mm") == 0 ? 1 : e && strcmp(e, "mv") == 0 ? 2 : 0;
+        fprintf(stderr, "ds4: KNOWN-BAD build DENSE_ROW_SHIFT: Q4_K/Q5_K/Q6_K dense output rows shifted by one (%s)\n",
+                mode == 1 ? "mul_mm, > 8 rows" : mode == 2 ? "mv, <= 8 rows" : "all row counts");
+    }
+    if ((mode == 1 && n_tok <= 8u) || (mode == 2 && n_tok > 8u)) return 1;
+    const uint64_t bytes = n_tok * out_dim * sizeof(float);
+    if (bytes < 2u * sizeof(float)) return 1;
+    if (g_kb_dense_shift_bytes < bytes) {
+        /* Grow-only and never freed: a batch command buffer may still hold an
+         * unretained reference to the old one. */
+        const uint64_t grow = bytes > (64u << 20) ? bytes : (64u << 20);
+        g_kb_dense_shift_scratch = ds4_gpu_tensor_alloc(grow);
+        if (!g_kb_dense_shift_scratch) { g_kb_dense_shift_bytes = 0; return 0; }
+        g_kb_dense_shift_bytes = grow;
+    }
+    const int had_batch = g_batch_cb != nil;
+    if (!had_batch && !ds4_gpu_begin_commands()) return 0;
+    int ok = ds4_gpu_tensor_copy(g_kb_dense_shift_scratch, 0, out, 0, bytes) &&
+             ds4_gpu_tensor_copy(out, 0, g_kb_dense_shift_scratch, sizeof(float), bytes - sizeof(float));
+    if (!had_batch) ok = ds4_gpu_end_commands() && ok;
+    return ok;
+}
+#endif
+
 int ds4_gpu_matmul_quant_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -22111,6 +22156,11 @@ int ds4_gpu_matmul_quant_tensor(
         uint64_t                out_dim,
         const ds4_gpu_tensor *x,
         uint64_t                n_tok) {
+#ifdef QWEN_KNOWN_BAD_DENSE_ROW_SHIFT
+    return ds4_gpu_matmul_quant_impl_tensor(out, model_map, model_size, weight_offset, weight_type,
+                                            in_dim, out_dim, x, n_tok, false) &&
+           ds4_gpu_kb_dense_row_shift(out, weight_type, out_dim, n_tok);
+#endif
     return ds4_gpu_matmul_quant_impl_tensor(out,
                                             model_map,
                                             model_size,
