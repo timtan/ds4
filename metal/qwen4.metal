@@ -3429,6 +3429,44 @@ static inline float qwen4_row_dot(device const char *row, device const float *x,
             device const float *y = x + ib * 256 + group * 32 + l;
             for (uint i = 0; i < 8; i++) acc += (ds * (float)((qs[i] >> shift) & 0xFu) - dm) * y[i];
         }
+    } else if (weight_type == 13) {
+        /* qwen_ios q56k: q5_K, 176-byte super-blocks (d, dmin, the q4_K 6-bit scale/min pairs,
+         * 32 high-bit bytes, 128 nibble bytes); same lane map as q4_K */
+        const uint nb = in_dim / 256;
+        const uint group = tiisg / 4, l = (tiisg % 4) * 8;
+        for (uint ib = 0; ib < nb; ib++) {
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)ib * 176);
+            const float d = (float)(*(device const half *)blk);
+            const float dmin = (float)(*(device const half *)(blk + 2));
+            device const uchar *sc = blk + 4;
+            uint s, mn;
+            if (group < 4) { s = sc[group] & 63u; mn = sc[group + 4] & 63u; }
+            else { s = (sc[group + 4] & 0xFu) | ((sc[group - 4] & 0xC0u) >> 2); mn = (sc[group + 4] >> 4) | ((sc[group] & 0xC0u) >> 2); }
+            const float ds = d * (float)s, dm = dmin * (float)mn;
+            device const uchar *qh = blk + 16 + l;
+            device const uchar *qs = blk + 48 + (group >> 1) * 32 + l;
+            const uint shift = (group & 1u) * 4u, hm = 1u << group;
+            device const float *y = x + ib * 256 + group * 32 + l;
+            for (uint i = 0; i < 8; i++)
+                acc += (ds * (float)(((qs[i] >> shift) & 0xFu) + ((qh[i] & hm) ? 16u : 0u)) - dm) * y[i];
+        }
+    } else if (weight_type == 14) {
+        /* qwen_ios q56k: q6_K, 210-byte super-blocks (128 low-nibble bytes, 64 bytes of 2-bit
+         * highs, 16 signed scales, f16 d); lane owns 8 consecutive elements: group = lane/4 */
+        const uint nb = in_dim / 256;
+        const uint group = tiisg / 4, l = (tiisg % 4) * 8;
+        const uint n128 = group / 4, quarter = group % 4;
+        const uint lshift = (quarter / 2u) * 4u, hshift = quarter * 2u;
+        for (uint ib = 0; ib < nb; ib++) {
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)ib * 210);
+            const float d = (float)(*(device const half *)(blk + 208));
+            const float ds = d * (float)((device const char *)blk)[192 + n128 * 8 + quarter * 2 + l / 16];
+            device const uchar *ql = blk + n128 * 64 + (quarter & 1u) * 32 + l;
+            device const uchar *qh = blk + 128 + n128 * 32 + l;
+            device const float *y = x + ib * 256 + group * 32 + l;
+            for (uint i = 0; i < 8; i++)
+                acc += ds * (float)((int)(((ql[i] >> lshift) & 0xFu) | (((qh[i] >> hshift) & 3u) << 4)) - 32) * y[i];
+        }
     } else if (weight_type == 10) {
         /* q2_K: 84-byte super-blocks of 256 (16 scale/min nibble pairs, 64 packed 2-bit bytes, d, dmin);
          * lane owns 8 consecutive elements: group = lane/2 (16 per block), l = (lane%2)*8 */

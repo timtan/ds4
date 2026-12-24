@@ -319,6 +319,8 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
     case 12: return n % 256 ? 0 : n / 256 * 144;
     case 16: return n % 256 ? 0 : n / 256 * 66;
     case 18: return n % 256 ? 0 : n / 256 * 98;   /* qwen_ios: IQ3_XXS */
+    case 13: return n % 256 ? 0 : n / 256 * 176;  /* qwen_ios q56k: Q5_K (dense) */
+    case 14: return n % 256 ? 0 : n / 256 * 210;  /* qwen_ios q56k: Q6_K (dense) */
     default: return 0;
     }
 }
@@ -353,6 +355,23 @@ static int iq3_test_grid(unsigned type) {
     fprintf(stderr, "ds4: TEST known-bad: DS4_TEST_CUDA_IQ3_BAD_GRID=%ld swapped IQ3_XXS grid pairs\n", n > 128 ? 128 : n);
     return cuda_ok(cudaMemcpyToSymbol(cuda_iq3xxs_grid, grid, sizeof(grid)), "IQ3 grid write") &&
            cuda_ok(cudaDeviceSynchronize(), "IQ3 grid sync");
+}
+
+/* qwen_ios q56k test hook (known-bad): DS4_TEST_QWEN4_Q56K_BAD_UNPACK=1 makes
+ * value<13> drop the high bits of the upper four 6-bit scales/mins and
+ * value<14> read its signed scales as unsigned.  Unset: the flag stays 0. */
+__device__ int g_qwen4_q56k_bad;
+static int q56k_test_bad(unsigned type) {
+    static std::atomic<int> done{0};
+    if ((type != 13 && type != 14) || done.load(std::memory_order_acquire)) return 1;
+    int expected = 0;
+    if (!done.compare_exchange_strong(expected, 1)) return 1;
+    const char *e = getenv("DS4_TEST_QWEN4_Q56K_BAD_UNPACK");
+    if (!e || e[0] != '1') return 1;
+    const int one = 1;
+    fprintf(stderr, "ds4: TEST known-bad: DS4_TEST_QWEN4_Q56K_BAD_UNPACK=1 (Q5_K/Q6_K scale unpack)\n");
+    return cuda_ok(cudaMemcpyToSymbol(g_qwen4_q56k_bad, &one, sizeof(one)), "Q56K bad flag") &&
+           cuda_ok(cudaDeviceSynchronize(), "Q56K bad flag sync");
 }
 
 __device__ __forceinline__ float sum(float x) {
@@ -453,6 +472,34 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
         const float g = (float)((grid >> (8 * (k % 4))) & 255);
         return db * ((signs >> k) & 1 ? -g : g);
     }
+    if (TYPE == 13) {
+        /* qwen_ios q56k: Q5_K, 176-byte super-blocks: f16 d, f16 dmin, the
+         * Q4_K 6-bit scale/min pairs, qh[32] (bit g of qh[l] = element
+         * 32g+l), qs[128] (group g in the low/high nibble of qs[32(g/2)+l]).
+         * Same values as ds4.c ds4_vec_dot_q5_K_f32. */
+        const uint8_t *b = (const uint8_t *)row + (i / 256) * 176;
+        const unsigned j = i % 256, group = j / 32, l = j % 32;
+        const uint8_t *s = b + 4;
+        unsigned sc, mn;
+        if (group < 4) { sc = s[group] & 63; mn = s[group + 4] & 63; }
+        else if (g_qwen4_q56k_bad) { sc = s[group + 4] & 15; mn = s[group + 4] >> 4; }
+        else { sc = (s[group + 4] & 15) | ((s[group - 4] >> 6) << 4); mn = (s[group + 4] >> 4) | ((s[group] >> 6) << 4); }
+        const unsigned q = ((b[48 + (group / 2) * 32 + l] >> (4 * (group & 1))) & 15) + ((b[16 + l] >> group) & 1) * 16;
+        return dev_f16_to_f32(*(const uint16_t *)b) * sc * q - dev_f16_to_f32(*(const uint16_t *)(b + 2)) * mn;
+    }
+    if (TYPE == 14) {
+        /* qwen_ios q56k: Q6_K, 210-byte super-blocks: ql[128], qh[64],
+         * int8 scales[16], f16 d.  Element 128h+32k+l: nibble (k>=2: high)
+         * of ql[64h+32(k&1)+l], bits 2k..2k+1 of qh[32h+l], scale
+         * [8h+2k+l/16].  Same values as ds4.c ds4_vec_dot_q6_K_f32. */
+        const uint8_t *b = (const uint8_t *)row + (i / 256) * 210;
+        const unsigned j = i % 256, h = j / 128, k = (j % 128) / 32, l = j % 32;
+        const unsigned lo = (b[64 * h + 32 * (k & 1) + l] >> (k >= 2 ? 4 : 0)) & 15;
+        const unsigned hi = (b[128 + 32 * h + l] >> (2 * k)) & 3;
+        const unsigned si = 192 + 8 * h + 2 * k + l / 16;
+        const float sc = g_qwen4_q56k_bad ? (float)b[si] : (float)(int8_t)b[si];
+        return dev_f16_to_f32(*(const uint16_t *)(b + 208)) * sc * (float)((int)(lo | (hi << 4)) - 32);
+    }
     return 0;
 }
 
@@ -471,6 +518,8 @@ __device__ __forceinline__ float scalar(const char *row, unsigned i, unsigned ty
     case 12: return value<12>(row, i);
     case 16: return value<16>(row, i);
     case 18: return value<18>(row, i);
+    case 13: return value<13>(row, i);   /* qwen_ios q56k: Q5_K/Q6_K shared expert */
+    case 14: return value<14>(row, i);
     default: return 0;
     }
 }
@@ -1277,6 +1326,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         switch (type) {
         QWEN_TC(0); QWEN_TC(1); QWEN_TC(2); QWEN_TC(8); QWEN_TC(10);
         QWEN_TC(12); QWEN_TC(16); QWEN_TC(18); QWEN_TC(30); QWEN_TC(39);
+        QWEN_TC(13); QWEN_TC(14);   /* qwen_ios q56k */
         default: return 0;
         }
 #undef QWEN_TC
@@ -1289,6 +1339,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     switch (type) {
     QWEN_MM(0); QWEN_MM(1); QWEN_MM(2); QWEN_MM(8); QWEN_MM(10);
     QWEN_MM(12); QWEN_MM(16); QWEN_MM(18); QWEN_MM(30); QWEN_MM(39);
+    QWEN_MM(13); QWEN_MM(14);   /* qwen_ios q56k */
     default: return 0;
     }
 #undef QWEN_MM
@@ -1444,6 +1495,7 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     switch (type) {
     QWEN_MV(0); QWEN_MV(1); QWEN_MV(2); QWEN_MV(8); QWEN_MV(10);
     QWEN_MV(12); QWEN_MV(16); QWEN_MV(18); QWEN_MV(30); QWEN_MV(39);
+    QWEN_MV(13); QWEN_MV(14);   /* qwen_ios q56k */
     default: return 0;
     }
 #undef QWEN_MV
@@ -1653,6 +1705,7 @@ static int dense_blas(float *out, const float *x, const char *w,
             switch (type) {
             QWEN_UNPACK(1); QWEN_UNPACK(2); QWEN_UNPACK(8); QWEN_UNPACK(10);
             QWEN_UNPACK(12); QWEN_UNPACK(16); QWEN_UNPACK(18); QWEN_UNPACK(30); QWEN_UNPACK(39);
+            QWEN_UNPACK(13); QWEN_UNPACK(14);   /* qwen_ios q56k */
             default: return 0;
             }
 #undef QWEN_UNPACK
@@ -2310,7 +2363,7 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     using namespace qwen4_cuda;
     if (!T || !K || !M || !tensor(x, (uint64_t)T*K*4) || !tensor(out, (uint64_t)T*M*4)) return 0;
     const uint64_t rb = row_bytes(type,K);
-    if (!rb) return 0;
+    if (!rb || !q56k_test_bad(type)) return 0;
     const char *w = weight(map, size, off, rb*M);
     if (!w) return 0;
     if (T <= 8) return matvec_dispatch((float *)out->ptr, w, (const float *)x->ptr, type, T, K, M);

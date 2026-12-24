@@ -583,6 +583,108 @@ static uint64_t arena_q8_0(arena_t *a, uint64_t rows, uint64_t cols, double **sh
     return off;
 }
 
+/* qwen_ios q56k: q5_K rows, 176-byte super-blocks of 256 (f16 d, f16 dmin,
+ * 12 bytes of 6-bit scale/min pairs packed as q4_K, 32 bytes of fifth bits
+ * (bit g of qh[l] = element 32g+l), 128 nibble bytes (group g in the
+ * low/high nibble of qs[32*(g/2)+l])).  Shadow = d*sc*q - dmin*m, q 0..31. */
+static uint64_t arena_q5_K(arena_t *a, uint64_t rows, uint64_t cols, double **shadow, float scale) {
+    const uint64_t blocks = cols / 256;
+    const uint64_t off = arena_alloc(a, rows * blocks * 176u);
+    uint8_t *w = a->base + off;
+    *shadow = malloc(rows * cols * sizeof(double));
+    for (uint64_t r = 0; r < rows; r++) {
+        for (uint64_t b = 0; b < blocks; b++) {
+            uint8_t *blk = w + (r * blocks + b) * 176u;
+            const float d = scale / 63.0f / 31.0f, dmin = 0.5f * d;
+            const uint16_t dh = f32_to_f16(d), mh = f32_to_f16(dmin);
+            const float dq = f16_to_f32(dh), mq = f16_to_f32(mh);
+            memcpy(blk, &dh, 2);
+            memcpy(blk + 2, &mh, 2);
+            uint8_t sc[8], mn[8];
+            for (int g = 0; g < 8; g++) {
+                sc[g] = (uint8_t)(1 + (int)(62.0f * (0.5f * frand() + 0.5f)));
+                mn[g] = (uint8_t)((int)(63.0f * (0.5f * frand() + 0.5f)));
+            }
+            uint8_t *s = blk + 4;
+            for (int g = 0; g < 4; g++) { s[g] = sc[g] & 63; s[g + 4] = mn[g] & 63; }
+            for (int g = 4; g < 8; g++) {
+                s[g + 4] = (uint8_t)((sc[g] & 0xF) | ((mn[g] & 0xF) << 4));
+                s[g - 4] |= (uint8_t)((sc[g] >> 4) << 6);
+                s[g] |= (uint8_t)((mn[g] >> 4) << 6);
+            }
+            memset(blk + 16, 0, 160);
+            for (int g = 0; g < 8; g++) {
+                for (int j = 0; j < 32; j++) {
+                    int q = (int)(32.0f * (0.5f * frand() + 0.5f));
+                    if (q > 31) q = 31;
+                    blk[48 + (g >> 1) * 32 + j] |= (uint8_t)((q & 15) << ((g & 1) * 4));
+                    if (q & 16) blk[16 + j] |= (uint8_t)(1u << g);
+                    (*shadow)[r * cols + b * 256 + g * 32 + j] = (double)dq * sc[g] * q - (double)mq * mn[g];
+                }
+            }
+        }
+    }
+    dump_quant("q5_K", w, rows * blocks * 176u, *shadow, rows * cols);
+    return off;
+}
+
+/* q6_K rows, 210-byte super-blocks of 256 (128 bytes of low nibbles, 64
+ * bytes of 2-bit highs, 16 signed 8-bit scales, f16 d).  Element 128h+32k+l
+ * (k = 0..3, l = 0..31): low nibble of ql[64h+32(k&1)+l] (high nibble for
+ * k >= 2), high bits 2k..2k+1 of qh[32h+l], scale[8h+2k+l/16].
+ * Shadow = d*scale*(q-32), q 0..63; scales include negatives. */
+static uint64_t arena_q6_K(arena_t *a, uint64_t rows, uint64_t cols, double **shadow, float scale) {
+    const uint64_t blocks = cols / 256;
+    const uint64_t off = arena_alloc(a, rows * blocks * 210u);
+    uint8_t *w = a->base + off;
+    *shadow = malloc(rows * cols * sizeof(double));
+    for (uint64_t r = 0; r < rows; r++) {
+        for (uint64_t b = 0; b < blocks; b++) {
+            uint8_t *blk = w + (r * blocks + b) * 210u;
+            const float d = scale / 127.0f / 32.0f;
+            const uint16_t dh = f32_to_f16(d);
+            const float dq = f16_to_f32(dh);
+            memset(blk, 0, 210);
+            memcpy(blk + 208, &dh, 2);
+            int8_t sc[16];
+            for (int i = 0; i < 16; i++) {
+                int v = (int)(127.0f * frand());
+                if (v == 0) v = 1;
+                sc[i] = (int8_t)v;
+                blk[192 + i] = (uint8_t)sc[i];
+            }
+            for (int h = 0; h < 2; h++) {
+                for (int k = 0; k < 4; k++) {
+                    for (int l = 0; l < 32; l++) {
+                        int q = (int)(64.0f * (0.5f * frand() + 0.5f));
+                        if (q > 63) q = 63;
+                        blk[64 * h + 32 * (k & 1) + l] |= (uint8_t)((q & 15) << (k >= 2 ? 4 : 0));
+                        blk[128 + 32 * h + l] |= (uint8_t)((q >> 4) << (2 * k));
+                        (*shadow)[r * cols + b * 256 + 128 * h + 32 * k + l] =
+                            (double)dq * sc[8 * h + 2 * k + l / 16] * (q - 32);
+                    }
+                }
+            }
+        }
+    }
+    dump_quant("q6_K", w, rows * blocks * 210u, *shadow, rows * cols);
+    return off;
+}
+
+static uint64_t q56k_pack(arena_t *a, uint32_t type, uint64_t rows, uint64_t cols, double **shadow) {
+    const uint64_t off = type == 13u ? arena_q5_K(a, rows, cols, shadow, 0.05f) : arena_q6_K(a, rows, cols, shadow, 0.05f);
+    if (getenv("DS4_TEST_QWEN4_Q56K_CORRUPT")) {
+        /* row 3, block 0: Q5_K flip the high scale bits of group 4 (stored in
+         * scales[0]); Q6_K negate scale 0 */
+        const uint64_t rb = type == 13u ? (cols / 256u) * 176u : (cols / 256u) * 210u;
+        uint8_t *blk = a->base + off + (rows > 3 ? 3u : 0u) * rb;
+        if (type == 13u) blk[4] ^= 0xC0u;
+        else blk[192] = (uint8_t)(-(int8_t)blk[192]);
+    }
+    return off;
+}
+
+
 static ds4_gpu_tensor *upload(const float *data, uint64_t n) {
     ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(n * sizeof(float));
     require_ok(t != NULL, "tensor alloc");
@@ -1782,7 +1884,9 @@ static uint64_t arena_tier(arena_t *a, uint32_t wtype, uint64_t rows, uint64_t c
     return wtype == 12u ? arena_q4_K(a, rows, cols, shadow, 0.05f) :
            wtype == 10u ? arena_q2_K(a, rows, cols, shadow, 0.05f) :
            wtype == 16u ? arena_iq2_xxs(a, rows, cols, shadow, 0.05f) :
-           wtype == 18u ? arena_iq3_xxs(a, rows, cols, shadow, 0.05f) : arena_q8_0(a, rows, cols, shadow, 0.05f);
+           wtype == 18u ? arena_iq3_xxs(a, rows, cols, shadow, 0.05f) :
+           (wtype == 13u || wtype == 14u) ? q56k_pack(a, wtype, rows, cols, shadow) :   /* qwen_ios q56k */
+           arena_q8_0(a, rows, cols, shadow, 0.05f);
 }
 
 static void check_exact_f32(const char *what, const float *got, const float *ref, uint64_t n);
@@ -4724,6 +4828,150 @@ static void test_dense_mm_large(arena_t *a, uint32_t wtype) {
 }
 #endif
 
+/* ---- qwen_ios q56k: dense Q5_K / Q6_K ---------------------------------
+ * Every Qwen dense projection at its real shape (UD: output.weight Q5_K
+ * 2048x248320; ssm_out Q6_K 4096x2048; attn_q 2048x8192, attn_k/v
+ * 2048x512, attn_output 4096x2048 Q6_K) through the dense entry point the
+ * graph calls (Metal ds4_gpu_matmul_quant_tensor, CUDA
+ * ds4_gpu_qwen4_dense_mm_tensor), rows 1..8 (decode, MTP verify T=2/3,
+ * short tails) and prefill tiles, plus the k/v/indexer multi-GEMV
+ * (qwen4_row_dot) and the shared-expert slot of the routed MoE kernels.
+ * Reference: the f64 shadow of the packed values (arena_q5_K / arena_q6_K,
+ * written from the ggml layout independently of the GPU kernels) times the
+ * f32 activations in f64.  Rows of an n-row call must equal 1-row runs
+ * bytewise (n <= 8).  Known-bads (each must make the suite fail):
+ *   DS4_TEST_QWEN4_Q56K_BAD_UNPACK=1  wrong scale unpack in the GPU kernel
+ *   DS4_TEST_QWEN4_Q56K_CORRUPT=1     one packed scale changed after the shadow */
+static int q56k_dense(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, arena_t *a, uint64_t off,
+                      uint32_t type, uint32_t T, uint32_t K, uint32_t M) {
+#ifdef __APPLE__
+    return ds4_gpu_matmul_quant_tensor(out, a->base, a->size, off, type, K, M, x, T);
+#else
+    return ds4_gpu_qwen4_dense_mm_tensor(out, x, a->base, a->size, off, type, T, K, M);
+#endif
+}
+
+static void q56k_ref(double *ref, const double *w, const float *x, uint32_t T, uint32_t K, uint32_t M) {
+    for (uint32_t t = 0; t < T; t++) {
+        const float *xt = x + (uint64_t)t * K;
+        for (uint32_t r = 0; r < M; r++) {
+            const double *wr = w + (uint64_t)r * K;
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; k++) acc += wr[k] * xt[k];
+            ref[(uint64_t)t * M + r] = acc;
+        }
+    }
+}
+
+static int q56k_corrupt(void) {
+    return getenv("DS4_TEST_QWEN4_Q56K_CORRUPT") != NULL || getenv("DS4_TEST_QWEN4_Q56K_BAD_UNPACK") != NULL;
+}
+
+/* one weight, several row counts */
+static void test_q56k_dense(arena_t *a, const char *role, uint32_t type, uint32_t K, uint32_t M,
+                            const uint32_t *Ts, unsigned nT) {
+    double *w;
+    const uint64_t off = q56k_pack(a, type, M, K, &w);
+    const char *tn = type == 13u ? "q5_K" : "q6_K";
+    for (unsigned i = 0; i < nT; i++) {
+        const uint32_t T = Ts[i];
+        float *x = rand_vec((uint64_t)T * K, 1.0f);
+        double *ref = malloc((uint64_t)T * M * sizeof(double));
+        q56k_ref(ref, w, x, T, K, M);
+        ds4_gpu_tensor *gx = upload(x, (uint64_t)T * K);
+        ds4_gpu_tensor *go = upload(NULL, (uint64_t)T * M);
+        char name[128];
+        snprintf(name, sizeof(name), "%s %s %ux%u T=%u", tn, role, K, M, T);
+        require_ok(q56k_dense(go, gx, a, off, type, T, K, M), name);
+        /* rows <= 8: f32 matvec (measured ~1e-7 of the row scale); prefill
+         * tiles stage activations and weights in half (~3e-4) */
+        check_tensor(name, go, ref, (uint64_t)T * M, T <= 8u ? 2e-6 : 1.5e-3);
+        if (T > 1u && T <= 8u) {
+            float *all = download(go, (uint64_t)T * M);
+            for (uint32_t t = 0; t < T; t++) {
+                ds4_gpu_tensor *x1 = upload(x + (uint64_t)t * K, K), *o1 = upload(NULL, M);
+                require_ok(q56k_dense(o1, x1, a, off, type, 1, K, M), "q56k single row");
+                float *one = download(o1, M);
+                if (memcmp(one, all + (uint64_t)t * M, (size_t)M * sizeof(float)) != 0) {
+                    fprintf(stderr, "%s: row %u differs from its 1-row run\n", name, t);
+                    exit(1);
+                }
+                free(one);
+                ds4_gpu_tensor_free(o1); ds4_gpu_tensor_free(x1);
+            }
+            free(all);
+            printf("  %-44s ok  (each row == its 1-row run, bytewise)\n", name);
+        }
+        ds4_gpu_tensor_free(go); ds4_gpu_tensor_free(gx);
+        free(ref); free(x);
+    }
+    free(w);
+}
+
+/* k/v/indexer projections at T <= 3 go through the multi-GEMV (qwen4_row_dot) */
+static void test_q56k_multi_gemv(arena_t *a, uint32_t type, uint32_t T) {
+    const uint32_t K = 2048, rows[3] = {512u, 512u, 256u};
+    double *w[3];
+    uint64_t offs[3];
+    uint32_t types[3];
+    for (int i = 0; i < 3; i++) { offs[i] = q56k_pack(a, type, rows[i], K, &w[i]); types[i] = type; }
+    float *x = rand_vec((uint64_t)T * K, 1.0f);
+    ds4_gpu_tensor *gx = upload(x, (uint64_t)T * K);
+    ds4_gpu_tensor *outs[3];
+    for (int i = 0; i < 3; i++) outs[i] = upload(NULL, (uint64_t)T * rows[i]);
+    require_ok(ds4_gpu_qwen4_multi_gemv_tensor(gx, T, K, 3, outs, a->base, a->size, offs, types, rows), "q56k multi gemv");
+    for (int i = 0; i < 3; i++) {
+        double *ref = malloc((uint64_t)T * rows[i] * sizeof(double));
+        q56k_ref(ref, w[i], x, T, K, rows[i]);
+        char name[96];
+        snprintf(name, sizeof(name), "%s multi-gemv out %d %ux%u T=%u", type == 13u ? "q5_K" : "q6_K", i, K, rows[i], T);
+        check_tensor(name, outs[i], ref, (uint64_t)T * rows[i], 2e-6);
+        free(ref);
+        ds4_gpu_tensor_free(outs[i]);
+        free(w[i]);
+    }
+    ds4_gpu_tensor_free(gx);
+    free(x);
+}
+
+static void test_q56k_suite(arena_t *a) {
+    const char *part = getenv("DS4_TEST_QWEN4_Q56K_PART");   /* dense | mgemv | moe (known-bad runs) */
+    const uint32_t T_rows[] = {1u, 2u, 3u, 4u, 5u, 8u};
+    const uint32_t T_head[] = {1u, 2u, 3u};
+    const uint32_t T_pref[] = {1u, 2u, 3u, 8u, 9u, 37u, 64u, 128u, 512u};
+    const char *only = getenv("DS4_TEST_QWEN4_Q56K_FAST");   /* skip the 248320-row head */
+    /* UD roles: output Q5_K, the rest Q6_K; the other type at each shape too */
+    if (!part || !strcmp(part, "dense")) {
+    if (!only) test_q56k_dense(a, "output", 13u, 2048, 248320, T_head, 3);
+    test_q56k_dense(a, "ssm_out", 14u, 4096, 2048, T_pref, 9);
+    test_q56k_dense(a, "ssm_out", 13u, 4096, 2048, T_pref, 9);
+    test_q56k_dense(a, "attn_q", 14u, 2048, 8192, T_rows, 6);
+    test_q56k_dense(a, "attn_q", 13u, 2048, 8192, T_rows, 6);
+    test_q56k_dense(a, "attn_k", 14u, 2048, 512, T_pref, 9);
+    test_q56k_dense(a, "attn_output", 14u, 4096, 2048, T_rows, 6);
+    test_q56k_dense(a, "lin_qkv", 14u, 2048, 8192, T_pref + 6, 3);
+    test_q56k_dense(a, "shexp_down", 13u, 512, 2048, T_pref, 9);
+    test_q56k_dense(a, "eh_proj", 14u, 4096, 2048, T_rows, 6);
+    }
+    if (!part || !strcmp(part, "mgemv"))
+    for (uint32_t T = 1; T <= 3; T++) {
+        test_q56k_multi_gemv(a, 14u, T);
+        test_q56k_multi_gemv(a, 13u, T);
+    }
+    /* shared expert of the routed MoE kernels in Q5_K / Q6_K (T <= 8; longer
+     * batches take the dense route above) */
+    const uint32_t Ts[] = {1u, 2u, 3u, 8u};
+    if (!part || !strcmp(part, "moe"))
+    for (uint32_t st = 13u; st <= 14u; st++) {
+        test_shared_type = st;
+        for (unsigned i = 0; i < 4; i++) {
+            test_moe_types(a, 16, 8, 2048, 512, Ts[i], 16u, 16u);
+            test_moe_types(a, 16, 8, 2048, 512, Ts[i], 18u, 12u);
+        }
+        test_shared_type = 8u;
+    }
+}
+
 int main(void) {
     /* A focused path avoids the full suite's large arena and dispatch bench.
      * ONLY accepts 1 (all), iq2, q2 or hc; BENCH=1 adds paired resident timings. */
@@ -4745,6 +4993,7 @@ int main(void) {
     if (run_q8_rows) arena.size = 128ull << 20;
 #endif
     if (getenv("DS4_TEST_QWEN4_IQ3_ONLY")) arena.size = 8ull << 30;   /* NE=256 product shapes (lazily backed) */
+    if (getenv("DS4_TEST_QWEN4_Q56K_ONLY")) arena.size = 3ull << 30;   /* qwen_ios q56k: the 248320-row head (lazily backed) */
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
     if (arena.base == MAP_FAILED) { perror("mmap"); return 1; }
@@ -4752,6 +5001,17 @@ int main(void) {
     require_ok(ds4_gpu_init(), "GPU initialization");
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
+    if (getenv("DS4_TEST_QWEN4_Q56K_ONLY")) {
+        test_q56k_suite(&arena);
+        if (q56k_corrupt()) {
+            fputs("q5_K/q6_K known-bad escaped the checks\n", stderr);
+            return 2;
+        }
+        ds4_gpu_cleanup();
+        munmap(arena.base, arena.size);
+        puts("all Qwen dense Q5_K/Q6_K tests passed");
+        return 0;
+    }
 
 #ifdef __APPLE__
     if (run_q8_rows) {
