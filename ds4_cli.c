@@ -632,7 +632,8 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
                 session, token, max_tokens - generated,
-                ignore_eos ? -1 : ds4_token_eos(engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                ignore_eos ? -1 : ds4_token_eos(engine),
+                cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
                 cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
@@ -689,9 +690,11 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     const double t_decode1 = cli_now_sec();
     generation_done(&printer);
     if (cli_interrupt_requested()) cli_interrupt_clear();
+    /* "of" is the requested -n, so an N-of-N check also fails a run the
+     * context room cut short (that cap is printed separately). */
     if (ignore_eos)
-        fprintf(stderr, "ds4: ignore-eos: generated %d of %d tokens, stop tokens passed %d\n",
-                generated, max_tokens, stops_seen);
+        fprintf(stderr, "ds4: ignore-eos: generated %d of %d tokens, stop tokens passed %d, context cap %d\n",
+                generated, cfg->gen.n_predict, stops_seen, max_tokens);
 
     const double prefill_s = t_prefill1 - t_prefill0;
     const double decode_s = t_decode1 - t_decode0;
