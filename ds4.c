@@ -2610,7 +2610,40 @@ typedef struct ds4_model {
     uint8_t *ngram_memory;
     uint8_t *ngram_index;
     uint64_t ngram_file_offset;
+#if defined(DS4_QWEN_IOS_LORA)
+    struct qlora_set *lora;   /* adapters over this model's tensors */
+#endif
 } ds4_model;
+
+#if defined(DS4_QWEN_IOS_LORA)
+/* qwen_ios LoRA: every adapter of one tensor joined into one A, B pair, the
+ * scales already multiplied into B.  Out = W x + B (A x). */
+typedef struct {
+    uint32_t rank, in, out;
+    float *a, *b;            /* [rank][in], [out][rank] */
+    void *gpu_a, *gpu_b;     /* ds4_gpu_tensor */
+} qlora_entry;
+
+typedef struct qlora_set {
+    uint64_t n_tensors;
+    qlora_entry *entry;      /* by model tensor index; rank 0 = none */
+    uint8_t digest[32];      /* chain digest: base sha + ordered (content id, scale) */
+    bool experiment;
+} qlora_set;
+
+static const qlora_entry *qlora_find(const ds4_model *m, const ds4_tensor *w) {
+    if (!m->lora || w < m->tensors || w >= m->tensors + m->lora->n_tensors) return NULL;
+    const qlora_entry *e = &m->lora->entry[w - m->tensors];
+    return e->rank ? e : NULL;
+}
+
+/* Test switch: run the shared expert as dense products without an adapter. */
+static bool qlora_test_dense(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("DS4_TEST_QWEN4_SHARED_DENSE") != NULL;
+    return v != 0;
+}
+#endif
 
 static uint64_t scalar_value_size(uint32_t type) {
     switch (type) {
@@ -61758,8 +61791,27 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
     return rc != 0;
 }
 
+#if defined(DS4_QWEN_IOS_LORA)
+/* Known-bad switch: DS4_TEST_QWEN4_LORA_ONLY=prefill|decode adds the adapter
+ * on one side only (decode = at most three rows). */
+static bool qlora_test_skip(uint32_t n_tok) {
+    static int v = -1;
+    if (v < 0) {
+        const char *s = getenv("DS4_TEST_QWEN4_LORA_ONLY");
+        v = !s ? 0 : !strcmp(s, "prefill") ? 1 : 2;
+    }
+    return v == (n_tok <= 3u ? 1 : 2);
+}
+#endif
+
 static bool qwen4_gemv(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *w,
                        const ds4_gpu_tensor *x, uint32_t n_tok) {
+#if defined(DS4_QWEN_IOS_LORA)
+    const qlora_entry *e = qlora_find(m, w);
+    if (e && !qlora_test_skip(n_tok))
+        return e->gpu_a && qwen4_gemv_rows(out, m, w, x, n_tok, 0u) &&
+               ds4_gpu_qwen4_lora_add_tensor(out, x, e->gpu_a, e->gpu_b, n_tok, e->in, e->out, e->rank);
+#endif
     return qwen4_gemv_rows(out, m, w, x, n_tok, 0u);
 }
 
@@ -62879,8 +62931,17 @@ static bool qwen4_test_moe_dump(ds4_qwen4_gpu_graph *g, const ds4_model *m, cons
              g_qwen4_test.seq, il, g->pos, T);
     FILE *f = fopen(path, "wb");
     if (!f) return false;
+#if defined(DS4_QWEN_IOS_LORA)
+    /* flags bit3: a last section, sh_out[T][embd] f32 (shared expert before its gate) */
+    const bool sh_out = qlora_test_dense() || qlora_find(m, l->ffn_down_shexp) ||
+        qlora_find(m, l->ffn_gate_shexp) || qlora_find(m, l->ffn_up_shexp);
+    const uint32_t hdr[16] = {0x454f4d51u, 1u, il, g->pos, T, E, NE, K, F, n_out, HC,
+                              (part_valid ? 1u : 0u) | (g->ssd_streaming ? 2u : 0u) | (cached ? 4u : 0u) |
+                              (sh_out ? 8u : 0u),
+#else
     const uint32_t hdr[16] = {0x454f4d51u, 1u, il, g->pos, T, E, NE, K, F, n_out, HC,
                               (part_valid ? 1u : 0u) | (g->ssd_streaming ? 2u : 0u) | (cached ? 4u : 0u),
+#endif
                               g_qwen4_test.seq++, 0, 0, 0};
     bool ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
     struct { ds4_gpu_tensor *t; uint64_t bytes; } sec[] = {
@@ -62905,6 +62966,10 @@ static bool qwen4_test_moe_dump(ds4_qwen4_gpu_graph *g, const ds4_model *m, cons
     }
     const uint64_t r_b = (uint64_t)T * HC * E * 4u;
     ok = ok && ds4_gpu_tensor_read(g->R, 0, buf, r_b) && fwrite(buf, 1, r_b, f) == r_b;
+#if defined(DS4_QWEN_IOS_LORA)
+    if (sh_out) ok = ok && ds4_gpu_tensor_read(g->sh_out, 0, buf, (uint64_t)T * E * 4u) &&
+        fwrite(buf, 1, (size_t)T * E * 4u, f) == (size_t)T * E * 4u;
+#endif
     free(buf);
     if (fclose(f) != 0) ok = false;
     return ok && qwen4_test_resume();
@@ -63021,6 +63086,10 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     const bool shared_dense = T > 8u &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
+#elif defined(DS4_QWEN_IOS_LORA)
+    /* An adapter needs the shared expert's own three products. */
+    const bool shared_dense = qlora_test_dense() || qlora_find(m, l->ffn_gate_shexp) ||
+        qlora_find(m, l->ffn_up_shexp) || qlora_find(m, l->ffn_down_shexp);
 #else
     const bool shared_dense = false;
 #endif
@@ -72760,6 +72829,21 @@ static void qwen4_ref_matvec_rows(
 
 static void qwen4_ref_matvec(const ds4_model *m, const ds4_tensor *w, const float *x, float *out) {
     qwen4_ref_matvec_rows(m, w, 0, w->ndim >= 2 ? w->dim[1] : 1u, x, out);
+#if defined(DS4_QWEN_IOS_LORA)
+    const qlora_entry *e = qlora_find(m, w);
+    if (!e) return;
+    double *t = xmalloc(e->rank * sizeof(double));
+    for (uint32_t r = 0; r < e->rank; r++) {
+        t[r] = 0.0;
+        for (uint32_t i = 0; i < e->in; i++) t[r] += (double)e->a[(uint64_t)r * e->in + i] * x[i];
+    }
+    for (uint32_t o = 0; o < e->out; o++) {
+        double acc = 0.0;
+        for (uint32_t r = 0; r < e->rank; r++) acc += (double)e->b[(uint64_t)o * e->rank + r] * t[r];
+        out[o] = (float)(out[o] + acc);
+    }
+    free(t);
+#endif
 }
 
 static const float *qwen4_ref_f32(const ds4_model *m, const ds4_tensor *t) {
@@ -78242,6 +78326,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
+#if defined(DS4_QWEN_IOS_LORA)
+        if (!qlora_upload(&e->model)) {
+            fprintf(stderr, "ds4: LoRA upload failed\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+#endif
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
@@ -79246,6 +79338,9 @@ bool ds4_engine_is_deepseek41(ds4_engine *e) {
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
     ds4_engine_tp_unbind(e);
+#if defined(DS4_QWEN_IOS_LORA)
+    qlora_free(&e->model);
+#endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     /* Built at open but never bound. */
     if (e->tp.dspark_split_built) {

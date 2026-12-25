@@ -148,6 +148,10 @@ typedef struct {
 typedef struct {
     const char *patch;       /* patch table: overlaid on the mapping at load */
     bool verify_sha256;      /* hash the whole file and compare with model_sha256 */
+#define DS4_QWEN_IOS_LORA_MAX 8
+    const char *lora[DS4_QWEN_IOS_LORA_MAX];   /* FILE[:scale], base first */
+    uint32_t n_lora;
+    bool lora_experiment;    /* allow scale != 1 or parents that differ */
 } ds4_qwen_ios_lora_options;
 /* One command-line argument: 0 = not ours, else how many argv entries it used.
  * Exits with 2 on a missing or repeated value. */

@@ -3945,6 +3945,11 @@ int ds4_gpu_qwen4_dense_mm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* qwen_ios LoRA: out[T][M] += (x[T][K] . A^T) . B^T, A [R][K], B [M][R], all f32. */
+int ds4_gpu_qwen4_lora_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *a,
+                                  const ds4_gpu_tensor *b, uint32_t T, uint32_t K, uint32_t M, uint32_t R);
+#endif
 int ds4_gpu_qwen4_hc_lo_act_tensor(ds4_gpu_tensor *lo_act, const ds4_gpu_tensor *lo,
                                    uint32_t n_tokens, uint32_t n_hc, uint32_t n_rank);
 int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor *u, const ds4_gpu_tensor *xn,

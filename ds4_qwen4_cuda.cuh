@@ -2579,6 +2579,25 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
                            type, 1, T, 1, 1, K, M, 0, false);
 }
 
+#if !defined(DS4_ROCM_BUILD)
+/* qwen_ios LoRA.  Pedantic FP32: the default mode may round activations to TF32. */
+extern "C" int ds4_gpu_qwen4_lora_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t T, uint32_t K, uint32_t M, uint32_t R) {
+    using namespace qwen4_cuda;
+    if (!T || !K || !M || !R || T > INT_MAX || !g_cublas_ready || !tensor(x, (uint64_t)T*K*4) ||
+        !tensor(out, (uint64_t)T*M*4) || !tensor(a, (uint64_t)R*K*4) || !tensor(b, (uint64_t)M*R*4)) return 0;
+    float *tmp = (float *)cuda_tmp_alloc((uint64_t)T*R*4, "Qwen LoRA scratch");
+    const float one = 1, zero = 0;
+    return tmp &&
+        cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+            R,T,K,&one,a->ptr,CUDA_R_32F,K,x->ptr,CUDA_R_32F,K,&zero,tmp,CUDA_R_32F,R,
+            CUBLAS_COMPUTE_32F_PEDANTIC,CUBLAS_GEMM_DEFAULT),"Qwen LoRA down projection") &&
+        cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+            M,T,R,&one,b->ptr,CUDA_R_32F,R,tmp,CUDA_R_32F,R,&one,out->ptr,CUDA_R_32F,M,
+            CUBLAS_COMPUTE_32F_PEDANTIC,CUBLAS_GEMM_DEFAULT),"Qwen LoRA up projection");
+}
+#endif
+
 extern "C" int ds4_gpu_qwen4_dense_mm_prefill_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *map, uint64_t size, uint64_t off, uint32_t type, uint32_t T, uint32_t K, uint32_t M) {
     return ds4_gpu_qwen4_dense_mm_tensor(out, x, map, size, off, type, T, K, M);

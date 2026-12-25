@@ -237,14 +237,225 @@ fail:
 }
 #undef QLORA_FAIL
 
+/* ---- LoRA adapters ----
+ * File: llama.cpp's GGUF adapter layout plus qwen_ios.lora.* strings, written
+ * by qwen_ios/scripts/ds4_lora/adapter.py (the format is described there). */
+static void qlora_free(ds4_model *m) {
+    if (!m->lora) return;
+    for (uint64_t i = 0; i < m->lora->n_tensors; i++) {
+        qlora_entry *e = &m->lora->entry[i];
+        free(e->a);
+        free(e->b);
+#ifndef DS4_NO_GPU
+        ds4_gpu_tensor_free(e->gpu_a);
+        ds4_gpu_tensor_free(e->gpu_b);
+#endif
+    }
+    free(m->lora->entry);
+    free(m->lora);
+    m->lora = NULL;
+}
+
+#ifndef DS4_NO_GPU
+static bool qlora_upload(ds4_model *m) {
+    if (!m->lora) return true;
+    for (uint64_t i = 0; i < m->lora->n_tensors; i++) {
+        qlora_entry *e = &m->lora->entry[i];
+        if (!e->rank) continue;
+        const uint64_t na = (uint64_t)e->rank * e->in * sizeof(float), nb = (uint64_t)e->rank * e->out * sizeof(float);
+        e->gpu_a = ds4_gpu_tensor_alloc(na);
+        e->gpu_b = ds4_gpu_tensor_alloc(nb);
+        if (!e->gpu_a || !e->gpu_b || !ds4_gpu_tensor_write(e->gpu_a, 0, e->a, na) ||
+            !ds4_gpu_tensor_write(e->gpu_b, 0, e->b, nb)) return false;
+    }
+    return true;
+}
+#endif
+
+/* The only tensors an adapter may change: every code path that reads them on
+ * CUDA goes through qwen4_gemv once an adapter is present. */
+static bool qlora_target(const char *name) {
+    static const char *kind[] = { "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp" };
+    char want[128];
+    for (uint32_t il = 0; il < 40u; il++)
+        for (uint32_t k = 0; k < 3u; k++) {
+            snprintf(want, sizeof(want), "blk.%u.%s.weight", il, kind[k]);
+            if (!strcmp(name, want)) return true;
+        }
+    return false;
+}
+
+/* The text of a string value, NUL-terminated; NULL = missing. */
+static char *qlora_text(const ds4_model *a, const char *key) {
+    ds4_str s;
+    if (!model_get_string(a, key, &s)) return NULL;
+    char *z = xmalloc((size_t)s.len + 1u);
+    memcpy(z, s.ptr, (size_t)s.len);
+    z[s.len] = 0;
+    return z;
+}
+
+/* A line of `text` that is exactly `line`? */
+static bool qlora_has_line(const char *text, const char *line) {
+    const size_t n = strlen(line);
+    for (const char *p = text; *p;) {
+        const char *q = strchr(p, '\n');
+        if (!q) q = p + strlen(p);
+        if ((size_t)(q - p) == n && !memcmp(p, line, n)) return true;
+        p = *q ? q + 1 : q;
+    }
+    return false;
+}
+
+#define QLORA_FAIL(...) do { fprintf(stderr, "ds4: LoRA %s refused: ", path); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); goto fail; } while (0)
+
+/* One adapter onto set.  *parents: "<content id> <scale f32 hex>\n" of what is
+ * attached so far; this adapter's line is appended. */
+static bool qlora_load_one(ds4_model *m, qlora_set *set, const char *arg, const char *base_sha,
+                           char *parents, size_t parents_cap, bool experiment) {
+    bool ok = false;
+    char path[4096], line[512], got[65];
+    float user = 1.0f, alpha = 0.0f;
+    char *str[5] = {0};
+    ds4_model a = { .fd = -1, .ngram_fd = -1 };
+    snprintf(path, sizeof(path), "%s", arg);
+    char *colon = strrchr(path, ':');
+    if (colon && colon[1]) {
+        char *end;
+        const float v = strtof(colon + 1, &end);
+        if (!*end) {
+            user = v;
+            *colon = 0;
+        }
+    }
+    if (!isfinite(user)) QLORA_FAIL("bad scale");
+    struct stat st;
+    a.fd = open(path, O_RDONLY);
+    if (a.fd < 0 || fstat(a.fd, &st) || st.st_size < 32) QLORA_FAIL("cannot open: %s", strerror(errno));
+    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, a.fd, 0);
+    if (map == MAP_FAILED) QLORA_FAIL("cannot map: %s", strerror(errno));
+    a.map = map;
+    a.size = a.file_size = (uint64_t)st.st_size;
+    model_parse_directory(&a);
+
+    static const char *key[5] = { "general.type", "adapter.type", "qwen_ios.lora.content_id",
+                                  "qwen_ios.lora.parents", "qwen_ios.lora.bases" };
+    for (int i = 0; i < 5; i++)
+        if (!(str[i] = qlora_text(&a, key[i]))) QLORA_FAIL("no %s", key[i]);
+    const ds4_kv *kv = model_find_kv(&a, "adapter.lora.alpha");
+    if (strcmp(str[0], "adapter") || strcmp(str[1], "lora") || !kv || kv->type != GGUF_VALUE_FLOAT32)
+        QLORA_FAIL("not a LoRA adapter");
+    memcpy(&alpha, a.map + kv->value_pos, 4);
+    if (!isfinite(alpha) || alpha <= 0.0f) QLORA_FAIL("bad alpha");
+
+    /* 1. the content is what its id says */
+    uint32_t bits;
+    memcpy(&bits, &alpha, 4);
+    qlora_sha s;
+    qlora_sha_init(&s);
+    snprintf(line, sizeof(line), "qwen_ios.lora.v1 %08x\n", bits);
+    qlora_sha_update(&s, line, strlen(line));
+    if (!a.n_tensors || a.n_tensors % 2u) QLORA_FAIL("tensors are not in A, B pairs");
+    for (uint64_t i = 0; i < a.n_tensors; i++) {
+        const ds4_tensor *t = &a.tensors[i];
+        if (t->type != DS4_TENSOR_F32 || t->ndim != 2 || t->name.len > 120) QLORA_FAIL("tensor %u is not a 2-D F32", (unsigned)i);
+        snprintf(line, sizeof(line), "%.*s %" PRIu64 " %" PRIu64 "\n", (int)t->name.len, t->name.ptr, t->dim[0], t->dim[1]);
+        qlora_sha_update(&s, line, strlen(line));
+        qlora_sha_update(&s, a.map + t->abs_offset, t->bytes);
+    }
+    qlora_sha_hex(&s, got);
+    if (strcmp(got, str[2])) QLORA_FAIL("content id differs from the content");
+
+    /* 2. this base, and what is attached below, are what it was made for */
+    snprintf(line, sizeof(line), "%s %" PRIu64 " ", base_sha, m->file_size);
+    qlora_sha_of(m->map, m->tensor_data_pos, got);
+    strcat(line, got);
+    if (!qlora_has_line(str[4], line)) QLORA_FAIL("base %.12s is not one it was validated on", base_sha);
+    if (strcmp(str[3], parents) || user != 1.0f) {
+        if (!experiment) QLORA_FAIL("%s; --lora-experiment allows it", user != 1.0f ? "scale is not 1" :
+                                    "the adapters attached below it are not its parents");
+        set->experiment = true;
+    }
+    char *before = qlora_text(&a, "qwen_ios.lora.before");
+    str[0] = (free(str[0]), before);
+    if (!before) QLORA_FAIL("no qwen_ios.lora.before");
+
+    /* 3. every pair fits its tensor, whose bytes are the expected ones */
+    for (uint64_t i = 0; i < a.n_tensors; i += 2) {
+        const ds4_tensor *ta = &a.tensors[i], *tb = ta + 1;
+        char name[128];
+        const uint32_t base_len = (uint32_t)ta->name.len > 7u ? (uint32_t)ta->name.len - 7u : 0u;
+        snprintf(name, sizeof(name), "%.*s", (int)base_len, ta->name.ptr);
+        if (!base_len || memcmp(ta->name.ptr + base_len, ".lora_a", 7) || tb->name.len != ta->name.len ||
+            memcmp(tb->name.ptr, name, base_len) || memcmp(tb->name.ptr + base_len, ".lora_b", 7))
+            QLORA_FAIL("tensors are not in A, B pairs");
+        const ds4_tensor *w = model_find_tensor(m, name);
+        if (!w || !qlora_target(name)) QLORA_FAIL("%s is not a tensor an adapter may change", name);
+        const uint64_t R = ta->dim[1];
+        if (ta->dim[0] != w->dim[0] || tb->dim[1] != w->dim[1] || tb->dim[0] != R || !R || R > 4096u)
+            QLORA_FAIL("%s: shape", name);
+        qlora_sha_of(m->map + w->abs_offset, w->bytes, got);
+        snprintf(line, sizeof(line), "%s %s", name, got);
+        if (!qlora_has_line(before, line)) QLORA_FAIL("%s: the base bytes are not the expected ones (already merged?)", name);
+
+        qlora_entry *e = &set->entry[w - m->tensors];
+        for (uint64_t j = 0; j < i; j += 2)
+            if (ds4_str_eq(a.tensors[j].name, ta->name)) QLORA_FAIL("%s appears twice", name);
+        const uint32_t r0 = e->rank, r1 = r0 + (uint32_t)R;
+        e->in = (uint32_t)w->dim[0];
+        e->out = (uint32_t)w->dim[1];
+        e->a = xrealloc(e->a, (size_t)r1 * e->in * sizeof(float));
+        memcpy(e->a + (size_t)r0 * e->in, a.map + ta->abs_offset, (size_t)ta->bytes);
+        float *b = xmalloc((size_t)r1 * e->out * sizeof(float));
+        const float *src = (const float *)(a.map + tb->abs_offset);
+        const float scale = user * alpha / (float)R;
+        for (uint32_t o = 0; o < e->out; o++) {
+            if (r0) memcpy(b + (size_t)o * r1, e->b + (size_t)o * r0, r0 * sizeof(float));
+            for (uint32_t r = 0; r < R; r++) b[(size_t)o * r1 + r0 + r] = scale * src[(size_t)o * R + r];
+        }
+        free(e->b);
+        e->b = b;
+        e->rank = r1;
+    }
+    memcpy(&bits, &user, 4);
+    const size_t used = strlen(parents);
+    if (snprintf(parents + used, parents_cap - used, "%s %08x\n", str[2], bits) >= (int)(parents_cap - used)) QLORA_FAIL("chain too long");
+    fprintf(stderr, "ds4: LoRA %s: %" PRIu64 " tensors, content %.12s, alpha %g, scale %g\n",
+            path, a.n_tensors / 2u, str[2], alpha, user);
+    ok = true;
+fail:
+    for (int i = 0; i < 5; i++) free(str[i]);
+    model_close(&a);
+    return ok;
+}
+#undef QLORA_FAIL
+
+static bool qlora_load(ds4_model *m, const ds4_qwen_ios_lora_options *o, const char *base_sha) {
+    qlora_set *set = m->lora = xcalloc(1, sizeof(*set));
+    set->n_tensors = m->n_tensors;
+    set->entry = xcalloc((size_t)m->n_tensors, sizeof(*set->entry));
+    char parents[DS4_QWEN_IOS_LORA_MAX * 80] = "", head[128], hex[65];
+    for (uint32_t i = 0; i < o->n_lora; i++)
+        if (!qlora_load_one(m, set, o->lora[i], base_sha, parents, sizeof(parents), o->lora_experiment)) return false;
+    /* the same digest as lora_chain.py */
+    qlora_sha s;
+    qlora_sha_init(&s);
+    snprintf(head, sizeof(head), "qwen_ios.lora_chain.v1\nbase %s\n", base_sha);
+    qlora_sha_update(&s, head, strlen(head));
+    qlora_sha_update(&s, parents, strlen(parents));
+    qlora_sha_hex(&s, hex);
+    fprintf(stderr, "ds4: LoRA chain %s%s\n", hex, set->experiment ? " EXPERIMENT (not for gates)" : "");
+    return ds4_model_sha256_parse(hex, set->digest);
+}
+
 /* After model_open, before the KV identity fold and any device registration. */
 static bool qlora_prepare_model(ds4_engine *e, const ds4_engine_options *opt) {
     const ds4_qwen_ios_lora_options *lo = &opt->qwen_ios_lora;
     const bool patch = lo->patch && lo->patch[0];
-    if (!patch && !lo->verify_sha256) return true;
+    if (!patch && !lo->n_lora && !lo->verify_sha256) return true;
     char hex[65], patch_sha[65];
     if (!e->model_sha256_set) {
-        fprintf(stderr, "ds4: --patch and --verify-model-sha256 need --model-sha256\n");
+        fprintf(stderr, "ds4: --patch, --lora and --verify-model-sha256 need --model-sha256\n");
         return false;
     }
     for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", e->model_sha256[i]);
@@ -260,18 +471,19 @@ static bool qlora_prepare_model(ds4_engine *e, const ds4_engine_options *opt) {
         fprintf(stderr, "ds4: model sha256 verified %s (%.1f s)\n", hex,
                 (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
     }
-    if (!patch) return true;
+    if (!patch && !lo->n_lora) return true;
     ds4_str arch;
     if (!model_get_string(&e->model, "general.architecture", &arch) || !ds4_streq(arch, "qwen4exp") ||
         e->backend == DS4_BACKEND_METAL) {
-        fprintf(stderr, "ds4: --patch supports Qwen on CUDA and the CPU reference only\n");
+        fprintf(stderr, "ds4: --patch and --lora support Qwen on CUDA and the CPU reference only\n");
         return false;
     }
     if (opt->ssd_streaming || opt->load_slice || opt->tp.role != DS4_TP_NONE ||
         opt->distributed.role != DS4_DISTRIBUTED_NONE) {
-        fprintf(stderr, "ds4: --patch needs the whole model in memory on one machine\n");
+        fprintf(stderr, "ds4: --patch and --lora need the whole model in memory on one machine\n");
         return false;
     }
+    if (!patch) return qlora_load(&e->model, lo, hex);
     /* Every other way to read weights goes around the mapping (file reads) or
      * could throw the overlaid pages away. */
     setenv("DS4_CUDA_NO_FD_CACHE", "1", 1);
@@ -288,19 +500,26 @@ static bool qlora_prepare_model(ds4_engine *e, const ds4_engine_options *opt) {
 #endif
     e->qwen_ios_patched = qlora_patch_apply(&e->model, lo->patch, hex, patch_sha) &&
                           ds4_model_sha256_parse(patch_sha, e->qwen_ios_patch_sha256);
-    return e->qwen_ios_patched;
+    return e->qwen_ios_patched && (!lo->n_lora || qlora_load(&e->model, lo, hex));
 }
 
-/* After the full-file sha256 fold: a KV checkpoint belongs to base + patch. */
+/* After the full-file sha256 fold: a KV checkpoint belongs to base + patch + adapters. */
 static void qlora_fold_identity(ds4_engine *e) {
-    if (!e->qwen_ios_patched) return;
-    model_fp_word(e->model_fp_lane, 0x70617463682d6964ull);   /* "patch-id" */
-    model_fp_update(e->model_fp_lane, e->qwen_ios_patch_sha256, 32);
+    const qlora_set *lora = e->model.lora;
+    if (e->qwen_ios_patched) {
+        model_fp_word(e->model_fp_lane, 0x70617463682d6964ull);   /* "patch-id" */
+        model_fp_update(e->model_fp_lane, e->qwen_ios_patch_sha256, 32);
+    }
+    if (lora) {
+        model_fp_word(e->model_fp_lane, lora->experiment ? 0x6c6f72612d657870ull : 0x6c6f72612d696421ull);
+        model_fp_update(e->model_fp_lane, lora->digest, 32);
+    }
+    if (!e->qwen_ios_patched && !lora) return;
     uint8_t fp[DS4_MODEL_FP_BYTES];
     ds4_engine_model_fingerprint(e, fp);
     char hex[2 * DS4_MODEL_FP_BYTES + 1];
     for (int i = 0; i < DS4_MODEL_FP_BYTES; i++) snprintf(hex + 2 * i, 3, "%02x", fp[i]);
-    ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity %s after patch\n", hex);
+    ds4_log(stderr, DS4_LOG_DEFAULT, "ds4: model identity %s after patch / LoRA\n", hex);
 }
 
 int ds4_qwen_ios_lora_arg(ds4_qwen_ios_lora_options *o, const char **model_sha256,
@@ -308,6 +527,18 @@ int ds4_qwen_ios_lora_arg(ds4_qwen_ios_lora_options *o, const char **model_sha25
     if (!strcmp(arg, "--verify-model-sha256")) {
         o->verify_sha256 = true;
         return 1;
+    }
+    if (!strcmp(arg, "--lora-experiment")) {
+        o->lora_experiment = true;
+        return 1;
+    }
+    if (!strcmp(arg, "--lora")) {
+        if (!value || o->n_lora == DS4_QWEN_IOS_LORA_MAX) {
+            fprintf(stderr, "ds4: --lora %s\n", value ? "given too many times" : "needs a value");
+            exit(2);
+        }
+        o->lora[o->n_lora++] = value;
+        return 2;
     }
     const char **dst = !strcmp(arg, "--patch") ? &o->patch :
                        !strcmp(arg, "--model-sha256") ? model_sha256 : NULL;

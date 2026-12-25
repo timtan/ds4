@@ -380,6 +380,8 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
     opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default when enabled: 4096");
 #if defined(DS4_QWEN_IOS_LORA)
     opt(fp, c, "--patch FILE", "Overlay a weight patch table on the loaded model; the file on disk is not changed. Needs --model-sha256.");
+    opt(fp, c, "--lora FILE[:SCALE]", "Attach a LoRA adapter to the shared experts; repeat for a chain, base first. Needs --model-sha256.");
+    opt(fp, c, "--lora-experiment", "Allow a scale other than 1, or an adapter without its parents. Results are marked and not for gates.");
     opt(fp, c, "--verify-model-sha256", "Hash the whole model file at load and refuse it if it is not --model-sha256.");
 #endif
     opt(fp, c, "--model-sha256 HEX", "Bind KV checkpoints to this full model-file sha256 (64 hex). Env: DS4_MODEL_IDENTITY_SHA256.");
