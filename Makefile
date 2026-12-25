@@ -1216,6 +1216,20 @@ else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
 endif
 
+tests/test_qwen4_load_types.o: tests/test_qwen4_load_types.c ds4.c ds4.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
+
+tests/test_qwen4_load_types: tests/test_qwen4_load_types.o $(filter-out ds4.o,$(CORE_OBJS))
+ifeq ($(UNAME_S),Darwin)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(METAL_LDLIBS)
+else
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
+
+.PHONY: test-qwen4-load-types
+test-qwen4-load-types: tests/test_qwen4_load_types
+	./tests/test_qwen4_load_types
+
 tests/test_qwen4_mtp_prefill.o: tests/test_qwen4_mtp_prefill.c ds4.c ds4.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
 
@@ -1700,7 +1714,7 @@ test-qwen4-rocm-production: ds4-kernel-qwen-production
 qwen4-rocm-qa-build:
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_test ds4_agent_test \
 		gguf-tools/quality-testing/score_official \
-		tests/test_qwen4_ngram_state tests/test_qwen4_prefill tests/test_qwen4_vision \
+		tests/test_qwen4_load_types tests/test_qwen4_ngram_state tests/test_qwen4_prefill tests/test_qwen4_vision \
 		tests/test_cuda_session_batch tests/test_cuda_mixed_batch \
 		tests/test_qwen4_rocm ds4-kernel-qwen-production \
 		CORE_OBJS="ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o ds4_engram.o $(ROCM_MMQ_OBJS)" \
