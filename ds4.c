@@ -61792,6 +61792,8 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
 }
 
 #if defined(DS4_QWEN_IOS_LORA)
+static bool qlora_upload(const ds4_model *m);
+
 /* Known-bad switch: DS4_TEST_QWEN4_LORA_ONLY=prefill|decode adds the adapter
  * on one side only (decode = at most three rows). */
 static bool qlora_test_skip(uint32_t n_tok) {
@@ -61808,8 +61810,8 @@ static bool qwen4_gemv(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor
                        const ds4_gpu_tensor *x, uint32_t n_tok) {
 #if defined(DS4_QWEN_IOS_LORA)
     const qlora_entry *e = qlora_find(m, w);
-    if (e && !qlora_test_skip(n_tok))
-        return e->gpu_a && qwen4_gemv_rows(out, m, w, x, n_tok, 0u) &&
+    if (e && !qlora_test_skip(n_tok))   /* the --first-token-test graphs skip the engine's upload */
+        return (e->gpu_a || qlora_upload(m)) && qwen4_gemv_rows(out, m, w, x, n_tok, 0u) &&
                ds4_gpu_qwen4_lora_add_tensor(out, x, e->gpu_a, e->gpu_b, n_tok, e->in, e->out, e->rank);
 #endif
     return qwen4_gemv_rows(out, m, w, x, n_tok, 0u);
@@ -73581,6 +73583,11 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             *tab = '\0';
             char *out_path = tab + 1;
             out_path[strcspn(out_path, "\r\n")] = '\0';
+#if defined(DS4_QWEN_IOS_LORA)
+            /* line n = test case n, for route files named with %d */
+            static int list_case;
+            qwen4_test_route_case_impl(list_case++);
+#endif
             qwen4_graph_reset(g);
             /* "<prompt ids>|<target ids>": prefill the prompt in chunks
              * (the production path), then teacher-force the targets one at a

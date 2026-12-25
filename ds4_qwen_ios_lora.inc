@@ -257,11 +257,11 @@ static void qlora_free(ds4_model *m) {
 }
 
 #ifndef DS4_NO_GPU
-static bool qlora_upload(ds4_model *m) {
+static bool qlora_upload(const ds4_model *m) {
     if (!m->lora) return true;
     for (uint64_t i = 0; i < m->lora->n_tensors; i++) {
         qlora_entry *e = &m->lora->entry[i];
-        if (!e->rank) continue;
+        if (!e->rank || e->gpu_a) continue;
         const uint64_t na = (uint64_t)e->rank * e->in * sizeof(float), nb = (uint64_t)e->rank * e->out * sizeof(float);
         e->gpu_a = ds4_gpu_tensor_alloc(na);
         e->gpu_b = ds4_gpu_tensor_alloc(nb);
