@@ -78,12 +78,82 @@ static void embedded_vision(const char *path) {
     model_close(&vision);
 }
 
+/* qwen_ios: IQ4_NL table (width 160 = 5 blocks) and IQ4_NL token_embd (2 rows of 64).
+ * Expected values are written out here, not taken from ds4.c. */
+static const int nl_grid[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+static uint16_t nl_scale(size_t row, size_t block) {
+    const uint16_t s[] = {0x3c00, 0xbc00, 0x0001, 0x0000, 0x2e66, 0x7bff, 0x1234};
+    return s[(row * 5 + block) % 7];
+}
+static float nl_scale_value(uint16_t h) {   /* 1, -1, 2^-24, 0, exact decimals of the rest */
+    const int e = (h >> 10) & 31, f = h & 1023;
+    const float v = e ? ldexpf((float)(1024 + f), e - 25) : ldexpf((float)f, -24);
+    return h & 0x8000 ? -v : v;
+}
+static unsigned nl_code(size_t row, size_t col) { return (unsigned)(row * 7 + col * 3 + col / 16) & 15; }
+static void nl_rows(FILE *f, size_t rows, size_t width) {
+    for (size_t r = 0; r < rows; r++) for (size_t b = 0; b < width / 32; b++) {
+        const uint16_t h = nl_scale(r, b);
+        fputc(h & 255, f); fputc(h >> 8, f);
+        for (size_t j = 0; j < 16; j++)
+            fputc((int)(nl_code(r, b*32+j) | nl_code(r, b*32+16+j) << 4), f);
+    }
+}
+static void nl_check(const float *got, size_t row, size_t width) {
+    for (size_t c = 0; c < width; c++) {
+        const float want = nl_scale_value(nl_scale(row, c / 32)) * (float)nl_grid[nl_code(row, c)];
+        assert(got[c] == want);
+    }
+}
+static void iq4nl_table(const char *path) {
+    enum { ROWS = 1000, W = 160, EW = 64 };
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite("GGUF", 4, 1, f) == 1);
+    u32(f, 3); u64(f, 2); u64(f, 1);
+    str(f, "general.architecture"); u32(f, 8); str(f, "qwen4exp");
+    str(f, "token_embd.weight"); u32(f, 2); u64(f, EW); u64(f, 2); u32(f, 20); u64(f, 0);
+    str(f, "per_layer_token_embd.weight"); u32(f, 2); u64(f, W); u64(f, ROWS); u32(f, 20);
+    const uint64_t start = ((uint64_t)ftell(f) + 8 + 31) / 32 * 32;
+    u64(f, 65536 - start);
+    assert(!fseek(f, (long)start, SEEK_SET));
+    nl_rows(f, 2, EW);
+    assert(!fseek(f, 65536, SEEK_SET));
+    nl_rows(f, ROWS, W);
+    assert(!fclose(f));
+
+    ds4_model m;
+    model_open(&m, path, false, false);
+    assert(m.ngram_tensor && m.ngram_tensor->type == 20 && m.ngram_tensor->bytes == ROWS * 90);
+    const ds4_tensor *te = model_find_tensor(&m, "token_embd.weight");
+    assert(te && te->bytes == 2 * 36);
+    float out[W];
+    for (uint64_t r = 0; r < 2; r++) { qwen4_ref_row(&m, te, r, out); nl_check(out, r, EW); }
+    for (int ram = 0; ram < 2; ram++) {
+        if (ram) assert(model_preload_ngrams(&m));
+        for (uint32_t r = 0; r < ROWS; r++) { assert(qwen4_ngram_row(&m, r, out)); nl_check(out, r, W); }
+    }
+    free(m.ngram_memory);
+    m.ngram_memory = NULL;
+    int fd = open(path, O_WRONLY);
+    const uint8_t inf[2] = {0x00, 0x7c};
+    assert(fd >= 0 && pwrite(fd, inf, 2, 65536 + 90 + 36) == 2);
+    close(fd);
+    errno = 0;
+    assert(qwen4_ngram_row(&m, 0, out) && !qwen4_ngram_row(&m, 1, out) && errno == EDOM);
+    model_close(&m);
+    /* 32-value blocks: a row that is not whole blocks is refused. */
+    assert(qwen4_ngram_type_ok(20, 128) && !qwen4_ngram_type_ok(20, 144) && !qwen4_ngram_type_ok(20, 0));
+    puts("Qwen IQ4_NL n-grams and token_embd rows: exact, disk and RAM, bad scale refused OK");
+    fflush(stdout);   /* main() forks later */
+}
+
 int main(void) {
     char path[] = "/tmp/ds4-qwen-ngrams-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
     close(fd);
     embedded_vision(path);
+    iq4nl_table(path);
     fixture(path, false, 30, 1000);
     ds4_model m, vision;
     model_open(&m, path, false, false);
