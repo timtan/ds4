@@ -61074,8 +61074,13 @@ static bool qwen4_hc_up_fused_type(uint32_t type) {
     return qwen4_hc_up_legacy_type(type) || (type == DS4_TENSOR_Q4_K && !force_dense);
 }
 
-/* kernel_qwen4_hc_norm* reads the inject rows: F16/F32/Q8_0/BF16 forms only */
+/* kernel_qwen4_hc_norm* reads the inject rows: F16/F32/Q8_0/BF16 forms only.
+ * qwen_ios: CUDA also reads Q4_K (MTP layer of the Unsloth UD files); Metal and
+ * ROCm have no Q4_K form and refuse it at load. */
 static bool qwen4_hc_inject_type_ok(uint32_t type) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (type == DS4_TENSOR_Q4_K) return true;
+#endif
     return type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 || type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0;
 }
 
@@ -61133,11 +61138,12 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph needs dense-type hc up weights (BF16/F16/F32/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K) (layer %u)\n", il);
             return false;
         }
-        /* (the Unsloth UD files keep their inject rows Q8_0) */
+        /* (the Unsloth UD files keep their inject rows Q8_0, but Q4_K in the MTP layer) */
         const ds4_tensor *inj[2] = { l->hc_attn_inject, l->hc_ffn_inject };
         for (int i = 0; i < 2; i++) {
             if (!qwen4_hc_inject_type_ok(inj[i]->type)) {
-                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0 hc inject weights (layer %u)\n", il);
+                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0 (CUDA: or Q4_K) hc inject weights, got %s (layer %u)\n",
+                        tensor_type_name(inj[i]->type), il);
                 return false;
             }
         }

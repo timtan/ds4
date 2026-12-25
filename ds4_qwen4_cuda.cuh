@@ -2365,13 +2365,17 @@ extern "C" int ds4_gpu_qwen4_hc_norm_tensor(ds4_gpu_tensor *xn, ds4_gpu_tensor *
         (ni && !tensor(inj, (uint64_t)T * hc * 8 * ni * 4))) return 0;
     const char *gamma = weight(map, size, go, (uint64_t)E * hc * 4);
     const char *wi = ni ? weight(map, size, io, row_bytes(type, (uint64_t)E * hc) * ni) : gamma;
-    if (!gamma || !wi || (type != 0 && type != 1 && type != 8 && type != 30)) return 0;
+    /* qwen_ios: q4_K inject rows (MTP layer of the Unsloth UD files), whole
+     * 256-value blocks per row, read through value<12> / scalar */
+    if (!gamma || !wi || (type != 0 && type != 1 && type != 8 && type != 30 &&
+                          !(type == 12 && (uint64_t)E * hc % 256 == 0))) return 0;
     if (T > 8) {
 #define QWEN_HC_NORM(TYPE) hc_norm_prefill<TYPE><<<dim3(hc,T),256,0,cuda_decode_stream()>>>((float *)xn->ptr, \
         ni ? (float *)inj->ptr : NULL,(const float *)R->ptr,(const float *)gamma,wi,E,hc,ni,eps)
         if (type == 0) { QWEN_HC_NORM(0); }
         else if (type == 1) { QWEN_HC_NORM(1); }
         else if (type == 30) { QWEN_HC_NORM(30); }
+        else if (type == 12) { QWEN_HC_NORM(12); }
         else { QWEN_HC_NORM(8); }
 #undef QWEN_HC_NORM
         return launched();
