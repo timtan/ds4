@@ -141,6 +141,20 @@ typedef struct {
     int debug_hash;             /* cross-check hidden state every N tokens */
 } ds4_tp_options;
 
+/* qwen_ios: weight patches / LoRA adapters over the model file.  Linux only;
+ * elsewhere the options do not exist, so the flags are unknown options. */
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#define DS4_QWEN_IOS_LORA 1
+typedef struct {
+    const char *patch;       /* patch table: overlaid on the mapping at load */
+    bool verify_sha256;      /* hash the whole file and compare with model_sha256 */
+} ds4_qwen_ios_lora_options;
+/* One command-line argument: 0 = not ours, else how many argv entries it used.
+ * Exits with 2 on a missing or repeated value. */
+int ds4_qwen_ios_lora_arg(ds4_qwen_ios_lora_options *o, const char **model_sha256,
+                          const char *arg, const char *value);
+#endif
+
 typedef struct {
     const char *model_path;
     const char *mtp_path;
@@ -212,6 +226,9 @@ typedef struct {
      * environment variable (unset or empty = sampled identity only); a non-NULL
      * value (even empty) must be 64 hex digits or the open fails. */
     const char *model_sha256;
+#if defined(DS4_QWEN_IOS_LORA)
+    ds4_qwen_ios_lora_options qwen_ios_lora;
+#endif
 } ds4_engine_options;
 
 typedef struct {

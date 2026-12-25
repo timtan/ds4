@@ -378,6 +378,10 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
     title(fp, c, "Disk KV Cache");
     opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR.");
     opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default when enabled: 4096");
+#if defined(DS4_QWEN_IOS_LORA)
+    opt(fp, c, "--patch FILE", "Overlay a weight patch table on the loaded model; the file on disk is not changed. Needs --model-sha256.");
+    opt(fp, c, "--verify-model-sha256", "Hash the whole model file at load and refuse it if it is not --model-sha256.");
+#endif
     opt(fp, c, "--model-sha256 HEX", "Bind KV checkpoints to this full model-file sha256 (64 hex). Env: DS4_MODEL_IDENTITY_SHA256.");
     opt(fp, c, "--kv-cache-min-tokens N", "Do not save/load checkpoints shorter than N. Default: 512");
     opt(fp, c, "--kv-cache-cold-max-tokens N", "Save cold first prompts up to N tokens. 0 disables. Default: 30000");

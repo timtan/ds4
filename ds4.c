@@ -2844,6 +2844,9 @@ static uint8_t *g_model_va;
 static uint64_t g_model_va_size;
 static bool g_model_va_in_use;
 static _Thread_local bool g_model_open_main;   /* set around the engine's main model_open (this thread only) */
+#if defined(DS4_QWEN_IOS_LORA)
+static bool g_qlora_private_map;   /* a patched mapping must never be the shared one */
+#endif
 
 static uint64_t model_va_reserve_bytes(void) {
     const char *v = getenv("DS4_MODEL_VA_RESERVE_MB");
@@ -3389,7 +3392,11 @@ static bool model_open(ds4_model *m, const char *path, bool metal_mapping,
      * normal user-space failure. Keeping CPU inference off the shared mapping
      * avoids that VM accounting path while preserving normal file-backed reads.
      */
+#if defined(DS4_QWEN_IOS_LORA)
+    const int mmap_flags = metal_mapping && !g_qlora_private_map ? MAP_SHARED : MAP_PRIVATE;
+#else
     const int mmap_flags = metal_mapping ? MAP_SHARED : MAP_PRIVATE;
+#endif
     void *map = main_model ? model_map_reserved(fd, (uint64_t)st.st_size, mmap_flags, path) : NULL;
     const bool reserved = map != NULL;
     if (!map) map = mmap(NULL, (size_t)st.st_size, PROT_READ, mmap_flags, fd, 0);
@@ -45264,6 +45271,10 @@ struct ds4_engine {
     uint8_t model_sha256[32];    /* qwen_ios: full-file sha256 override */
     bool model_sha256_set;
     const char *model_sha256_src;   /* "flag" / "env" */
+#if defined(DS4_QWEN_IOS_LORA)
+    bool qwen_ios_patched;
+    uint8_t qwen_ios_patch_sha256[32];
+#endif
     uint64_t ds41_session_bytes;
     uint64_t qwen4_session_bytes;
     ds4_model model;
@@ -76705,6 +76716,10 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
     return ds4_engine_open_internal(out, opt, gpu_cfg);
 }
 
+#if defined(DS4_QWEN_IOS_LORA)
+#include "ds4_qwen_ios_lora.inc"
+#endif
+
 static int ds4_engine_open_internal(ds4_engine **out,
                                      const ds4_engine_options *opt,
                                      const ds4_gpu_config *gpu_cfg) {
@@ -76850,6 +76865,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
     g_model_open_main = true;
+#if defined(DS4_QWEN_IOS_LORA)
+    g_qlora_private_map = opt->qwen_ios_lora.patch != NULL;
+#endif
     const bool model_ok = model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
     g_model_open_main = false;
     if (!model_ok) {   /* qwen_ios: an in-process server returns, the app reverts */
@@ -76857,8 +76875,19 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
+#if defined(DS4_QWEN_IOS_LORA)
+    g_qlora_private_map = false;
+    if (!qlora_prepare_model(e, opt)) {
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
+#endif
     engine_model_fp_fold(e, &e->model, "model");
     engine_model_fp_fold_sha256(e);
+#if defined(DS4_QWEN_IOS_LORA)
+    qlora_fold_identity(e);
+#endif
     if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
                         "The split model reads n-grams from disk by default.\n");

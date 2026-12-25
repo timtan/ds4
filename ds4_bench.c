@@ -74,6 +74,10 @@ typedef struct {
     bool dspark;
     bool dspark_confidence_threshold_set;
     float dspark_confidence_threshold;
+#if defined(DS4_QWEN_IOS_LORA)
+    ds4_qwen_ios_lora_options qwen_ios_lora;
+    const char *model_sha256;
+#endif
 } bench_config;
 
 static double bench_now_sec(void) {
@@ -378,6 +382,10 @@ static bench_config parse_options(int argc, char **argv) {
             c.show_output = true;
         } else if (!strcmp(arg, "--teacher-forced-decode")) {
             c.teacher_forced_decode = true;
+#if defined(DS4_QWEN_IOS_LORA)
+        } else if (ds4_qwen_ios_lora_arg(&c.qwen_ios_lora, &c.model_sha256, arg, i + 1 < argc ? argv[i + 1] : NULL)) {
+            if (strcmp(arg, "--verify-model-sha256")) i++;
+#endif
         } else {
             fprintf(stderr, "ds4-bench: unknown option: %s\n", arg);
             usage(stderr, NULL);
@@ -674,6 +682,10 @@ int main(int argc, char **argv) {
         .expert_profile_path = cfg.expert_profile_path,
         .distributed = cfg.dist,
         .tp = cfg.tp,
+#if defined(DS4_QWEN_IOS_LORA)
+        .qwen_ios_lora = cfg.qwen_ios_lora,
+        .model_sha256 = cfg.model_sha256,
+#endif
     };
     char dist_err[256];
     if (ds4_dist_prepare_engine_options(&cfg.dist, &opt, dist_err, sizeof(dist_err)) != 0) {

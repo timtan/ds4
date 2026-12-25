@@ -2553,6 +2553,10 @@ static cli_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--server")) {
             fprintf(stderr, "ds4: use ds4-server for the HTTP server\n");
             exit(2);
+#if defined(DS4_QWEN_IOS_LORA)
+        } else if (ds4_qwen_ios_lora_arg(&c.engine.qwen_ios_lora, &c.engine.model_sha256, arg, i + 1 < argc ? argv[i + 1] : NULL)) {
+            if (strcmp(arg, "--verify-model-sha256")) i++;
+#endif
         } else {
             fprintf(stderr, "ds4: unknown option: %s\n", arg);
             usage(stderr, NULL);

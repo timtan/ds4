@@ -17584,6 +17584,10 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.backend = parse_backend_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cpu")) {
             c.engine.backend = DS4_BACKEND_CPU;
+#if defined(DS4_QWEN_IOS_LORA)
+        } else if (ds4_qwen_ios_lora_arg(&c.engine.qwen_ios_lora, &c.engine.model_sha256, arg, i + 1 < argc ? argv[i + 1] : NULL)) {
+            if (strcmp(arg, "--verify-model-sha256")) i++;
+#endif
         } else {
             server_log(DS4_LOG_DEFAULT, "ds4-server: unknown option: %s", arg);
             usage(stderr, NULL);
