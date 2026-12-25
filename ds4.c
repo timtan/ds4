@@ -2524,7 +2524,7 @@ static const gguf_type_info gguf_types[] = {
     [17] = {"iq2_xs", 256,  74},
     [18] = {"iq3_xxs",256,  98},
     [19] = {"iq1_s",  256, 110},
-    [20] = {"iq4_nl", 256,  50},
+    [20] = {"iq4_nl",  32,  18},   /* qwen_ios: Qwen4 n-gram table and token_embd only */
     [21] = {"iq3_s",  256, 110},
     [22] = {"iq2_s",  256,  82},
     [23] = {"iq4_xs", 256, 136},
@@ -2556,6 +2556,7 @@ enum {
     DS4_TENSOR_Q8_K     = 15,
     DS4_TENSOR_IQ2_XXS  = 16,
     DS4_TENSOR_IQ2_XS   = 17,
+    DS4_TENSOR_IQ4_NL   = 20,   /* qwen_ios: Qwen4 n-gram table and token_embd only (rows decoded on the host) */
     DS4_TENSOR_IQ3_S    = 21,
     DS4_TENSOR_IQ2_S    = 22,
     DS4_TENSOR_IQ3_XXS  = 18,   /* qwen_ios patch: Qwen4 routed experts only */
@@ -3135,6 +3136,7 @@ static void ng_load_index(ds4_model *m) {
 static bool qwen4_ngram_type_ok(uint32_t type, uint64_t width) {
     if (ng_quota(type) || type == DS4_TENSOR_NG_SYM) return width == 128;
     if (type == DS4_TENSOR_BF16) return true;
+    if (type == DS4_TENSOR_IQ4_NL) return width && width % 32u == 0;
     return type == DS4_TENSOR_Q2_0 && width && width % 64u == 0;
 }
 
@@ -3152,7 +3154,7 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
         if (ds4_streq(t->name, "per_layer_token_embd.weight")) {
             if (table || t->ndim != 2 || !qwen4_ngram_type_ok(t->type, t->dim[0]) ||
                 !t->dim[0] || t->dim[0] > 160 || !t->dim[1] || t->dim[1] > UINT32_MAX)
-                ds4_die("Qwen requires BF16 or Q2_0 or ngplus n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
+                ds4_die("Qwen requires BF16 or Q2_0 or IQ4_NL or ngplus n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
             table = t;
         } else {
             if (!t->bytes) ds4_die("unsupported Qwen resident tensor type");
@@ -3244,7 +3246,7 @@ static bool model_open_qwen_vision(ds4_model *vision, const ds4_model *m) {
 }
 
 /* The BF16 distribution puts the network in two shards and the n-gram table
- * in a third (BF16, or Q2_0 for qwen_ios). Map both network files into one
+ * in a third (BF16, or Q2_0 / IQ4_NL for qwen_ios). Map both network files into one
  * reserved address range, so all existing GPU kernels can keep using offsets
  * from a single base address. */
 static uint16_t gguf_split_field(const ds4_model *m, const char *key) {
@@ -6221,14 +6223,19 @@ static void weights_validate_qwen4_layout(
 
     if (require_token_embd && !w->token_embd) ds4_die("required token embedding tensor is missing");
     if (w->token_embd) {
-        tensor_expect_qwen4_dense_layout(w->token_embd, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+        /* qwen_ios: every backend decodes embedding rows on the host (qwen4_ref_row),
+         * so IQ4_NL (Unsloth UD files) needs no GPU kernel.  Not a dense type elsewhere. */
+        if (w->token_embd->type == DS4_TENSOR_IQ4_NL)
+            tensor_expect_layout(w->token_embd, DS4_TENSOR_IQ4_NL, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+        else
+            tensor_expect_qwen4_dense_layout(w->token_embd, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
     }
     if (require_token_embd && !w->ple_embd)
         ds4_die("Qwen GGUF lacks its n-grams; repack with gguf-tools/qwen4_native_ngrams.py");
     if (w->ple_embd) {
         const uint32_t t = w->ple_embd->type;
         if (!qwen4_ngram_type_ok(t, w->ple_embd->dim[0])) {
-            fprintf(stderr, "ds4: n-gram embeddings must use BF16 or Q2_0 or ngplus (Q2_0 width divisible by 64, ngplus width 128), "
+            fprintf(stderr, "ds4: n-gram embeddings must use BF16 or Q2_0 or IQ4_NL or ngplus (Q2_0 width divisible by 64, IQ4_NL by 32, ngplus 128), "
                     "got type %u width %" PRIu64 "\n", t, w->ple_embd->dim[0]);
             exit(1);
         }
@@ -60484,6 +60491,36 @@ static int generate_glm_metal_argmax(
 static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row, float *out);
 static void qwen4_ple_step(int token, int *prev, uint32_t *rows);
 
+/* qwen_ios: n values of llama.cpp IQ4_NL (dequantize_row_iq4_nl): blocks of 32 =
+ * fp16 scale + 16 bytes, low nibbles first, each nibble an index into the
+ * non-linear table.  False on an inf / NaN scale (exponent bits, -ffast-math).
+ * QWEN_KNOWN_BAD_IQ4NL (compile time only, never in a product build):
+ * 1 = scale one fp16 ulp off, 2 = the block's nibble halves swapped. */
+static const int8_t qwen4_iq4nl_values[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+static bool qwen4_iq4nl_row(const uint8_t *p, uint64_t n, float *out) {
+    for (uint64_t b = 0; b < n / 32u; b++, p += 18u, out += 32) {
+        uint16_t h = (uint16_t)(p[0] | (p[1] << 8));
+        if ((h & 0x7c00u) == 0x7c00u) return false;
+#if defined(QWEN_KNOWN_BAD_IQ4NL) && QWEN_KNOWN_BAD_IQ4NL == 1
+        h ^= 1u;
+#endif
+        const float d = f16_to_f32(h);
+#if defined(QWEN_KNOWN_BAD_IQ4NL) && QWEN_KNOWN_BAD_IQ4NL == 2
+        const int lo = 16, hi = 0;
+#else
+        const int lo = 0, hi = 16;
+#endif
+        for (int j = 0; j < 16; j++) {
+            out[lo + j] = d * (float)qwen4_iq4nl_values[p[2 + j] & 15];
+            out[hi + j] = d * (float)qwen4_iq4nl_values[p[2 + j] >> 4];
+        }
+    }
+    return true;
+}
+
 static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     const ds4_tensor *t = m->ngram_tensor;
     if (!t || m->ngram_fd < 0 || !out || row >= t->dim[1] ||
@@ -60495,7 +60532,8 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     const unsigned quota = ng_quota(t->type);
     const bool sym = t->type == DS4_TENSOR_NG_SYM || t->type == DS4_TENSOR_NG_SYMMIX;
     const bool q2 = t->type == DS4_TENSOR_Q2_0 || t->type == DS4_TENSOR_NG_MIX;
-    uint32_t bytes = q2 ? (uint32_t)(t->dim[0] / 64u) * 18u : sym ? 40u : (uint32_t)t->dim[0] * 2u;
+    const bool iq4nl = t->type == DS4_TENSOR_IQ4_NL;
+    uint32_t bytes = iq4nl ? (uint32_t)(t->dim[0] / 32u) * 18u : q2 ? (uint32_t)(t->dim[0] / 64u) * 18u : sym ? 40u : (uint32_t)t->dim[0] * 2u;
     uint64_t row_offset = (uint64_t)row * bytes;
     bool hot = false;
     if (quota) {
@@ -60525,6 +60563,10 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
             if (n <= 0) { if (!n) errno = EIO; return false; }
             done += (uint32_t)n;
         }
+    }
+    if (iq4nl) {
+        if (!qwen4_iq4nl_row(raw, t->dim[0], out)) { errno = EDOM; return false; }
+        return true;
     }
     if (hot || sym) {
         for (int b = 0; b < 4; ++b) {
@@ -61032,8 +61074,13 @@ static bool qwen4_hc_up_fused_type(uint32_t type) {
     return qwen4_hc_up_legacy_type(type) || (type == DS4_TENSOR_Q4_K && !force_dense);
 }
 
-/* kernel_qwen4_hc_norm* reads the inject rows: F16/F32/Q8_0/BF16 forms only */
+/* kernel_qwen4_hc_norm* reads the inject rows: F16/F32/Q8_0/BF16 forms only.
+ * qwen_ios: CUDA also reads Q4_K (MTP layer of the Unsloth UD files); Metal and
+ * ROCm have no Q4_K form and refuse it at load. */
 static bool qwen4_hc_inject_type_ok(uint32_t type) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (type == DS4_TENSOR_Q4_K) return true;
+#endif
     return type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 || type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0;
 }
 
@@ -61065,13 +61112,15 @@ static bool qwen4_graph_expert_ok(const ds4_tensor *t) {
 
 /* The Metal graph runs a subset of what the loader accepts. */
 static bool qwen4_graph_weights_supported(const ds4_weights *w) {
-    if (!qwen4_graph_dense_ok(w->token_embd) || !qwen4_graph_dense_ok(w->output) ||
+    const bool embd_ok = qwen4_graph_dense_ok(w->token_embd) ||
+        (w->token_embd && w->token_embd->type == DS4_TENSOR_IQ4_NL);   /* host-decoded rows */
+    if (!embd_ok || !qwen4_graph_dense_ok(w->output) ||
         !qwen4_graph_dense_ok(w->output_hc_down) || !qwen4_graph_dense_ok(w->output_hc_up)) {
         fprintf(stderr, "ds4: Qwen3.8 GPU graph needs Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/F16/BF16/F32 dense weights\n");
         return false;
     }
     if (!w->ple_embd || !qwen4_ngram_type_ok(w->ple_embd->type, w->ple_embd->dim[0])) {
-        fprintf(stderr, "ds4: Qwen3.8 requires BF16 or Q2_0 or ngplus n-grams in the model GGUF\n");
+        fprintf(stderr, "ds4: Qwen3.8 requires BF16 or Q2_0 or IQ4_NL or ngplus n-grams in the model GGUF\n");
         return false;
     }
     if (DS4_N_NEXTN_PREDICT != 0) {
@@ -61089,11 +61138,12 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
             fprintf(stderr, "ds4: Qwen3.8 GPU graph needs dense-type hc up weights (BF16/F16/F32/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K) (layer %u)\n", il);
             return false;
         }
-        /* (the Unsloth UD files keep their inject rows Q8_0) */
+        /* (the Unsloth UD files keep their inject rows Q8_0, but Q4_K in the MTP layer) */
         const ds4_tensor *inj[2] = { l->hc_attn_inject, l->hc_ffn_inject };
         for (int i = 0; i < 2; i++) {
             if (!qwen4_hc_inject_type_ok(inj[i]->type)) {
-                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0 hc inject weights (layer %u)\n", il);
+                fprintf(stderr, "ds4: Qwen3.8 GPU graph needs BF16/F16/F32/Q8_0 (CUDA: or Q4_K) hc inject weights, got %s (layer %u)\n",
+                        tensor_type_name(inj[i]->type), il);
                 return false;
             }
         }
@@ -72477,6 +72527,10 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
         }
         break;
     }
+    case DS4_TENSOR_IQ4_NL:   /* qwen_ios: token_embd of the Unsloth UD files */
+        if (!qwen4_iq4nl_row((const uint8_t *)tensor_data(m, t) + row * (n / 32u) * 18u, n, out))
+            ds4_die("Qwen IQ4_NL row has a non-finite scale");
+        break;
     case DS4_TENSOR_Q4_1: {
         const uint64_t blocks = n / 32u;
         const uint8_t *p = (const uint8_t *)tensor_data(m, t) + row * blocks * 20u;

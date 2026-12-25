@@ -171,7 +171,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     }
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
-    opt(fp, c, "--ngrams-in-ram", "Preload the Qwen n-gram table (BF16 or Q2_0) into host RAM. The default reads selected rows from disk.");
+    opt(fp, c, "--ngrams-in-ram", "Preload the Qwen n-gram table (BF16, Q2_0, IQ4_NL or ngplus) into host RAM. The default reads selected rows from disk.");
     opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm: opt in to SSD-backed model streaming instead of full residency.");
     opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers. Either may be reduced to fit the model, graph, context, and backend working set.");

@@ -3233,7 +3233,51 @@ static void test_hc_norm_reuse_case(arena_t *a, uint32_t type, uint32_t E,
     free(R);
 }
 
+#ifndef __APPLE__
+/* qwen_ios: Q4_K inject rows (MTP layer of the Unsloth UD files), CUDA decode
+ * (T <= 8) and prefill (T > 8) kernels against the f64 shadow of the dequantized
+ * weights.  The same check against the next row's weights must fail. */
+static void test_hc_norm_q4k(arena_t *a, uint32_t T) {
+    enum { E = 2048, HC = 4, CH = DS4_QWEN4_HC_CHUNKS, DIM = E * HC };
+    const double eps = 1e-6;
+    double *gamma, *w;
+    const uint64_t go = arena_f32(a, DIM, &gamma, 0.5f, 1.5f), io = arena_q4_K(a, HC, DIM, &w, 0.05f);
+    float *R = malloc((size_t)T * DIM * sizeof(float));
+    require_ok(R != NULL, "Q4_K inject input");
+    for (uint64_t i = 0; i < (uint64_t)T * DIM; i++) R[i] = frand() * 2.0f - 1.0f;
+    ds4_gpu_tensor *gR = upload(R, (uint64_t)T * DIM), *gxn = upload(NULL, (uint64_t)T * DIM);
+    ds4_gpu_tensor *gi = upload(NULL, (uint64_t)T * HC * CH * HC);
+    require_ok(ds4_gpu_qwen4_hc_norm_tensor(gxn, gi, gR, a->base, a->size, go, io, 12u, T, E, HC, HC, (float)eps),
+               "Q4_K inject hc norm");
+    float *got = download(gi, (uint64_t)T * HC * CH * HC);
+    double worst[2] = {0, 0}, big = 0;
+    for (uint32_t t = 0; t < T; t++) for (uint32_t s = 0; s < HC; s++) {
+        const float *r = R + ((uint64_t)t * HC + s) * E;
+        double ss = 0;
+        for (uint32_t i = 0; i < E; i++) ss += (double)r[i] * r[i];
+        const double inv = 1.0 / sqrt(ss / E + eps);
+        for (uint32_t c = 0; c < CH; c++) for (uint32_t j = 0; j < HC; j++) {
+            double ref[2] = {0, 0};
+            for (uint32_t i = c * (E / CH); i < (c + 1) * (E / CH); i++) for (int bad = 0; bad < 2; bad++)
+                ref[bad] += w[(uint64_t)((j + bad) % HC) * DIM + s * E + i] * r[i] * inv * gamma[s * E + i];
+            const double v = got[((uint64_t)t * HC * CH + s * CH + c) * HC + j];
+            if (fabs(ref[0]) > big) big = fabs(ref[0]);
+            for (int bad = 0; bad < 2; bad++) if (!(fabs(v - ref[bad]) <= worst[bad])) worst[bad] = fabs(v - ref[bad]);
+        }
+    }
+    printf("  HC norm Q4_K inject T=%u: worst rel %.2e, wrong row %.2e\n", T, worst[0] / big, worst[1] / big);
+    require_ok(big > 0 && worst[0] / big <= 2e-5, "Q4_K inject partials");
+    require_ok(worst[1] / big > 1e-2, "Q4_K inject wrong-row control");
+    free(got); free(R); free(gamma); free(w);
+    ds4_gpu_tensor_free(gi); ds4_gpu_tensor_free(gxn); ds4_gpu_tensor_free(gR);
+}
+#endif
+
 static void test_hc_norm_reuse(arena_t *a) {
+#ifndef __APPLE__
+    const uint32_t q4k_tokens[] = {1, 2, 8, 9, 129};
+    for (size_t i = 0; i < sizeof(q4k_tokens)/sizeof(q4k_tokens[0]); i++) test_hc_norm_q4k(a, q4k_tokens[i]);
+#endif
     const char *value = getenv("DS4_QWEN4_HC_NORM_REUSE");
     char *saved = value ? strdup(value) : NULL;
     require_ok(!value || saved != NULL, "save HC norm reuse environment");
