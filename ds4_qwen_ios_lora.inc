@@ -148,7 +148,9 @@ static bool qlora_file_sha(int fd, uint64_t size, char out[65]) {
  *   header <sha256> <length>    blob <sha256> <size> <file name beside the table>
  *   tensor <name> <ggml type> <offset> <length> <before sha256> <after sha256>
  *   end <number of tensors>
- * patch_sha receives the sha256 of the patch bytes (verified here). */
+ * patch_sha receives a sha256 over what was written where (every tensor's
+ * name, type, offset, length and verified new sha).  The "after" file sha is
+ * only what the table says; gate P compares against the real patched file. */
 static bool qlora_patch_apply(ds4_model *m, const char *path, const char *base_sha, char patch_sha[65]) {
     typedef struct { char name[128], before[65], after[65]; uint32_t type; uint64_t off, len; } rec;
     bool ok = false;
@@ -224,8 +226,14 @@ static bool qlora_patch_apply(ds4_model *m, const char *path, const char *base_s
         if (mprotect((void *)(m->map + p0), (size_t)(p1 - p0), PROT_READ)) QLORA_FAIL("mprotect: %s", strerror(errno));
         pos += r[i].len;
     }
-    memcpy(patch_sha, bsha, 65);
-    fprintf(stderr, "ds4: patch %s: %u tensors, %.1f MiB over base %.12s, equals file %.12s\n",
+    qlora_sha id;
+    qlora_sha_init(&id);
+    for (uint32_t i = 0; i < n; i++) {
+        snprintf(line, sizeof(line), "%s %u %" PRIu64 " %" PRIu64 " %s\n", r[i].name, r[i].type, r[i].off, r[i].len, r[i].after);
+        qlora_sha_update(&id, line, strlen(line));
+    }
+    qlora_sha_hex(&id, patch_sha);
+    fprintf(stderr, "ds4: patch %s: %u tensors, %.1f MiB over base %.12s; the table says this equals file %.12s\n",
             path, n, (double)blen / 1048576.0, base, after);
     ok = true;
 fail:
@@ -236,6 +244,16 @@ fail:
     return ok;
 }
 #undef QLORA_FAIL
+
+/* ds4 is built with -ffast-math, where the compiler may drop isfinite(). */
+static bool qlora_finite(const float *v, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t b;
+        memcpy(&b, v + i, 4);
+        if ((b & 0x7f800000u) == 0x7f800000u) return false;
+    }
+    return true;
+}
 
 /* ---- LoRA adapters ----
  * File: llama.cpp's GGUF adapter layout plus qwen_ios.lora.* strings, written
@@ -328,7 +346,7 @@ static bool qlora_load_one(ds4_model *m, qlora_set *set, const char *arg, const 
             *colon = 0;
         }
     }
-    if (!isfinite(user)) QLORA_FAIL("bad scale");
+    if (!qlora_finite(&user, 1)) QLORA_FAIL("bad scale");
     struct stat st;
     a.fd = open(path, O_RDONLY);
     if (a.fd < 0 || fstat(a.fd, &st) || st.st_size < 32) QLORA_FAIL("cannot open: %s", strerror(errno));
@@ -346,7 +364,7 @@ static bool qlora_load_one(ds4_model *m, qlora_set *set, const char *arg, const 
     if (strcmp(str[0], "adapter") || strcmp(str[1], "lora") || !kv || kv->type != GGUF_VALUE_FLOAT32)
         QLORA_FAIL("not a LoRA adapter");
     memcpy(&alpha, a.map + kv->value_pos, 4);
-    if (!isfinite(alpha) || alpha <= 0.0f) QLORA_FAIL("bad alpha");
+    if (!qlora_finite(&alpha, 1) || alpha <= 0.0f) QLORA_FAIL("bad alpha");
 
     /* 1. the content is what its id says */
     uint32_t bits;
@@ -394,6 +412,8 @@ static bool qlora_load_one(ds4_model *m, qlora_set *set, const char *arg, const 
         const uint64_t R = ta->dim[1];
         if (ta->dim[0] != w->dim[0] || tb->dim[1] != w->dim[1] || tb->dim[0] != R || !R || R > 4096u)
             QLORA_FAIL("%s: shape", name);
+        if (!qlora_finite((const float *)(a.map + ta->abs_offset), ta->bytes / 4u) ||
+            !qlora_finite((const float *)(a.map + tb->abs_offset), tb->bytes / 4u)) QLORA_FAIL("%s: NaN or infinity", name);
         qlora_sha_of(m->map + w->abs_offset, w->bytes, got);
         snprintf(line, sizeof(line), "%s %s", name, got);
         if (!qlora_has_line(before, line)) QLORA_FAIL("%s: the base bytes are not the expected ones (already merged?)", name);
@@ -416,6 +436,7 @@ static bool qlora_load_one(ds4_model *m, qlora_set *set, const char *arg, const 
         free(e->b);
         e->b = b;
         e->rank = r1;
+        if (!qlora_finite(b, (uint64_t)r1 * e->out)) QLORA_FAIL("%s: the scaled B overflows", name);
     }
     memcpy(&bits, &user, 4);
     const size_t used = strlen(parents);
@@ -437,6 +458,11 @@ static bool qlora_load(ds4_model *m, const ds4_qwen_ios_lora_options *o, const c
     char parents[DS4_QWEN_IOS_LORA_MAX * 80] = "", head[128], hex[65];
     for (uint32_t i = 0; i < o->n_lora; i++)
         if (!qlora_load_one(m, set, o->lora[i], base_sha, parents, sizeof(parents), o->lora_experiment)) return false;
+    const char *only = getenv("DS4_TEST_QWEN4_LORA_ONLY");
+    if (only) {   /* known-bad switch, see qwen4_gemv */
+        fprintf(stderr, "ds4: DS4_TEST_QWEN4_LORA_ONLY=%s: the adapters are applied on one side only\n", only);
+        set->experiment = true;
+    }
     /* the same digest as lora_chain.py */
     qlora_sha s;
     qlora_sha_init(&s);
@@ -472,6 +498,10 @@ static bool qlora_prepare_model(ds4_engine *e, const ds4_engine_options *opt) {
                 (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
     }
     if (!patch && !lo->n_lora) return true;
+    if (patch && lo->n_lora) {
+        fprintf(stderr, "ds4: --patch and --lora cannot be combined\n");
+        return false;
+    }
     ds4_str arch;
     if (!model_get_string(&e->model, "general.architecture", &arch) || !ds4_streq(arch, "qwen4exp") ||
         e->backend == DS4_BACKEND_METAL) {
@@ -500,7 +530,7 @@ static bool qlora_prepare_model(ds4_engine *e, const ds4_engine_options *opt) {
 #endif
     e->qwen_ios_patched = qlora_patch_apply(&e->model, lo->patch, hex, patch_sha) &&
                           ds4_model_sha256_parse(patch_sha, e->qwen_ios_patch_sha256);
-    return e->qwen_ios_patched && (!lo->n_lora || qlora_load(&e->model, lo, hex));
+    return e->qwen_ios_patched;
 }
 
 /* After the full-file sha256 fold: a KV checkpoint belongs to base + patch + adapters. */
