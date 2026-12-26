@@ -141,5 +141,5 @@ __pycache__/
 /tests/bench_qwen4_kbench
 /tests/test_server_listener
 /tests/test_server_listener_nowait
-/tests/test_server_listener_old
-/tests/listener_old_server.inc
+/tests/test_server_listener_rev_*
+/tests/listener_server_*.inc

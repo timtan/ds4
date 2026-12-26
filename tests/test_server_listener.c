@@ -4,7 +4,7 @@
  * are replaced.  All fault injection is in this file; nothing is added to
  * ds4_server.c.  Driver, thresholds and known-bad builds: test_server_listener.py.
  *
- *   test_server_listener dead|held|stop|term|aborted|emfile|notsock|relapse
+ *   test_server_listener dead|defunct|ebadf|held|stop|term|aborted|mixed|emfile|notsock|relapse
  *
  *   test_server_listener spin            (CPU reference: a busy loop)
  *
@@ -18,6 +18,9 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/syscall.h>
+#endif
 #include "../ds4.h"
 
 static int test_engine_open(ds4_engine **e, const ds4_engine_options *o) { (void)o; *e = NULL; return 0; }
@@ -65,6 +68,27 @@ static int bound_socket(bool do_listen) {
         exit(3);
     }
     return fd;
+}
+
+#ifdef __APPLE__
+/* What iOS does to a suspended app, applied to this process: every socket is
+ * marked defunct.  accept() returns EBADF once, then ECONNABORTED forever; the
+ * fd stays open and still has its name.  (2: disconnect all) */
+static void defunct_sockets(void) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (syscall(SYS_pid_shutdown_sockets, getpid(), 2)) {
+        perror("pid_shutdown_sockets");
+        exit(3);
+    }
+#pragma clang diagnostic pop
+}
+#endif
+
+static int open_fds(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++) n += fcntl(fd, F_GETFD) >= 0;
+    return n;
 }
 
 /* The listener becomes a socket that never listened; the port is free. */
@@ -141,12 +165,15 @@ static double cpu_sec(void) {
     return (double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) * 1e-6;
 }
 
+static int tries;                         /* connects made by watch() */
+
 /* Poll for `sec`; the time of the first 200 (-1: never) and refused connects. */
 static double watch(double sec, int *refused) {
     const double t0 = now_sec();
     double ok = -1;
     while (now_sec() - t0 < sec) {
         int st = request_models();
+        tries++;
         if (st == -ECONNREFUSED) (*refused)++;
         if (st == 200 && ok < 0) ok = since(t0);
         usleep(20 * 1000);
@@ -201,12 +228,19 @@ int main(int argc, char **argv) {
     close(fd);
 
     pthread_t t = start_server();
-    int refused = 0, refused_after = 0, inflight = -1, stop_rc = -99, stop_again = -99, second = -1, squat_ok = -1;
+    int refused = 0, refused_after = 0, inflight = -1, stop_rc = -99, stop_again = -99, second = -1, squat_ok = -1, leaked = 0;
     double exit_sec = -1, recovered = -1, released = -1;
 
     int half = dial();                    /* accepted before the fault, finished after it */
     if (half < 0 || write(half, "GET /v1/mod", 11) != 11) return 3;
     usleep(50 * 1000);
+
+    if (!strcmp(mode, "defunct") || !strcmp(mode, "ebadf")) {   /* these count fds */
+        inflight = finish_request(half, "els HTTP/1.1\r\nHost: x\r\n\r\n");
+        half = -1;
+        usleep(100 * 1000);
+        leaked = -open_fds();
+    }
 
     accept_calls = 0;
     const double c0 = cpu_sec(), t0 = now_sec();
@@ -218,6 +252,38 @@ int main(int argc, char **argv) {
         inject_dead = 1;                  /* Linux: a blocked accept() keeps the old socket */
         request_models();
 #endif
+    } else if (!strcmp(mode, "defunct") || !strcmp(mode, "ebadf")) {
+        window = 0;
+        for (int i = 0; i < 10; i++) {
+            if (mode[0] == 'e') {         /* EBADF while the fd is still our listener */
+                inject_errno = EBADF;
+                inject_errno_left = 1;
+                request_models();         /* the next accept() fails */
+            } else {
+#ifdef __APPLE__
+                defunct_sockets();
+#else
+                return 2;
+#endif
+            }
+            double ok = -1;
+            const double t = now_sec();
+            while (ok < 0 && now_sec() - t < 2.5) ok = watch(0.03, &refused) < 0 ? -1 : since(t);
+            if (ok < 0) { recovered = -1; break; }
+            if (ok > recovered) recovered = ok;
+            usleep(100 * 1000);
+        }
+        usleep(200 * 1000);
+        leaked += open_fds();
+    } else if (!strcmp(mode, "mixed")) {  /* a run of EMFILE, then one abort: still the same listener */
+        inject_errno = EMFILE;
+        inject_errno_left = 4;
+        request_models();
+        while (inject_errno_left) usleep(1000);
+        inject_errno = ECONNABORTED;
+        inject_errno_left = 1;
+        request_models();
+        usleep(300 * 1000);
     } else if (!strcmp(mode, "held") || !strcmp(mode, "stop") || !strcmp(mode, "term")) {
         inject_held = 1;
         request_models();                 /* the next accept() injects */
@@ -244,11 +310,11 @@ int main(int argc, char **argv) {
 
     /* the held port accepts connects itself: no polling, only CPU */
     if (holder >= 0 || inject_held || mode[0] == 'h') usleep((useconds_t)(window * 1e6));
-    else recovered = watch(window, &refused);
+    else if (window > 0) recovered = watch(window, &refused);
     const double cpu = 100 * (cpu_sec() - c0) / (now_sec() - t0);
     const int calls = accept_calls;
     const int listens = listen_calls;
-    inflight = finish_request(half, "els HTTP/1.1\r\nHost: x\r\n\r\n");
+    if (half >= 0) inflight = finish_request(half, "els HTTP/1.1\r\nHost: x\r\n\r\n");
 
     if (!strcmp(mode, "held")) {
         close(holder);
@@ -275,9 +341,9 @@ int main(int argc, char **argv) {
     }
     printf("{\"mode\":\"%s\",\"cpu\":%.1f,\"accept_calls\":%d,\"recovered\":%.3f,\"released\":%.3f,\"refused\":%d,"
            "\"listens\":%d,\"inflight\":%d,\"stop_rc\":%d,\"stop_again\":%d,\"exit_sec\":%.3f,\"rc\":%d,"
-           "\"second\":%d,\"squat_ok\":%d}\n",
+           "\"second\":%d,\"squat_ok\":%d,\"tries\":%d,\"leaked\":%d}\n",
            mode, cpu, calls, recovered, released, refused, listens, inflight, stop_rc, stop_again, exit_sec,
-           server_rc, second, squat_ok);
+           server_rc, second, squat_ok, tries, leaked);
     fflush(stdout);
     _exit(0);
 }

@@ -1530,10 +1530,12 @@ test-web-recovery: tests/test_web_recovery
 tests/test_web_recovery: tests/test_web_recovery.c ds4_web.c ds4_web.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ tests/test_web_recovery.c
 
-# The listening socket dies (iOS suspends the app); no model.  The two known-bad
-# builds must fail: the server source before the fix (from git) and a backoff that
-# does not sleep.
+# The listening socket dies (iOS suspends the app); no model.  The known-bad
+# builds must fail: the server source before the fix, the first fix (it leaked the
+# defunct socket), both from git, and a backoff that does not sleep.  The revision
+# is part of the file names, so another one is never served from an old build.
 LISTENER_OLD_REV ?= 7687bf2
+LISTENER_LEAK_REV ?= a6b3d30
 LISTENER_TEST_OBJS = ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS)
 ifeq ($(UNAME_S),Darwin)
 LISTENER_TEST_LINK = $(CC) $(CFLAGS)
@@ -1549,20 +1551,28 @@ tests/test_server_listener.o: tests/test_server_listener.c ds4_server.c ds4.h
 tests/test_server_listener_nowait.o: tests/test_server_listener.c ds4_server.c ds4.h
 	$(CC) $(CFLAGS) -DKNOWN_BAD_NO_WAIT -c -o $@ $<
 
-tests/listener_old_server.inc:
-	git show $(LISTENER_OLD_REV):ds4_server.c > $@.tmp && mv $@.tmp $@
+.PRECIOUS: tests/listener_server_%.inc tests/test_server_listener_rev_%.o
+tests/listener_server_%.inc:
+	git show $*:ds4_server.c > $@.tmp && mv $@.tmp $@
 
-tests/test_server_listener_old.o: tests/test_server_listener.c tests/listener_old_server.inc ds4.h
-	$(CC) $(CFLAGS) -I. -Wno-unused-function -DSERVER_SOURCE='"listener_old_server.inc"' -c -o $@ $<
+tests/test_server_listener_rev_%.o: tests/test_server_listener.c tests/listener_server_%.inc ds4.h
+	$(CC) $(CFLAGS) -I. -Wno-unused-function -DSERVER_SOURCE='"listener_server_$*.inc"' -c -o $@ $<
 
-tests/test_server_listener tests/test_server_listener_nowait tests/test_server_listener_old: %: %.o $(LISTENER_TEST_OBJS)
+LISTENER_TEST_BINS = tests/test_server_listener tests/test_server_listener_nowait \
+	tests/test_server_listener_rev_$(LISTENER_OLD_REV) tests/test_server_listener_rev_$(LISTENER_LEAK_REV)
+$(LISTENER_TEST_BINS): %: %.o $(LISTENER_TEST_OBJS)
 	$(LISTENER_TEST_LINK) -o $@ $^ $(LISTENER_TEST_LIBS)
 
-.PHONY: test-server-listener
-test-server-listener: tests/test_server_listener tests/test_server_listener_nowait tests/test_server_listener_old
-	python3 tests/test_server_listener.py ./tests/test_server_listener
-	python3 tests/test_server_listener.py ./tests/test_server_listener_nowait --known-bad no-wait
-	python3 tests/test_server_listener.py ./tests/test_server_listener_old --known-bad old
+.PHONY: test-server-listener test-listener-good test-listener-nowait test-listener-old test-listener-leak
+test-server-listener: test-listener-good test-listener-nowait test-listener-old test-listener-leak
+test-listener-good: tests/test_server_listener
+	python3 tests/test_server_listener.py ./$<
+test-listener-nowait: tests/test_server_listener_nowait
+	python3 tests/test_server_listener.py ./$< --known-bad no-wait
+test-listener-old: tests/test_server_listener_rev_$(LISTENER_OLD_REV)
+	python3 tests/test_server_listener.py ./$< --known-bad old
+test-listener-leak: tests/test_server_listener_rev_$(LISTENER_LEAK_REV)
+	python3 tests/test_server_listener.py ./$< --known-bad leak
 
 test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
@@ -1693,7 +1703,7 @@ clean:
 	rm -f tests/test_tp_rdma tests/test_tp_link tests/test_tp_tcp tests/test_cuda_tp_link
 	rm -f tests/test_metal_tp_spec
 	rm -f tests/test_metal_tp_cancel
-	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/test_server_listener tests/test_server_listener_nowait tests/test_server_listener_old tests/listener_old_server.inc tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
+	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/test_server_listener tests/test_server_listener_nowait tests/test_server_listener_rev_* tests/listener_server_*.inc tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
 	rm -f tests/test_image_decode
 	rm -f ds4-kernel-qwen-production tests/test_qwen4_iq_ggml tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_cuda_production tests/test_qwen4_rocm tests/test_qwen4_vision tests/test_qwen4_prefill
 	rm -f speed-bench/session_concurrency_bench

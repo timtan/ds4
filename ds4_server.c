@@ -60,15 +60,18 @@ static volatile int g_listen_port = 0;
 #define DS4_SERVER_MAYBE_UNUSED
 #endif
 
+/* Take the listener out of g_listen_fd; whoever gets it closes it, once (the
+ * signal handler can run in the middle of the accept thread doing the same). */
+static int listen_fd_take(void) {
+    return (int)__atomic_exchange_n(&g_listen_fd, -1, __ATOMIC_ACQ_REL);
+}
+
 static void stop_signal_handler(int sig) {
     (void)sig;
     if (g_stop_requested) _exit(130);
     g_stop_requested = 1;
-    if (g_listen_fd >= 0) {
-        int fd = (int)g_listen_fd;
-        g_listen_fd = -1;
-        close(fd);
-    }
+    const int fd = listen_fd_take();
+    if (fd >= 0) close(fd);
 }
 
 typedef struct {
@@ -17676,9 +17679,11 @@ int ds4_server_request_stop(int persist_kv) {
     return 0;
 }
 
-/* qwen_ios: iOS reclaims the listening socket of a suspended app.  accept()
- * then fails forever (ECONNABORTED once, EINVAL after that), so the listener is
- * reopened on the same address.  Only the accept thread touches this; the
+/* qwen_ios: iOS reclaims the sockets of a suspended app (XNU marks them
+ * defunct).  accept() on the listener then returns EBADF once and ECONNABORTED
+ * forever, while the fd stays open and keeps its name (seen on macOS with
+ * pid_shutdown_sockets; not yet on a device).  A socket that does not listen
+ * gives EINVAL.  The listener is reopened on the same address.  Only the accept thread touches this; the
  * engine, the sessions and open client connections are not involved. */
 #define DS4_LISTENER_BACKOFF_MIN_MS 50
 #define DS4_LISTENER_BACKOFF_MAX_MS 1000
@@ -17690,14 +17695,13 @@ typedef enum {
     LISTENER_WAIT,      /* out of fds / memory: the socket is fine */
     LISTENER_SUSPECT,   /* one connection's error, unless it keeps coming */
     LISTENER_DEAD,      /* our socket no longer listens */
-    LISTENER_NOT_OURS,  /* the fd is closed, or its number is something else now */
 } listener_error;
 
 typedef struct {
     const char *host;
     int port;
     int fd;
-    int failures;       /* in a row */
+    int failures;       /* LISTENER_SUSPECT ones since the last client */
     int delay_ms;       /* wait after the next failure */
     double last_failure;
     double last_log;
@@ -17707,8 +17711,7 @@ typedef struct {
 static listener_error listener_classify(int err) {
     switch (err) {
     case EMFILE: case ENFILE: case ENOBUFS: case ENOMEM: return LISTENER_WAIT;
-    case EBADF: case ENOTSOCK: return LISTENER_NOT_OURS;
-    case EINVAL: case EOPNOTSUPP: return LISTENER_DEAD;
+    case EBADF: case ENOTSOCK: case EINVAL: case EOPNOTSUPP: return LISTENER_DEAD;
     default: return LISTENER_SUSPECT;     /* ECONNABORTED, EPROTO, network errors */
     }
 }
@@ -17732,11 +17735,22 @@ static void listener_backoff(listener *l) {
     if (l->delay_ms > DS4_LISTENER_BACKOFF_MAX_MS) l->delay_ms = DS4_LISTENER_BACKOFF_MAX_MS;
 }
 
-static void listener_reopen(listener *l, bool close_old) {
+/* After EBADF / ENOTSOCK: is this fd still our listener (a defunct socket
+ * reports EBADF too), or is it closed, with its number maybe reused?  Ours: a
+ * socket on our port without a peer. */
+static bool listener_is_ours(int fd, int port) {
+    struct sockaddr_in a, peer;
+    socklen_t na = sizeof(a), np = sizeof(peer);
+    memset(&a, 0, sizeof(a));
+    return getsockname(fd, (struct sockaddr *)&a, &na) == 0 &&
+           a.sin_family == AF_INET && ntohs(a.sin_port) == port &&
+           getpeername(fd, (struct sockaddr *)&peer, &np) != 0;
+}
+
+static void listener_reopen(listener *l, int err) {
     const double t0 = now_sec();
-    const int old = (int)g_listen_fd;     /* -1: the signal handler closed it */
-    g_listen_fd = -1;
-    if (close_old && old >= 0) close(old);
+    const int old = listen_fd_take();     /* -1: the signal handler closed it */
+    if (old >= 0 && ((err != EBADF && err != ENOTSOCK) || listener_is_ours(old, l->port))) close(old);
     l->fd = -1;
     while (!g_stop_requested) {
         const int fd = listen_on(l->host, l->port);
@@ -17757,13 +17771,12 @@ static void listener_reopen(listener *l, bool close_old) {
  * quiet period, so a socket that dies again right away cannot spin. */
 static void listener_recover(listener *l, int err) {
     if (now_sec() - l->last_failure > DS4_LISTENER_QUIET_SEC) l->failures = l->delay_ms = 0;
-    l->failures++;
+    const listener_error kind = listener_classify(err);
+    if (kind == LISTENER_SUSPECT) l->failures++;
     listener_log(l, "accept", err);
     listener_backoff(l);
-    const listener_error kind = listener_classify(err);
-    if (kind == LISTENER_DEAD || kind == LISTENER_NOT_OURS ||
-        (kind == LISTENER_SUSPECT && l->failures >= DS4_LISTENER_SUSPECT_LIMIT))
-        listener_reopen(l, kind != LISTENER_NOT_OURS);
+    if (kind == LISTENER_DEAD || (kind == LISTENER_SUSPECT && l->failures >= DS4_LISTENER_SUSPECT_LIMIT))
+        listener_reopen(l, err);
     l->last_failure = now_sec();
 }
 
@@ -18133,10 +18146,8 @@ int main(int argc, char **argv) {
         pthread_detach(th);
     }
     g_listen_port = 0;
-    if (g_listen_fd >= 0) {
-        close(lst.fd);
-        g_listen_fd = -1;
-    }
+    const int last_fd = listen_fd_take();
+    if (last_fd >= 0) close(last_fd);
 
     server_log(DS4_LOG_DEFAULT, "ds4-server: shutdown requested, draining requests");
     server_request_worker_stop(&s);

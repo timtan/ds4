@@ -4,6 +4,9 @@
     test_server_listener.py <binary>                       the current source must pass
     test_server_listener.py <binary> --known-bad old       built from the source before the fix:
                                                            refused connects and ~100 % CPU
+    test_server_listener.py <binary> --known-bad leak      built from the first fix, which kept the
+                                                           defunct socket open: fds must leak,
+                                                           or the old socket holds the port
     test_server_listener.py <binary> --known-bad no-wait   the backoff does not sleep: the CPU limit must fail
 
 CPU is a share of what a busy loop running at the same time gets, so a loaded
@@ -15,9 +18,11 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-MODES = ["dead", "held", "stop", "term", "aborted", "emfile", "notsock", "relapse"]
+DEFUNCT = ["defunct"] if sys.platform == "darwin" else []      # needs the XNU call
+MODES = ["dead", *DEFUNCT, "ebadf", "held", "stop", "term", "aborted", "mixed", "emfile", "notsock", "relapse"]
 CPU_MAX = 10.0      # % of a busy loop
 RECOVER_MAX = 2.0   # s
+CPU_SPIN = 50.0     # % of a busy loop: a known-bad build spins
 
 
 def run(binary, mode):
@@ -43,19 +48,21 @@ def problems(r):
             bad.append(what)
 
     need(r["cpu"] < CPU_MAX, f"cpu {r['cpu']} %")
-    need(r["log_failed"] <= 5, f"{r['log_failed']} 'accept failed' lines")
+    need(r["log_failed"] <= (20 if m in ("defunct", "ebadf") else 5), f"{r['log_failed']} 'accept failed' lines")
     need(r["inflight"] == 200, "a connection accepted before the fault was lost")
     need(r["rc"] == 0 and 0 <= r["exit_sec"] < RECOVER_MAX, "did not stop")
     need(r["stop_again"] == -1, "request_stop after the end is not -1")
     if m != "term":
         need(r["stop_rc"] == 0, "request_stop while running is not 0")
-    if m in ("dead", "aborted", "emfile", "notsock"):
+    if m in ("dead", "defunct", "ebadf", "aborted", "mixed", "emfile", "notsock"):
         need(0 <= r["recovered"] < RECOVER_MAX, f"recovered {r['recovered']}")
-        need(r["log_reopened"] == (m != "emfile"), f"reopened {r['log_reopened']} times")
+        need(r["log_reopened"] == {"emfile": 0, "mixed": 0, "defunct": 10, "ebadf": 10}.get(m, 1), f"reopened {r['log_reopened']} times")
     if m in ("held", "relapse"):
         need(0 <= r["released"] < RECOVER_MAX, f"recovered {r['released']} after the fault ended")
-    if m == "emfile":
-        need(r["listens"] == 1, "EMFILE must not reopen the listener")
+    if m in ("emfile", "mixed"):
+        need(r["listens"] == 1, "EMFILE must not reopen the listener or count towards it")
+    if m in ("defunct", "ebadf"):
+        need(r["leaked"] == 0, f"{r['leaked']} fds leaked in 10 rounds")
     if m == "aborted":
         need(r["second"] == 1, "one ECONNABORTED must not reopen the listener")
     if m == "notsock":
@@ -68,7 +75,7 @@ def problems(r):
 def main():
     binary = sys.argv[1]
     known_bad = sys.argv[3] if sys.argv[2:3] == ["--known-bad"] else None
-    modes = {None: MODES, "old": ["dead", "held"], "no-wait": ["held", "relapse"]}[known_bad]
+    modes = {None: MODES, "old": ["dead", *DEFUNCT, "held"], "leak": [*DEFUNCT, "ebadf"], "no-wait": ["held", "relapse"]}[known_bad]
     with ThreadPoolExecutor(len(modes) + 1) as ex:
         spin = ex.submit(subprocess.check_output, [binary, "spin"], text=True)
         results = list(ex.map(lambda m: run(binary, m), modes))
@@ -83,7 +90,12 @@ def main():
         if known_bad is None:
             good = not bad
         elif known_bad == "old":     # the reported failure itself, not just any failure
-            good = r.get("cpu", 0) > 80 and (r["mode"] != "dead" or (r["recovered"] == -1 and r["refused"] > 50))
+            good = r.get("cpu", 0) > CPU_SPIN and (
+                r["mode"] == "held" or (r["recovered"] == -1 and r["refused"] == r["tries"] > 0))
+        elif r["mode"] == "defunct":     # leak: it recovers, but every round leaves one fd open
+            good = r.get("leaked") == 10 and r["recovered"] >= 0
+        elif known_bad == "leak":        # ebadf: the live socket it kept open holds the port
+            good = r.get("recovered") == -1
         else:
             good = any(b.startswith("cpu ") for b in bad)
         ok &= good
