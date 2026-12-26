@@ -6,7 +6,8 @@
                                                            refused connects and ~100 % CPU
     test_server_listener.py <binary> --known-bad leak      built from the first fix, which kept the
                                                            defunct socket open: fds must leak,
-                                                           or the old socket holds the port
+                                                           or the old socket holds the port; and
+                                                           EMFILE counted towards reopening
     test_server_listener.py <binary> --known-bad no-wait   the backoff does not sleep: the CPU limit must fail
 
 CPU is a share of what a busy loop running at the same time gets, so a loaded
@@ -75,7 +76,7 @@ def problems(r):
 def main():
     binary = sys.argv[1]
     known_bad = sys.argv[3] if sys.argv[2:3] == ["--known-bad"] else None
-    modes = {None: MODES, "old": ["dead", *DEFUNCT, "held"], "leak": [*DEFUNCT, "ebadf"], "no-wait": ["held", "relapse"]}[known_bad]
+    modes = {None: MODES, "old": ["dead", *DEFUNCT, "held"], "leak": [*DEFUNCT, "ebadf", "mixed"], "no-wait": ["held", "relapse"]}[known_bad]
     with ThreadPoolExecutor(len(modes) + 1) as ex:
         spin = ex.submit(subprocess.check_output, [binary, "spin"], text=True)
         results = list(ex.map(lambda m: run(binary, m), modes))
@@ -94,6 +95,8 @@ def main():
                 r["mode"] == "held" or (r["recovered"] == -1 and r["refused"] == r["tries"] > 0))
         elif r["mode"] == "defunct":     # leak: it recovers, but every round leaves one fd open
             good = r.get("leaked") == 10 and r["recovered"] >= 0
+        elif r["mode"] == "mixed":       # it counted EMFILE and reopened a healthy listener
+            good = r.get("listens") == 2 and r["log_reopened"] == 1
         elif known_bad == "leak":        # ebadf: the live socket it kept open holds the port
             good = r.get("recovered") == -1
         else:
