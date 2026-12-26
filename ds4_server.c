@@ -17660,8 +17660,9 @@ int ds4_server_request_stop(int persist_kv) {
     const int port = g_listen_port;
     g_skip_shutdown_persist = persist_kv ? 0 : 1;
     g_stop_requested = 1;
-    if (g_listen_fd < 0 || port <= 0) return -1;
-    /* wake accept(): a connection it closes at once */
+    if (port <= 0) return -1;      /* set while the accept loop runs, a reopening listener included */
+    /* wake accept(): a connection it closes at once (a listener being
+     * reopened polls g_stop_requested instead) */
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
         struct sockaddr_in a;
@@ -17673,6 +17674,97 @@ int ds4_server_request_stop(int persist_kv) {
         close(fd);
     }
     return 0;
+}
+
+/* qwen_ios: iOS reclaims the listening socket of a suspended app.  accept()
+ * then fails forever (ECONNABORTED once, EINVAL after that), so the listener is
+ * reopened on the same address.  Only the accept thread touches this; the
+ * engine, the sessions and open client connections are not involved. */
+#define DS4_LISTENER_BACKOFF_MIN_MS 50
+#define DS4_LISTENER_BACKOFF_MAX_MS 1000
+#define DS4_LISTENER_SUSPECT_LIMIT 4      /* failures in a row before reopening */
+#define DS4_LISTENER_QUIET_SEC 2.0        /* no failure for this long: a new episode */
+#define DS4_LISTENER_LOG_SEC 10.0
+
+typedef enum {
+    LISTENER_WAIT,      /* out of fds / memory: the socket is fine */
+    LISTENER_SUSPECT,   /* one connection's error, unless it keeps coming */
+    LISTENER_DEAD,      /* our socket no longer listens */
+    LISTENER_NOT_OURS,  /* the fd is closed, or its number is something else now */
+} listener_error;
+
+typedef struct {
+    const char *host;
+    int port;
+    int fd;
+    int failures;       /* in a row */
+    int delay_ms;       /* wait after the next failure */
+    double last_failure;
+    double last_log;
+    int last_log_errno;
+} listener;
+
+static listener_error listener_classify(int err) {
+    switch (err) {
+    case EMFILE: case ENFILE: case ENOBUFS: case ENOMEM: return LISTENER_WAIT;
+    case EBADF: case ENOTSOCK: return LISTENER_NOT_OURS;
+    case EINVAL: case EOPNOTSUPP: return LISTENER_DEAD;
+    default: return LISTENER_SUSPECT;     /* ECONNABORTED, EPROTO, network errors */
+    }
+}
+
+static void listener_log(listener *l, const char *what, int err) {
+    const double now = now_sec();
+    if (err == l->last_log_errno && now - l->last_log < DS4_LISTENER_LOG_SEC) return;
+    l->last_log = now;
+    l->last_log_errno = err;
+    server_log(DS4_LOG_DEFAULT, "ds4-server: %s failed: %s (errno %d)", what, strerror(err), err);
+}
+
+/* Wait out the current delay and double it; returns early on a stop request. */
+static void listener_backoff(listener *l) {
+    const double until = now_sec() + l->delay_ms / 1000.0;
+    while (!g_stop_requested && now_sec() < until) {
+        struct timespec ts = {0, 20 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    l->delay_ms = l->delay_ms ? l->delay_ms * 2 : DS4_LISTENER_BACKOFF_MIN_MS;
+    if (l->delay_ms > DS4_LISTENER_BACKOFF_MAX_MS) l->delay_ms = DS4_LISTENER_BACKOFF_MAX_MS;
+}
+
+static void listener_reopen(listener *l, bool close_old) {
+    const double t0 = now_sec();
+    const int old = (int)g_listen_fd;     /* -1: the signal handler closed it */
+    g_listen_fd = -1;
+    if (close_old && old >= 0) close(old);
+    l->fd = -1;
+    while (!g_stop_requested) {
+        const int fd = listen_on(l->host, l->port);
+        if (fd >= 0) {
+            l->fd = fd;
+            g_listen_fd = fd;
+            server_log(DS4_LOG_DEFAULT, "ds4-server: listener reopened on http://%s:%d after %.0f ms",
+                       l->host, l->port, (now_sec() - t0) * 1e3);
+            return;
+        }
+        listener_log(l, "reopening the listener", errno);
+        listener_backoff(l);
+    }
+}
+
+/* After a failed accept().  The first failure of an episode is handled at
+ * once; the delay is not reset by a successful reopen, only by a client or a
+ * quiet period, so a socket that dies again right away cannot spin. */
+static void listener_recover(listener *l, int err) {
+    if (now_sec() - l->last_failure > DS4_LISTENER_QUIET_SEC) l->failures = l->delay_ms = 0;
+    l->failures++;
+    listener_log(l, "accept", err);
+    listener_backoff(l);
+    const listener_error kind = listener_classify(err);
+    if (kind == LISTENER_DEAD || kind == LISTENER_NOT_OURS ||
+        (kind == LISTENER_SUSPECT && l->failures >= DS4_LISTENER_SUSPECT_LIMIT))
+        listener_reopen(l, kind != LISTENER_NOT_OURS);
+    l->last_failure = now_sec();
 }
 
 int main(int argc, char **argv) {
@@ -18002,18 +18094,20 @@ int main(int argc, char **argv) {
         server_close_resources(&s);
         return 1;
     }
+    listener lst = {.host = cfg.host, .port = cfg.port, .fd = lfd};
     g_listen_fd = lfd;
     g_listen_port = cfg.port;
     server_log(DS4_LOG_DEFAULT, "ds4-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {
-        int fd = accept(lfd, NULL, NULL);
+        int fd = accept(lst.fd, NULL, NULL);
         if (fd < 0) {
+            const int err = errno;
             if (g_stop_requested) break;
-            if (errno == EINTR) continue;
-            server_log(DS4_LOG_DEFAULT, "ds4-server: accept failed: %s", strerror(errno));
+            if (err != EINTR) listener_recover(&lst, err);
             continue;
         }
+        lst.failures = lst.delay_ms = 0;
         if (g_stop_requested) {
             close(fd);
             break;
@@ -18038,8 +18132,9 @@ int main(int argc, char **argv) {
         }
         pthread_detach(th);
     }
+    g_listen_port = 0;
     if (g_listen_fd >= 0) {
-        close(lfd);
+        close(lst.fd);
         g_listen_fd = -1;
     }
 

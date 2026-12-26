@@ -139,3 +139,7 @@ __pycache__/
 /tests/test_metal_qwen4_moe_half
 /tests/test_qwen4_resident_arithmetic
 /tests/bench_qwen4_kbench
+/tests/test_server_listener
+/tests/test_server_listener_nowait
+/tests/test_server_listener_old
+/tests/listener_old_server.inc
