@@ -1520,6 +1520,7 @@ tests/test_prompt_prefix: tests/test_prompt_prefix.o ds4_prompt_prefix.o
 
 .PHONY: test-frontends
 test-frontends: ds4_test ds4_agent_test test-web-recovery
+	python3 tests/qwen_ios_kv_numerics.py
 	./ds4_test --server
 	./ds4_agent_test
 
