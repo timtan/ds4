@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -22,6 +23,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #define KV_CACHE_MAGIC0 'K'
 #define KV_CACHE_MAGIC1 'V'
@@ -43,6 +45,8 @@
 #define KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS 32
 #define KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS 2048
 #define KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS 10000
+/* qwen_ios prefix KV: the app's chat system block is ~206 tokens. */
+#define KV_CACHE_DEFAULT_PREFIX_MIN_TOKENS 128
 /* Disk-hit counts are evidence that a checkpoint was useful, but only while
  * the workload still resembles the one that produced those hits. */
 #define KV_CACHE_MIN_EFFECTIVE_HITS 0.01
@@ -171,6 +175,7 @@ ds4_kvstore_options ds4_kvstore_default_options(void) {
         .continued_interval_tokens = KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS,
         .boundary_trim_tokens = KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS,
         .boundary_align_tokens = KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS,
+        .prefix_min_tokens = KV_CACHE_DEFAULT_PREFIX_MIN_TOKENS,
     };
 }
 
@@ -182,6 +187,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason) {
     if (!strcmp(reason, "shutdown")) return DS4_KVSTORE_REASON_SHUTDOWN;
     if (!strcmp(reason, "agent-system")) return DS4_KVSTORE_REASON_AGENT_SYSTEM;
     if (!strcmp(reason, "agent-session")) return DS4_KVSTORE_REASON_AGENT_SESSION;
+    if (!strcmp(reason, "prefix")) return DS4_KVSTORE_REASON_PREFIX;
     return DS4_KVSTORE_REASON_UNKNOWN;
 }
 
@@ -419,8 +425,81 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
     if (model_fp) memcpy(h + DS4_KVSTORE_MODEL_FP_OFFSET, model_fp, DS4_MODEL_FP_BYTES);
 }
 
+static void kv_fold_word(uint8_t fp[DS4_MODEL_FP_BYTES], uint64_t word) {
+    /* splitmix64 of a tagged word: any two words give unrelated bytes */
+    uint64_t z = 0x6e756d6572696373ull ^ (word * 0x9e3779b97f4a7c15ull);   /* "numerics" */
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    const uint64_t w = (z << 29) | (z >> 35);
+    for (int i = 0; i < 8; i++) {
+        fp[i] ^= (uint8_t)(z >> (8 * i));
+        fp[8 + i] ^= (uint8_t)(w >> (8 * i));
+    }
+}
+
+void ds4_kvstore_fold_numerics_tag(uint8_t fp[DS4_MODEL_FP_BYTES]) {
+    uint64_t tag = DS4_KVSTORE_NUMERICS_TAG;
+    const char *t = getenv("DS4_TEST_KV_NUMERICS_TAG");
+    if (t && t[0]) tag = strtoull(t, NULL, 10);
+    kv_fold_word(fp, tag);
+}
+/* Switches that only size, schedule or print: the results are bit-identical
+ * (S1 compares streaming, paging and handshake paths), or, for the image and
+ * draft limits, no stored state depends on them. */
+static const char *const kv_env_no_effect[] = {
+    "DS4_QWEN4_SSD_BUDGET_MIB", "DS4_QWEN4_KV_POOL_BLOCKS", "DS4_QWEN4_EVENT_HANDSHAKE",
+    "DS4_QWEN4_MTP_DEPTH", "DS4_QWEN4_IMAGE_MAX_TOKENS", "DS4_QWEN4_SPEC_TRACE",
+    "DS4_QWEN4_TRACE", "DS4_QWEN4_TIMING", "DS4_QWEN4_BATCH_TIMING", "DS4_QWEN4_KV_PAGE_STATS",
+    "DS4_QWEN4_SEL_STATS", "DS4_QWEN4_HS_DEBUG", "DS4_METAL_STREAMING_EXPERT_SLAB_MB",
+    "DS4_METAL_MEMORY_REPORT",
+};
+
+uint64_t ds4_kvstore_run_config(char *const *envp, uint32_t prefill_chunk) {
+    uint64_t sum = 0;
+    ds4_kvstore_xxh64 x;
+    for (; envp && *envp; envp++) {
+        const char *v = *envp;
+        if (strncmp(v, "DS4_QWEN4_", 10) && strncmp(v, "DS4_METAL_", 10)) continue;
+        const size_t name = strcspn(v, "=");
+        bool skip = false;
+        for (size_t i = 0; i < sizeof(kv_env_no_effect) / sizeof(kv_env_no_effect[0]); i++)
+            if (strlen(kv_env_no_effect[i]) == name && !strncmp(kv_env_no_effect[i], v, name)) skip = true;
+        if (skip) continue;
+        ds4_kvstore_xxh64_init(&x, 1);
+        ds4_kvstore_xxh64_update(&x, v, strlen(v));
+        sum += ds4_kvstore_xxh64_final(&x);   /* a sum: the order in envp does not matter */
+    }
+    ds4_kvstore_xxh64_init(&x, 2);
+    uint8_t b[4];
+    ds4_kvstore_le_put32(b, prefill_chunk);
+    ds4_kvstore_xxh64_update(&x, b, sizeof(b));
+    return sum + (prefill_chunk ? ds4_kvstore_xxh64_final(&x) : 0);
+}
+
+/* read once: the engine reads its switches once too, and the app may call
+ * setenv on another thread later */
+static uint64_t kv_run_env;
+extern char **environ;
+static void kv_run_config_init(void) {
+    kv_run_env = ds4_kvstore_run_config(environ, 0);
+}
+
 void ds4_kvstore_bind_model(ds4_kvstore *kc, ds4_engine *engine) {
-    if (kc && engine) ds4_engine_model_fingerprint(engine, kc->model_fp);
+    if (!kc || !engine) return;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, kv_run_config_init);
+    ds4_engine_model_fingerprint(engine, kc->model_fp);
+    ds4_kvstore_fold_numerics_tag(kc->model_fp);
+    kv_fold_word(kc->model_fp, kv_run_env + ds4_kvstore_run_config(NULL, ds4_engine_prefill_chunk(engine)));
+}
+
+int ds4_kvstore_min_tokens_for_reason(const ds4_kvstore *kc, uint8_t reason) {
+    if (reason == DS4_KVSTORE_REASON_PREFIX) {
+        const int m = kc->opt.prefix_min_tokens;
+        return m > 0 ? m : INT_MAX;
+    }
+    return kc->opt.min_tokens;
 }
 
 static bool kv_ignore_model_identity(void) {
@@ -460,7 +539,7 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
         h[2] != KV_CACHE_MAGIC2 || h[3] != KV_CACHE_VERSION) return false;
     if (h[20] != KV_CACHE_PAYLOAD_ABI) return false;
     e->quant_bits = h[4];
-    e->reason = h[5] <= DS4_KVSTORE_REASON_AGENT_SESSION ? h[5] :
+    e->reason = h[5] <= DS4_KVSTORE_REASON_PREFIX ? h[5] :
                 DS4_KVSTORE_REASON_UNKNOWN;
     e->ext_flags = h[6];
     e->model_id = h[7];
@@ -494,7 +573,7 @@ static bool kv_read_legacy_entry(const char *path, const struct stat *st,
     ds4_kvstore_entry e = {0};
     e.legacy = true;
     e.quant_bits = h[4];
-    e.reason = h[5] <= DS4_KVSTORE_REASON_AGENT_SESSION ? h[5] : DS4_KVSTORE_REASON_UNKNOWN;
+    e.reason = h[5] <= DS4_KVSTORE_REASON_PREFIX ? h[5] : DS4_KVSTORE_REASON_UNKNOWN;
     e.ext_flags = h[6];
     e.model_id = h[7];
     e.tokens = ds4_kvstore_le_get32(h + 8);
@@ -607,6 +686,7 @@ static bool kv_cache_incoming_supersedes_continued(
 
 static bool kv_cache_reason_is_anchor(uint8_t reason) {
     return reason == DS4_KVSTORE_REASON_COLD ||
+           reason == DS4_KVSTORE_REASON_PREFIX ||
            reason == DS4_KVSTORE_REASON_EVICT ||
            reason == DS4_KVSTORE_REASON_SHUTDOWN;
 }
@@ -1064,7 +1144,8 @@ static bool kv_cache_file_text_matches(const char *path, const char sha[41],
 static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                                          const char sha[41],
                                          const char *text, size_t text_len,
-                                         int model_id, int quant_bits, int ctx_size) {
+                                         int model_id, int quant_bits, int ctx_size,
+                                         int prefix_tokens) {
     if (access(path, F_OK) != 0) return false;
     ds4_kvstore_entry e = {0};
     if (!ds4_kvstore_read_entry_file(path, sha, &e)) return false;
@@ -1073,6 +1154,11 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                       (!kc->reject_different_quant ||
                        e.quant_bits == (uint8_t)quant_bits) &&
                       e.ctx_size <= (uint32_t)ctx_size &&
+                      /* storing a prefix entry (prefix_tokens > 0): a file of
+                       * another kind or length here (or a damaged header that
+                       * says so) would never be loaded as one */
+                      (prefix_tokens == 0 || (e.reason == DS4_KVSTORE_REASON_PREFIX &&
+                                              e.tokens == (uint32_t)prefix_tokens)) &&
                       kv_cache_file_text_matches(path, sha, text, text_len);
     ds4_kvstore_entry_free(&e);
     if (!compatible) {
@@ -1142,6 +1228,122 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
     (void)ok;
 }
 
+/* XXH64 (the published algorithm): four independent lanes, so ~100 MiB takes a
+ * few ms; not a defence against someone who edits the file on purpose. */
+#define KV_XXH_P1 0x9E3779B185EBCA87ull
+#define KV_XXH_P2 0xC2B2AE3D27D4EB4Full
+#define KV_XXH_P3 0x165667B19E3779F9ull
+#define KV_XXH_P4 0x85EBCA77C2B2AE63ull
+#define KV_XXH_P5 0x27D4EB2F165667C5ull
+
+static inline uint64_t kv_rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static inline uint64_t kv_xxh_round(uint64_t acc, uint64_t in) {
+    return kv_rotl64(acc + in * KV_XXH_P2, 31) * KV_XXH_P1;
+}
+
+void ds4_kvstore_xxh64_init(ds4_kvstore_xxh64 *x, uint64_t seed) {
+    memset(x, 0, sizeof(*x));
+    x->seed = seed;
+    x->v[0] = seed + KV_XXH_P1 + KV_XXH_P2;
+    x->v[1] = seed + KV_XXH_P2;
+    x->v[2] = seed;
+    x->v[3] = seed - KV_XXH_P1;
+}
+
+void ds4_kvstore_xxh64_update(ds4_kvstore_xxh64 *x, const void *data, size_t len) {
+    const uint8_t *p = data;
+    x->len += len;
+    if (x->used) {
+        size_t n = sizeof(x->buf) - x->used;
+        if (n > len) n = len;
+        memcpy(x->buf + x->used, p, n);
+        x->used += n;
+        p += n;
+        len -= n;
+        if (x->used < sizeof(x->buf)) return;
+        for (int i = 0; i < 4; i++) x->v[i] = kv_xxh_round(x->v[i], kv_le_get64(x->buf + 8 * i));
+        x->used = 0;
+    }
+    uint64_t a = x->v[0], b = x->v[1], c = x->v[2], d = x->v[3];
+    for (; len >= 32; p += 32, len -= 32) {
+        a = kv_xxh_round(a, kv_le_get64(p));
+        b = kv_xxh_round(b, kv_le_get64(p + 8));
+        c = kv_xxh_round(c, kv_le_get64(p + 16));
+        d = kv_xxh_round(d, kv_le_get64(p + 24));
+    }
+    x->v[0] = a; x->v[1] = b; x->v[2] = c; x->v[3] = d;
+    if (len) memcpy(x->buf, p, len);
+    x->used = len;
+}
+
+uint64_t ds4_kvstore_xxh64_final(const ds4_kvstore_xxh64 *x) {
+    uint64_t h = x->seed + KV_XXH_P5;
+    if (x->len >= 32) {
+        h = kv_rotl64(x->v[0], 1) + kv_rotl64(x->v[1], 7) +
+            kv_rotl64(x->v[2], 12) + kv_rotl64(x->v[3], 18);
+        for (int i = 0; i < 4; i++)
+            h = (h ^ kv_xxh_round(0, x->v[i])) * KV_XXH_P1 + KV_XXH_P4;
+    }
+    h += x->len;
+    size_t i = 0;
+    for (; i + 8 <= x->used; i += 8)
+        h = kv_rotl64(h ^ kv_xxh_round(0, kv_le_get64(x->buf + i)), 27) * KV_XXH_P1 + KV_XXH_P4;
+    if (i + 4 <= x->used) {
+        h = kv_rotl64(h ^ ds4_kvstore_le_get32(x->buf + i) * KV_XXH_P1, 23) * KV_XXH_P2 + KV_XXH_P3;
+        i += 4;
+    }
+    for (; i < x->used; i++) h = kv_rotl64(h ^ x->buf[i] * KV_XXH_P5, 11) * KV_XXH_P1;
+    h = (h ^ (h >> 33)) * KV_XXH_P2;
+    h = (h ^ (h >> 29)) * KV_XXH_P3;
+    return h ^ (h >> 32);
+}
+
+bool ds4_kvstore_prefix_hash(FILE *fp, uint64_t bytes,
+                             const uint8_t header[DS4_KVSTORE_FIXED_HEADER],
+                             const char *text, size_t text_len, uint64_t *out) {
+    uint8_t fixed[DS4_KVSTORE_FIXED_HEADER];
+    memcpy(fixed, header, sizeof(fixed));
+    memset(fixed + 12, 0, 4);   /* hits */
+    memset(fixed + 32, 0, 8);   /* last_used */
+    ds4_kvstore_xxh64 x;
+    ds4_kvstore_xxh64_init(&x, 0);
+    ds4_kvstore_xxh64_update(&x, fixed, sizeof(fixed));
+    ds4_kvstore_xxh64_update(&x, text, text_len);
+    ds4_kvstore_xxh64_init(&x, ds4_kvstore_xxh64_final(&x));
+    const size_t cap = 1u << 20;
+    uint8_t *buf = kv_xmalloc(cap);
+    while (bytes) {
+        const size_t n = bytes < cap ? (size_t)bytes : cap;
+        if (fread(buf, 1, n, fp) != n) break;
+        ds4_kvstore_xxh64_update(&x, buf, n);
+        bytes -= n;
+    }
+    free(buf);
+    *out = ds4_kvstore_xxh64_final(&x);
+    return bytes == 0;
+}
+
+bool ds4_kvstore_prefix_file_ok(FILE *fp, const char *text, size_t text_len) {
+    uint8_t header[DS4_KVSTORE_FIXED_HEADER], want[DS4_KVSTORE_PREFIX_HASH_BYTES];
+    uint64_t got = 0;
+    const off_t at = ftello(fp);
+    if (at < 0 || fseeko(fp, 0, SEEK_SET) != 0 ||
+        fread(header, 1, sizeof(header), fp) != sizeof(header) ||
+        fseeko(fp, at, SEEK_SET) != 0 || fread(want, 1, sizeof(want), fp) != sizeof(want))
+        return false;
+    const uint64_t payload_bytes = kv_le_get64(header + 40);
+    if (payload_bytes <= sizeof(want)) return false;
+    /* DS4_TEST_KV_PREFIX_NO_HASH=1 skips the check (known-bad). */
+    const char *off = getenv("DS4_TEST_KV_PREFIX_NO_HASH");
+    if (off && !strcmp(off, "1")) return true;
+    return ds4_kvstore_prefix_hash(fp, payload_bytes - sizeof(want), header, text, text_len, &got) &&
+           got == kv_le_get64(want) &&
+           fseeko(fp, at + (off_t)sizeof(want), SEEK_SET) == 0;
+}
+
 bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         ds4_engine *engine,
                                         ds4_session *session,
@@ -1155,7 +1357,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         char *err,
                                         size_t err_len) {
     if (!kc->enabled) return false;
-    if (!tokens || store_len < kc->opt.min_tokens) return false;
+    if (!tokens ||
+        store_len < ds4_kvstore_min_tokens_for_reason(kc, ds4_kvstore_reason_code(reason)))
+        return false;
     const int original_len = tokens->len;
 
     ds4_tokens store_tokens = {0};
@@ -1203,6 +1407,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         return false;
     }
 
+    const uint8_t reason_code = ds4_kvstore_reason_code(reason);
+    /* fixed text holds no tool calls: no tool map behind it, nothing unhashed */
+    if (reason_code == DS4_KVSTORE_REASON_PREFIX) hooks = NULL;
     uint64_t trailer_est_bytes = 0;
     if (!kv_trailer_serialized_size(hooks, text, &trailer_est_bytes)) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -1215,11 +1422,11 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     char sha[41];
     ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
     char *path = ds4_kvstore_path_for_sha(kc, sha);
-    const uint8_t reason_code = ds4_kvstore_reason_code(reason);
 
     if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
                                      model_id,
-                                     quant_bits, ds4_session_ctx(session))) {
+                                     quant_bits, ds4_session_ctx(session),
+                                     reason_code == DS4_KVSTORE_REASON_PREFIX ? store_tokens.len : 0)) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
         memcpy(kc->protect_sha, sha, sizeof(kc->protect_sha));
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -1284,6 +1491,10 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache payload estimate %llu != staged %llu bytes (size pre-check is approximate)",
                 kv_log_name(kc), (unsigned long long)payload_est, (unsigned long long)payload_bytes);
+
+    uint8_t prefix_hash[DS4_KVSTORE_PREFIX_HASH_BYTES] = {0};
+    const size_t prefix_hash_bytes = reason_code == DS4_KVSTORE_REASON_PREFIX ? sizeof(prefix_hash) : 0;
+    payload_bytes += prefix_hash_bytes;
 
     uint64_t est_file_bytes = 0, est_required_bytes = 0;
     if (!ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_bytes,
@@ -1367,9 +1578,18 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     ds4_kvstore_le_put32(tb, (uint32_t)text_len);
     uint64_t trailer_bytes = 0;
     errno = 0;
-    bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
+    bool ok = true;
+    if (prefix_hash_bytes) {
+        uint64_t hash = 0;
+        FILE *sf = fopen(staged.path, "rb");
+        ok = sf && ds4_kvstore_prefix_hash(sf, staged.bytes, h, text, text_len, &hash);
+        if (sf) fclose(sf);
+        kv_le_put64(prefix_hash, hash);
+    }
+    ok = ok && fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
               fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
               fwrite(text, 1, text_len, fp) == text_len &&
+              fwrite(prefix_hash, 1, prefix_hash_bytes, fp) == prefix_hash_bytes &&
               ds4_session_write_staged_payload(&staged, fp,
                                                save_err, sizeof(save_err)) == 0 &&
               kv_trailer_write(hooks, fp, text, &trailer_bytes) &&
@@ -1483,7 +1703,13 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     for (int i = 0; i < kc->len; i++) {
         ds4_kvstore_entry *e = &kc->entry[i];
         if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
-        if ((int)e->tokens < kc->opt.min_tokens) continue;
+        if ((int)e->tokens < ds4_kvstore_min_tokens_for_reason(kc, e->reason)) continue;
+        if (kc->prefix_only && e->reason != DS4_KVSTORE_REASON_PREFIX) continue;
+        /* DS4_TEST_KV_PREFIX_NO_LOAD=1 (tests): prefix entries are stored as
+         * usual but never loaded -- the same prefill split without the disk,
+         * the reference of the prefix-KV lossless gate. */
+        if (e->reason == DS4_KVSTORE_REASON_PREFIX && getenv("DS4_TEST_KV_PREFIX_NO_LOAD") &&
+            !strcmp(getenv("DS4_TEST_KV_PREFIX_NO_LOAD"), "1")) continue;
         if (e->model_id != (uint8_t)model_id) continue;
         if (!ds4_kvstore_entry_model_ok(kc, e)) {
             /* qwen_ios: same architecture, another model file (or a v1 file
@@ -1580,6 +1806,27 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     }
     char err[160] = {0};
     int loaded = 0;
+    double hash_ms = 0.0;
+    if (header_ok && hdr.reason == DS4_KVSTORE_REASON_PREFIX) {
+        const double hash_t0 = kv_now_sec();
+        const bool hash_ok = ds4_kvstore_prefix_file_ok(fp, cached_text, text_bytes);
+        hash_ms = (kv_now_sec() - hash_t0) * 1000.0;
+        if (!hash_ok) {
+            /* as if the file were not there; dropped, or the store would see
+             * an existing entry and never write a good one */
+            const bool gone = unlink(path) == 0;
+            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                    "%s: kv cache miss reason=prefix-hash-mismatch tokens=%u hash=%.1f ms file=%s (%s)",
+                    kv_log_name(kc), hdr.tokens, hash_ms, path, gone ? "dropped" : strerror(errno));
+            fclose(fp);
+            free(cached_text);
+            free(path);
+            /* the next longest match, if any; one file fewer each time */
+            return gone ? ds4_kvstore_try_load_text(kc, engine, session, prompt_text, effective_prompt,
+                                                    result, hooks, responses_protocol) : 0;
+        }
+        hdr.payload_bytes -= DS4_KVSTORE_PREFIX_HASH_BYTES;
+    }
     if (header_ok &&
         ds4_session_load_payload(session, fp, hdr.payload_bytes, err, sizeof(err)) == 0)
     {
@@ -1637,7 +1884,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
             result->text_bytes = text_bytes;
             result->quant_bits = hdr.quant_bits;
             result->ext_flags = hdr.ext_flags;
+            result->reason = hdr.reason;
             result->load_ms = load_ms;
+            result->hash_ms = hash_ms;
             result->path = kv_xstrdup(path);
         }
     }

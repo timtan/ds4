@@ -37,7 +37,53 @@ typedef enum {
     DS4_KVSTORE_REASON_SHUTDOWN  = 4,
     DS4_KVSTORE_REASON_AGENT_SYSTEM  = 5,
     DS4_KVSTORE_REASON_AGENT_SESSION = 6,
+    /* qwen_ios prefix KV: a recurring fixed prompt prefix (system block, task
+     * frame, agent base prompt) stored at an automatic boundary; loaded only
+     * when its tokens equal the request's own tokenization (server side). */
+    DS4_KVSTORE_REASON_PREFIX        = 7,
 } ds4_kvstore_reason;
+
+/* qwen_ios: KV numerics version, folded into the store's model identity
+ * (ds4_kvstore_bind_model).  A checkpoint holds KV and recurrent state as the
+ * kernels of the writing build computed them; a build whose prefill / decode
+ * numerics differ must not resume from it (the result would no longer equal
+ * a fresh prefill of the same build).  BUMP THIS by one in any qwen_ios patch
+ * that changes the bits the engine writes into session state for the same
+ * model file and the same prompt: a kernel change that is not bit-identical
+ * (e.g. an exact-prefill / tile / accumulation-order change), a default flip
+ * of a numerics switch (DS4_QWEN4_*), or a session payload layout change that
+ * keeps KV_CACHE_PAYLOAD_ABI.  Bit-identical speedups do not bump it.  Old
+ * entries then miss with reason=model-mismatch and age out by LRU.
+ * DS4_TEST_KV_NUMERICS_TAG=<n> overrides it (tests: known-bad control).
+ * tests/qwen_ios_kv_numerics.py fails when a kernel or graph source changed
+ * and neither this tag nor its recorded "bit-identical" note did.
+ * What the process sets at run time is folded in too (ds4_kvstore_run_config):
+ * --prefill-chunk and the DS4_QWEN4_* / DS4_METAL_* environment.
+ * ds4-agent's own session files (ds4_agent.c) use neither. */
+#define DS4_KVSTORE_NUMERICS_TAG 1u
+
+/* qwen_ios: a reason=prefix file is read again by every new conversation, so a
+ * damaged one would give silently wrong answers each time.  Its payload starts
+ * with 8 bytes (counted in payload_bytes): XXH64 of the rest of the payload
+ * (token list + KV rows), seeded with XXH64 of the header (without the two
+ * fields a hit updates: hits, last_used) and the rendered text.  Checked
+ * before the session is touched; a mismatch drops the file and the next
+ * shorter match is tried.  Such a file has no trailer.  A prefix file from before this has other bytes there: dropped the same way. */
+#define DS4_KVSTORE_PREFIX_HASH_BYTES 8u
+typedef struct {
+    uint64_t v[4], len, seed;
+    uint8_t buf[32];
+    size_t used;
+} ds4_kvstore_xxh64;
+void ds4_kvstore_xxh64_init(ds4_kvstore_xxh64 *x, uint64_t seed);
+void ds4_kvstore_xxh64_update(ds4_kvstore_xxh64 *x, const void *data, size_t len);
+uint64_t ds4_kvstore_xxh64_final(const ds4_kvstore_xxh64 *x);
+/* the hash of the next `bytes` bytes of fp; false = could not read them all */
+bool ds4_kvstore_prefix_hash(FILE *fp, uint64_t bytes,
+                             const uint8_t header[DS4_KVSTORE_FIXED_HEADER],
+                             const char *text, size_t text_len, uint64_t *out);
+/* the whole check, fp just behind the text; true leaves fp at the payload */
+bool ds4_kvstore_prefix_file_ok(FILE *fp, const char *text, size_t text_len);
 
 typedef enum {
     DS4_KVSTORE_LOG_DEFAULT,
@@ -79,6 +125,9 @@ typedef struct {
     int continued_interval_tokens;
     int boundary_trim_tokens;
     int boundary_align_tokens;
+    /* qwen_ios prefix KV: minimum length of a reason=prefix entry (store and
+     * load); 0 turns prefix entries off. */
+    int prefix_min_tokens;
 } ds4_kvstore_options;
 
 typedef struct {
@@ -91,6 +140,9 @@ typedef struct {
     uint8_t model_fp[DS4_MODEL_FP_BYTES];
     bool legacy_logged;
     ds4_kvstore_options opt;
+    /* qwen_ios: find only reason=prefix entries (set around a helper session's
+     * load: every other kind is matched by text alone, without the token check). */
+    bool prefix_only;
     int continued_last_store_tokens;
     /* sha of the checkpoint this store wrote last: never an eviction victim
      * (it is the conversation the user is in, or just left). */
@@ -128,7 +180,9 @@ typedef struct {
     uint8_t quant_bits;
     uint8_t ext_flags;
     double load_ms;
+    double hash_ms;      /* reason=prefix: the part of load_ms spent on the hash */
     char *path;
+    uint8_t reason;   /* qwen_ios: header reason of the loaded entry */
 } ds4_kvstore_load_result;
 
 ds4_kvstore_options ds4_kvstore_default_options(void);
@@ -148,6 +202,16 @@ void ds4_kvstore_bind_model(ds4_kvstore *kc, ds4_engine *engine);
  * files; DS4_TEST_KV_IGNORE_MODEL_ID=1 skips the identity compare: the
  * known-bad control of the model-mismatch tests.) */
 bool ds4_kvstore_entry_model_ok(const ds4_kvstore *kc, const ds4_kvstore_entry *e);
+/* qwen_ios: fold the numerics tag (DS4_KVSTORE_NUMERICS_TAG, or the test
+ * override) into a model fingerprint. */
+void ds4_kvstore_fold_numerics_tag(uint8_t fp[DS4_MODEL_FP_BYTES]);
+/* qwen_ios: hash of the prefill chunk and of every DS4_QWEN4_* / DS4_METAL_*
+ * variable in envp, in any order.  All count unless listed in ds4_kvstore.c as
+ * unable to change what is computed, so a new switch is safe by default. */
+uint64_t ds4_kvstore_run_config(char *const *envp, uint32_t prefill_chunk);
+/* qwen_ios prefix KV: the smallest token count an entry of this reason may
+ * have to be stored or loaded. */
+int ds4_kvstore_min_tokens_for_reason(const ds4_kvstore *kc, uint8_t reason);
 void ds4_kvstore_clear(ds4_kvstore *kc);
 void ds4_kvstore_entry_free(ds4_kvstore_entry *e);
 
