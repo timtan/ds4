@@ -10,7 +10,8 @@ facts:  what a cut costs without the new fields: where a cut read resumes, what 
         is free, whether max_tokens 0 only reads, whether the fixed text comes back from its prefix file.
 cut:    the main conversation cut while it reads (max_tokens 0, its system prompt loaded from the prefix file), then the same
         request, and in a second conversation the next turn at once (the user interrupts): against runs that were never cut.
-        OLD, known-bad: nothing is kept (DS4_QWEN_IOS_BG_CHUNK_SAVE=0) | PERTURB, known-bad: what is kept is not what was read.
+        OLD, known-bad: nothing is kept (DS4_QWEN_IOS_BG_CHUNK_SAVE=0) | NOSTOP,
+        known-bad: the resumed read skips the stop of the cold checkpoint (other chunks) | PERTURB, known-bad: what is kept is not what was read.
 keep:   KEEP main turns carry ds4_keep_helper | NOKEEP they do not (known-bad for the re-read) | ALONE the same main turns
         with no sub-agent | POLLUTE known-bad for "main is not changed".
 strict: no helper can be made (DS4_QWEN_IOS_HELPER_NO_CAP=1): STRICT is answered 503 and main's state hash stays | LOOSE,
@@ -244,6 +245,7 @@ def cut_arm(a, name, cut, env=None):
 def part_cut(a):
     return {"CUT": cut_arm(a, "CUT", True), "WHOLE": cut_arm(a, "WHOLE", False),
             "OLD": cut_arm(a, "OLD", True, {"DS4_QWEN_IOS_BG_CHUNK_SAVE": "0"}),
+            "NOSTOP": cut_arm(a, "NOSTOP", True, {"DS4_TEST_KV_PREFIX_NO_COLD": "1"}),
             "PERTURB": cut_arm(a, "PERTURB", True, {"DS4_QWEN_IOS_TEST_PERTURB_KEPT": "1"})}
 
 
@@ -325,13 +327,13 @@ def judge(out):
               [h[3] for h in L["sub"]["hash"]] == ["CHANGED"], L["sub"]["hash"])
         check("strict: known-bad: main then reads again", L["main1"]["cached"] < L["main0"]["prompt"], L["main1"]["cached"])
     if "cut" in parts:
-        C, W, O, P = (parts["cut"]["runs"][k] for k in ("CUT", "WHOLE", "OLD", "PERTURB"))
+        C, W, O, P, N = (parts["cut"]["runs"][k] for k in ("CUT", "WHOLE", "OLD", "PERTURB", "NOSTOP"))
+        check("cut: known-bad: other chunks after the cut are seen", not same(N["same"], W["same"]) and not same(N["next"], W["next"]))
         for key in ("same", "next", "sub"):
             base = W[key]["cached"] or 0
             check(f"cut {key}: cut while reading; the uncut run loaded the prefix file", C[f"{key}_cut"]["was_cut"] and C[f"{key}_cut"]["pieces"] == 0 and base > 256, base)
             check(f"cut {key}: goes on at a chunk boundary", resumes(C[key], base), C[key]["cached"])
-            check(f"cut {key}: every token as in the run that was not cut", C[key]["text"] == W[key]["text"] != "" and C[key]["completion"] == W[key]["completion"],
-                  "last logits " + ("equal" if C[key]["lh"][-1:] == W[key]["lh"][-1:] else "differ"))
+            check(f"cut {key}: every token as in the run that was not cut", same(C[key], W[key]) and C[key]["completion"] == W[key]["completion"])
             check(f"cut {key}: known-bad: nothing kept, all read again", O[key]["cached"] in (0, base) and O[f"{key}_cut"]["was_cut"], O[key]["cached"])
             check(f"cut {key}: known-bad: a changed kept session is seen", resumes(P[key], base) and P[key]["text"] != W[key]["text"], P[key]["cached"])
         check("cut: no prefix file was dropped; known-bad drops them", C["discarded"] == 0 and O["discarded"] > 0 and P["perturbed"] == 3, (C["discarded"], O["discarded"], P["perturbed"]))

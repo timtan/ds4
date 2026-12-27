@@ -10238,6 +10238,9 @@ struct server_slot {
     live_tool_state anthropic_live;
     visible_live_state thinking_live;
     int continued_last_store_tokens;
+    /* qwen_ios: the prefill of a conversation's first request was stopped and
+     * kept at this many tokens (prefill_stopped); 0 = none.  See resumes_first_turn. */
+    int first_turn_kept_at;
     /* Wall time of the last completed job on this slot, stamped by the slot
      * worker; drives the staleness tiers in job_slot_score(). */
     time_t last_used;
@@ -10810,6 +10813,7 @@ struct job {
      * total at that moment (see prefill_stopped) */
     int bg_kept_tokens;
     uint64_t bg_kept_refused;
+    bool first_turn;   /* qwen_ios: the prefill starts a conversation (nothing cached, a prefix entry, or resumes_first_turn) */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
@@ -11895,8 +11899,9 @@ static int kv_cache_chat_anchor_pos(const kv_disk_cache *kc,
 }
 
 /* The cold checkpoint of a request that starts a conversation; 0 = none.  A
- * request that continues from a prefix entry (qwen_ios) starts one just as a
- * cached == 0 request does.  The next turn needs the checkpoint, also when it
+ * request that continues from a prefix entry (qwen_ios), or from its own prefill
+ * that was stopped (resumes_first_turn), starts one just as a cached == 0
+ * request does (from_prefix).  The next turn needs the checkpoint, also when it
  * ends in this request's own text: after a thinking or a stopped answer the
  * live session does not match the history the client sends, and after an engine
  * restart there is no live session.  prefix_pos: the session is already there;
@@ -11913,6 +11918,14 @@ static int kv_cache_cold_len(const kv_disk_cache *kc, const ds4_tokens *prompt,
     return len > prefix_pos ? len : 0;
 }
 
+
+/* The live tokens this request continues from are a conversation's first prefill
+ * that was stopped and kept.  It then stops at the same points as if it had never
+ * been stopped (prefix entries, cold checkpoint): the same chunks, so the same
+ * answer, and the next turns find their checkpoint. */
+static bool resumes_first_turn(const server_slot *slot, int cached, int disk_cached) {
+    return slot->first_turn_kept_at > 0 && cached == slot->first_turn_kept_at && disk_cached == 0;
+}
 
 static int kv_cache_continued_store_target(const kv_disk_cache *kc, int live_tokens) {
     return ds4_kvstore_continued_store_target(kc, live_tokens);
@@ -14868,7 +14881,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * recurring fixed prefixes of this prompt and store each as a reason=prefix
      * entry, so a later request with the same prefix loads it instead of
      * prefilling it.  Only on the request's canonical tokens (no live / disk
-     * text-tier rebuild in front) and only from nothing or from a prefix entry:
+     * text-tier rebuild in front) and only from nothing, from a prefix entry or
+     * from this same prefill stopped earlier:
      * after any other start the state at a boundary was computed in other
      * chunks, or comes from a file without a content hash.  The split points
      * do not depend on what is on disk, so a prefix loaded later is exactly
@@ -14876,7 +14890,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     int prefix_pts[2] = {0, 0};
     int n_prefix = 0;
     const bool from_prefix = disk_cached > 0 && disk_cache_reason == DS4_KVSTORE_REASON_PREFIX;
-    if (!multimodal && (cached == 0 || from_prefix) &&
+    const bool resumed = !multimodal && resumes_first_turn(slot, cached, disk_cached);
+    j->first_turn = !multimodal && (cached == 0 || from_prefix || resumed);
+    slot->first_turn_kept_at = 0;
+    if (j->first_turn &&
         slot_prefix_kv(s, slot) && qwen_ios_prefix_kv_on(s) &&
         prompt_for_sync->len == j->req.prompt.len &&
         (prompt_for_sync == &j->req.prompt ||
@@ -14924,7 +14941,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     /* DS4_TEST_KV_PREFIX_NO_COLD=1 (known-bad): no cold checkpoint where prefix KV applies */
     const int cold_store_len = multimodal || !slot_kv_disk(s, slot) ||
         ((from_prefix || n_prefix > 0) && qwen_ios_test_env_on("DS4_TEST_KV_PREFIX_NO_COLD")) ? 0 :
-        kv_cache_cold_len(&s->kv, prompt_for_sync, cached, from_prefix, prefix_pos,
+        kv_cache_cold_len(&s->kv, prompt_for_sync, cached, from_prefix || resumed, prefix_pos,
                           ds4_token_user(s->engine), ds4_token_assistant(s->engine));
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {
@@ -16158,6 +16175,7 @@ static int prefill_stopped(server *s, server_slot *slot, job *j, uint64_t lc_syn
         return 0;
     }
     j->bg_kept_tokens = kept;
+    slot->first_turn_kept_at = j->first_turn ? kept : 0;
     j->bg_kept_refused = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
     if (job_cancelled(j)) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: client hung up during prefill; session kept at %d tokens (last completed prefill chunk)", kept);
@@ -19595,6 +19613,12 @@ static void test_qwen_ios_prefill_stopped(void) {
         g_app_state = state0;
         pthread_mutex_destroy(&j.mu);
     }
+    /* the next request goes on as that first turn only from exactly the kept live tokens */
+    server_slot k = {0};
+    TEST_ASSERT(!resumes_first_turn(&k, 0, 0));
+    k.first_turn_kept_at = 877;
+    TEST_ASSERT(resumes_first_turn(&k, 877, 0));
+    TEST_ASSERT(!resumes_first_turn(&k, 365, 0) && !resumes_first_turn(&k, 877, 877));
     /* dropped: the file and the session, whatever the reason (this session reports no boundary) */
     for (int rc = 1; rc <= 2; rc++) {
         char path[] = "/tmp/ds4-stopped-test.XXXXXX";
