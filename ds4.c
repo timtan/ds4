@@ -76509,7 +76509,7 @@ static DS4_MAYBE_UNUSED uint64_t qwen4_decode_borrow_bytes(
     }
     const uint64_t addresses = ds4_mul_sat_u64(DS4_N_EXPERT, 3u * sizeof(uint64_t));
     const uint64_t keep = ds4_mul_sat_u64(ds4_add_sat_u64(
-        ds4_mul_sat_u64(max_expert, 3u * DS4_N_EXPERT_USED), addresses), 2u);
+        ds4_mul_sat_u64(max_expert, 4u * DS4_N_EXPERT_USED), addresses), 2u);
     return staging > keep ? staging - keep : 0;
 }
 
@@ -79705,6 +79705,8 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             e->qwen4_shared_workspace = xcalloc(1, sizeof(*e->qwen4_shared_workspace));
             const uint64_t arena = qwen4_graph_scratch_bytes(&s->qwen4_graph);
             qwen4_graph_transfer_scratch(e->qwen4_shared_workspace, &s->qwen4_graph);
+            /* probe: the native batch forwards through the arena graph */
+            e->qwen4_shared_workspace->ssd_streaming = e->ssd_streaming;
             fprintf(stderr,
                     "ds4: shared Qwen3.8 session transients: cap=%u, %.2f GiB once; "
                     "each further session costs its caches only\n",
@@ -86506,12 +86508,14 @@ static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int c
                                                    const ds4_engine *e, bool speculative) {
     const char *env = getenv("DS4_QWEN4_SESSION_BATCH");
     if (!items || !e || (env && env[0] && strcmp(env, "0") == 0) ||
-        count < 2 || count > QWEN4_BATCH_MAX_ROWS || e->ssd_streaming ||
+        count < 2 || count > QWEN4_BATCH_MAX_ROWS ||
+        (e->ssd_streaming && !(getenv("DS4_QWEN_IOS_STREAM_BATCH") && count == 2)) ||
         !e->qwen4_shared_workspace) {
         return false;
     }
     const ds4_qwen4_gpu_graph *arena = e->qwen4_shared_workspace;
     if (arena->cap_tokens < (uint32_t)count) return false;
+    if (speculative && g_qwen4_paged_graphs) return false;
     if (speculative) {
         const uint64_t rows = 2u * (uint32_t)count;
         const uint64_t projection = rows * (DS4_N_HC + 1u) * DS4_N_EMBD * sizeof(float);

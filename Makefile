@@ -1768,3 +1768,6 @@ qwen4-rocm-qa-build:
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)" \
 		NVCC="$(HIPCC)" NVCCFLAGS="$(ROCM_CFLAGS)" CUDA_LDLIBS="$(ROCM_LDLIBS)"
+
+tests/qwen_ios_dual_probe: tests/qwen_ios_dual_probe.c $(CORE_OBJS)
+	$(CC) $(CFLAGS) -I. -o $@ tests/qwen_ios_dual_probe.c $(CORE_OBJS) $(METAL_LDLIBS)

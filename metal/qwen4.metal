@@ -2855,12 +2855,12 @@ struct ds4_metal_args_qwen4_moe {
     uint32_t shared_type;
     uint32_t shared_row_bytes;
     uint32_t n_total_expert;
-    uint32_t slot_mask[3]; /* per-token routed/shared slots for SSD split passes */
+    uint32_t slot_mask[4]; /* per-token routed/shared slots for SSD split passes */
     uint32_t masked_tokens; /* zero disables masking; an empty enabled row skips all slots */
     uint32_t list_cap;     /* grouped kernels: row stride of the per-expert pair lists */
     uint32_t n_hc;         /* kernel_qwen4_moe_down_reduce only, 0 elsewhere; mirrors qwen4_moe_args in ds4_metal.m */
 };
-static_assert(sizeof(ds4_metal_args_qwen4_moe) == 72u, "Qwen MoE host/Metal argument layout");
+static_assert(sizeof(ds4_metal_args_qwen4_moe) == 80u, "Qwen MoE host/Metal argument layout");
 
 /* SSD split launches compact the grid, but all addressing keeps the original
  * routed/shared slot. Resident specializations eliminate this remapping. */
@@ -2868,7 +2868,7 @@ static inline uint qwen4_moe_slot(constant ds4_metal_args_qwen4_moe &args,
                                   uint grid_slot, uint token) {
     if (is_function_constant_defined(qwen4_expert_addresses) && qwen4_expert_addresses) {
         if (args.masked_tokens) {
-            if (token >= args.masked_tokens || token >= 3u) return 0xffffffffu;
+            if (token >= args.masked_tokens || token >= 4u) return 0xffffffffu;
             uint mask = args.slot_mask[token];
             for (uint i = 0; i < grid_slot && mask; i++) mask &= mask - 1u;
             return mask ? ctz(mask) : 0xffffffffu;

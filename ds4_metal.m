@@ -52144,7 +52144,7 @@ typedef struct {
     __strong NSSet<id<MTLBuffer>> *pending;
     ds4_gpu_stream_expert_cache_entry *entries[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
     uint32_t n_entries;
-    uint32_t slot_mask[3], masked_tokens;
+    uint32_t slot_mask[4], masked_tokens;
     bool addresses;
     const uint32_t *frequency;  /* validated CPU routing counts, scoped to this call */
     /* CPU-only immutable pass counts. Never bound or dereferenced by a GPU;
@@ -52501,13 +52501,13 @@ typedef struct {
     uint32_t n_tokens, n_slots, in_dim, out_rows, weight_type, row_bytes;
     uint64_t expert_bytes;
     uint32_t has_shared, shared_type, shared_row_bytes, n_total_expert;
-    uint32_t slot_mask[3], masked_tokens;
+    uint32_t slot_mask[4], masked_tokens;
     uint32_t list_cap, n_hc;
 } qwen4_moe_args;
-_Static_assert(sizeof(qwen4_moe_args) == 72u, "Qwen MoE host/Metal argument layout");
+_Static_assert(sizeof(qwen4_moe_args) == 80u, "Qwen MoE host/Metal argument layout");
 _Static_assert(offsetof(qwen4_moe_args, slot_mask) == 48u, "Qwen MoE slot-mask offset");
-_Static_assert(offsetof(qwen4_moe_args, masked_tokens) == 60u, "Qwen MoE masked-token offset");
-_Static_assert(offsetof(qwen4_moe_args, list_cap) == 64u, "Qwen MoE grouped-list offset");
+_Static_assert(offsetof(qwen4_moe_args, masked_tokens) == 64u, "Qwen MoE masked-token offset");
+_Static_assert(offsetof(qwen4_moe_args, list_cap) == 68u, "Qwen MoE grouped-list offset");
 
 /* Handshake mode 2 (DS4_QWEN4_EVENT_HANDSHAKE=2): while active, each MoE
  * decode dispatch copies its arguments into buf at base + n * REC_BYTES and
@@ -54782,7 +54782,7 @@ typedef struct {
     const int32_t *ids;
     uint32_t gate_type, down_type, n_tokens, n_slots, in_dim, ff_dim, shared_type, shared_down_type;
     uint64_t shared_gate_offset, shared_up_offset, shared_down_offset;
-    uint32_t resident_mask[3], missing_mask[3];
+    uint32_t resident_mask[4], missing_mask[4];
     double resident_ms, missing_t0;
     bool started, split, missing_mid_submitted;
     qwen4_moe_half_pass *half_pass;
@@ -55119,7 +55119,7 @@ static int qwen4_pf_contains(const int32_t *ids, uint32_t n, int32_t e) {
  * prefetch (DS4_QWEN4_PREFETCH) from evicting them while the MoE runs.
  * Routing, kernels and arithmetic are those of the default path's all-cached
  * case, so outputs are unchanged. */
-enum { QWEN4_HS_QUEUE = 256, QWEN4_HS_MAX_T = 3 };
+enum { QWEN4_HS_QUEUE = 256, QWEN4_HS_MAX_T = 4 };
 typedef struct {
     ds4_gpu_stream_expert_table table;
     const ds4_gpu_tensor *selected;
@@ -55993,7 +55993,7 @@ static void qwen4_hs2_write_pass(const qwen4_hs_job *job, uint32_t pass, const u
     for (uint32_t i = 0; i < job->n_rec[pass]; i++) {
         char *rec = base + job->rec[pass][i];
         qwen4_moe_args *a = (qwen4_moe_args *)rec;
-        for (uint32_t t = 0; t < 3u; t++) a->slot_mask[t] = t < job->n_tokens ? m[t] : 0u;
+        for (uint32_t t = 0; t < 4u; t++) a->slot_mask[t] = t < job->n_tokens ? m[t] : 0u;
         a->masked_tokens = job->n_tokens;
         ((uint32_t *)(rec + QWEN4_HS2_GRID_OFF))[1] = slots;
     }
@@ -56076,7 +56076,7 @@ static int qwen4_hs2_service_one(int blocking) {
     int32_t pf_pred[QWEN4_PF_MAX];
     uint32_t pf_n_pred = 0;
     const uint32_t routed = (1u << job->n_slots) - 1u;
-    uint32_t mask_a[3] = {0}, mask_b[3] = {0};
+    uint32_t mask_a[4] = {0}, mask_b[4] = {0};
     int released_a = 0, split = 0;
     double t_release = 0.0;
     @autoreleasepool {
@@ -56264,7 +56264,7 @@ static int qwen4_hs2_service_one(int blocking) {
             /* Never let the GPU read an expert slot not known to be valid:
              * skip every slot not yet released.  The call reports failure. */
             qwen4_hs_set_failed();
-            const uint32_t zero[3] = {0};
+            const uint32_t zero[4] = {0};
             if (!released_a) qwen4_hs2_write_pass(job, 1u, zero);   /* else pass A may be running */
             qwen4_hs2_write_pass(job, 2u, zero);
             qwen_ios_cache_audit("hs2fail");
@@ -56470,7 +56470,7 @@ static int qwen4_hs2_encode(
             .table = table, .addresses = true,
             .gate = job->addr[0], .up = job->addr[1], .down = job->addr[2],
             .pending = qwen4_hs_slab_set(),
-            .masked_tokens = n_tokens, .slot_mask = { full, full, full },
+            .masked_tokens = n_tokens, .slot_mask = { full, full, full, full },
         };
         job->slab_count = g_qwen4_hs_slab_count;
         g_qwen4_stream_weights = &stream;
@@ -56513,7 +56513,7 @@ static int qwen4_hs2_encode(
             if (job->n_rec[pass] == 0) ok = 0;
             if (pass == 0u) {
                 /* known now, written before the commit */
-                uint32_t ms[3] = {0};
+                uint32_t ms[4] = {0};
                 for (uint32_t t = 0; t < n_tokens && job->shared; t++) ms[t] = 1u << n_slots;
                 qwen4_hs2_write_pass(job, 0u, ms);
             }
@@ -56523,7 +56523,7 @@ static int qwen4_hs2_encode(
     }
     /* A failed encode left records of unknown masks: skip everything. */
     if (!ok) {
-        const uint32_t zero[3] = {0};
+        const uint32_t zero[4] = {0};
         qwen4_hs2_write_pass(job, 0u, zero);
         qwen4_hs2_write_masks(job, zero, zero);
     }
@@ -57421,7 +57421,7 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         g_qwen4_decode_cbs0 = g_gpu_busy_cbs;
         if (hb && !g_batch_cb && !ds4_gpu_begin_commands()) return 0;
     }
-    if (table->layer == 0u && n_tokens <= 3u) {
+    if (table->layer == 0u && n_tokens <= 4u) {
         /* test hook: DS4_QWEN_IOS_TEST_CAP=<experts> requests a cap after 16 decode steps */
         static int test_steps = -1;
         static uint32_t test_cap;
@@ -57480,11 +57480,11 @@ int ds4_gpu_qwen4_moe_stream_tensor(
     }
     /* DS4_QWEN4_DECODE_BORROW: give the prefill reserve back before any
      * prefill-shaped MoE call; lend it again at the next decode step. */
-    if (g_qwen_ios_borrow_active && (mm || n_tokens > 3u) && !qwen_ios_borrow_release()) return 0;
+    if (g_qwen_ios_borrow_active && (mm || n_tokens > 4u) && !qwen_ios_borrow_release()) return 0;
     /* Not in batched mode: lending / releasing mutates the slab table and
      * syncs the GPU, which must not run beside another slot's forward
      * (DeepSeek review round 4). */
-    if (g_qwen_ios_borrow_bytes && !g_qwen_ios_caps_disabled && !mm && n_tokens <= 3u && table->layer == 0u)
+    if (g_qwen_ios_borrow_bytes && !g_qwen_ios_caps_disabled && !mm && n_tokens <= 4u && table->layer == 0u)
         qwen_ios_borrow_try_activate();
     if (n_tokens == 1u && table->layer == 0u) {
         /* qwen_ios diagnostic: DS4_QWEN4_DEBUG_SLEEP_US idles the host (and so
@@ -57657,7 +57657,7 @@ int ds4_gpu_qwen4_moe_stream_tensor(
                 table->gate_expert_bytes, table->down_expert_bytes,
                 &gate, &up, &down, stream.entries, &stream.n_entries,
                 &prepared_unique, &overflow_gate, &overflow_up, &overflow_down, false,
-                (n_tokens <= 3u || mm) ?
+                (n_tokens <= 4u || mm) ?
                     qwen4_stream_mid_before_read : NULL, &overlap,
                 mm ? qwen4_stream_missing_gate_up_ready : NULL);
         g_stream_prefill_batch_selected_addr_building--;
