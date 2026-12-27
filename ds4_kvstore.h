@@ -28,6 +28,8 @@
 #define DS4_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
 #define DS4_KVSTORE_EXT_THINKING_VISIBLE  (1u << 2)
 #define DS4_KVSTORE_EXT_SESSION_TITLE     (1u << 3)
+/* qwen_ios: a conversation's first prefill, stopped before its end (ds4_server.c resumes_first_turn) */
+#define DS4_KVSTORE_EXT_FIRST_TURN_PART   (1u << 4)
 
 typedef enum {
     DS4_KVSTORE_REASON_UNKNOWN   = 0,
