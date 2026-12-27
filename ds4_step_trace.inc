@@ -32,7 +32,8 @@
  *     raw, adj  top 20 [id, logit] before / after the penalty (adj is null
  *             when the penalty is zero: same as raw)
  *     eos     raw logit of the eos token
- *     s       [temperature, top_k, top_p, min_p];  rng  state before the draw
+ *     s       [temperature, top_k, top_p, min_p];  rng  state before the draw,
+ *             null at temperature 0 (nothing is drawn; drafts then have s = 0s)
  *     routes  whether <file>.routes has this step's experts
  *     p, n and h_cut are null for top_k <= 0 (full-vocabulary sampling).
  *   {"type":"drop","req","seq","pos","attempt","status":"rewound","why"}
@@ -337,7 +338,7 @@ static void step_trace_step(ds4_session *s, const float *raw, const int *pending
     }
     /* the truncation of sample_top_p_min_p, on the same float arithmetic */
     int n = 1;
-    double p = 1.0, hc = 0.0;
+    double p = ac[0].id == token, hc = 0.0;   /* temperature 0: all on the best one */
     if (temperature > 0.0f && !full) {
         if (top_p <= 0.0f || top_p > 1.0f) top_p = 1.0f;
         if (min_p < 0.0f) min_p = 0.0f;
@@ -390,8 +391,10 @@ static void step_trace_step(ds4_session *s, const float *raw, const int *pending
         const int eos = ds4_token_eos(s->engine);
         if (eos >= 0 && (uint32_t)eos < V && isfinite(raw[eos])) fprintf(f, ",\"eos\":%.9g", (double)raw[eos]);
         else fputs(",\"eos\":null", f);
-        fprintf(f, ",\"s\":[%.9g,%d,%.9g,%.9g],\"rng\":\"%016llx\",\"routes\":%s}\n",
-                (double)temperature, top_k, (double)top_p, (double)min_p, (unsigned long long)rng, routes ? "true" : "false");
+        fprintf(f, ",\"s\":[%.9g,%d,%.9g,%.9g],\"rng\":", (double)temperature, top_k, (double)top_p, (double)min_p);
+        if (temperature > 0.0f) fprintf(f, "\"%016llx\"", (unsigned long long)rng);
+        else fputs("null", f);
+        fprintf(f, ",\"routes\":%s}\n", routes ? "true" : "false");
         if (fflush(f) != 0 || ferror(f) || (g_step_trace.fr && (fflush(g_step_trace.fr) != 0 || ferror(g_step_trace.fr))))
             step_trace_fail("write");
     }
