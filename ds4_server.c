@@ -839,6 +839,13 @@ typedef struct {
      * --batched-session routes by it (see request_pinned_slot). */
     bool ds4_slot_set;
     int ds4_slot;
+    /* qwen_ios (chat completions, --helper-on-demand): "ds4_keep_helper" on a
+     * main request: a live helper session is not ended for it (a sub-agent
+     * that was cut goes on from what it had read).  "ds4_slot_strict" with
+     * "ds4_slot": 1: 503 when there is no helper session, instead of running
+     * on the main session (which replaces its KV). */
+    bool ds4_keep_helper;
+    bool ds4_slot_strict;
     /* qwen_ios prefix KV: "ds4_fixed_prefix" (chat completions): the text the
      * first user message starts with in every request of this kind (a task
      * template up to the user's own words).  NULL = none named. */
@@ -1028,6 +1035,14 @@ static bool ds4_slot_value_valid(double v, int *out) {
 static bool parse_ds4_slot_value(const char **p, int *out) {
     double v = 0.0;
     return p && json_number(p, &v) && ds4_slot_value_valid(v, out);
+}
+
+static bool is_helper_flag(const char *key) {
+    return !strcmp(key, "ds4_keep_helper") || !strcmp(key, "ds4_slot_strict");
+}
+
+static bool parse_helper_flag(const char *key, const char **p, request *r) {
+    return json_bool(p, !strcmp(key, "ds4_keep_helper") ? &r->ds4_keep_helper : &r->ds4_slot_strict);
 }
 
 static bool parse_ignore_eos_value(const char **p, request *r) {
@@ -4470,6 +4485,11 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             }
         } else if (!strcmp(key, "ds4_fixed_prefix")) {
             if (!json_string_replace(&p, &r->fixed_prefix)) {
+                free(key);
+                goto bad;
+            }
+        } else if (is_helper_flag(key)) {
+            if (!parse_helper_flag(key, &p, r)) {
                 free(key);
                 goto bad;
             }
@@ -16360,7 +16380,8 @@ static void qwen_ios_idle_cap_detach(void) {
  * worker ends it, in order: the app left the foreground since it began;
  * DS4_QWEN_IOS_HELPER_PER_JOB=1 (known-bad: per-job begin / end, every step
  * re-prefills) right after a job; the next job is a main job (ended before it
- * runs); nothing queued for DS4_QWEN_IOS_HELPER_IDLE_S (default 20) s.
+ * runs) without "ds4_keep_helper"; nothing queued for DS4_QWEN_IOS_HELPER_IDLE_S
+ * (default 20) s since the last job, a main job it was kept for included.
  * Shutdown / model switch is not decided here: dequeue returns no job once
  * s->stopping is set, and server_close_resources ends a live helper
  * (HELPER_END_STOP) after the worker has exited. */
@@ -16379,8 +16400,8 @@ static const char *helper_end_reason_name(helper_end_reason_t r) {
     }
 }
 
-/* next_job: -1 nothing queued, 0 a main job, 1 a helper job; after_job: the
- * check right after a helper job finished. */
+/* next_job: -1 nothing queued, 0 a main job, 1 a helper job, 2 a main job with
+ * "ds4_keep_helper"; after_job: the check right after a job finished. */
 static helper_end_reason_t helper_end_reason(bool live, bool app_left, bool per_job,
                                              bool after_job, int next_job, double idle_s, double timeout_s) {
     if (!live) return HELPER_KEEP;
@@ -16395,7 +16416,7 @@ static _Atomic uint64_t g_app_left_gen;   /* +1 each time the app enters the bac
                                            * state 1 is also Control Center / banners / the app switcher) */
 static _Atomic int g_helper_live_flag;    /* a live on-demand helper session exists (set / cleared by its owner) */
 static uint64_t g_helper_app_gen;         /* g_app_left_gen when the live helper began */
-static double g_helper_last_used;         /* worker: when the live helper last finished a job */
+static double g_helper_last_used;         /* worker: when the last job finished while the helper was live */
 
 /* Read from the worker and from the app's background thread: the flag, not
  * the session pointer, is the shared state. */
@@ -16713,16 +16734,54 @@ static bool helper_bg_no_refuse(void) {
  * in the foreground, the state changed before this point) never begins a
  * helper there, nor runs on main: it is answered 503 "app in background", the
  * job completed and the engine released; NULL is returned.  A live helper
- * keeps its job (the prefill stops on the background state itself). */
+ * keeps its job (the prefill stops on the background state itself).
+ * "ds4_slot_strict": where the job would run on main (no helper configured, or
+ * none could be begun) it is answered 503 "helper session unavailable" the
+ * same way, and main is not touched. */
 static server_slot *helper_job_slot(server *s, job *j, server_slot *slot, bool on_demand) {
-    if (!on_demand || helper_live(s)) return slot;
-    if (app_backgrounded() && !helper_bg_no_refuse()) {
-        http_error(j->fd, s->enable_cors, 503, "app in background");
-        job_complete(j);
-        worker_release();
-        return NULL;
+    const bool strict = j->req.ds4_slot_strict && j->req.ds4_slot_set && j->req.ds4_slot == 1;
+    const char *refuse = NULL;
+    if (on_demand && !helper_live(s)) {
+        if (app_backgrounded() && !helper_bg_no_refuse()) refuse = "app in background";
+        else if (!helper_on_demand_begin(s)) slot = &s->slots[0];
     }
-    return helper_on_demand_begin(s) ? slot : &s->slots[0];
+    if (!refuse && strict && slot != s->helper) refuse = "helper session unavailable";
+    if (!refuse) return slot;
+    http_error(j->fd, s->enable_cors, 503, refuse);
+    job_complete(j);
+    worker_release();
+    return NULL;
+}
+
+/* The job j is about to run on `slot` (worker): end a live helper it does not keep. */
+static void helper_before_job(server *s, const job *j, const server_slot *slot) {
+    if (!helper_live(s)) return;
+    const int next = slot == s->helper ? 1 : j->req.ds4_keep_helper ? 2 : 0;
+    const helper_end_reason_t why = helper_end_reason(
+        true, g_app_left_gen != g_helper_app_gen, helper_per_job(), false, next, 0.0, helper_idle_timeout_s());
+    if (why != HELPER_KEEP) helper_end_logged(s, why);
+}
+
+/* A job finished (worker, still holding the engine) with a live helper: its own
+ * or a main job it was kept for.  Idle time counts from here.  It ends now for
+ * the per-job known-bad, or when the app went to the background meanwhile (the
+ * app's own end in ds4_server_app_state may have timed out). */
+static void helper_after_job(server *s) {
+    if (!helper_live(s)) return;
+    g_helper_last_used = now_sec();
+    const helper_end_reason_t why = helper_end_reason(
+        true, g_app_left_gen != g_helper_app_gen, helper_per_job(), true, -1, 0.0, helper_idle_timeout_s());
+    if (why != HELPER_KEEP) helper_end_logged(s, why);
+}
+
+/* DS4_QWEN_IOS_TEST_HASH_MAIN=1 (see worker_main): main's state after the job against h0 */
+static void test_log_main_hash(server *s, uint64_t h0, const char *job_kind) {
+    if (!h0) return;
+    pthread_mutex_lock(&s->inference_mu);
+    const uint64_t h1 = ds4_session_qwen_ios_state_hash(s->slots[0].session);
+    pthread_mutex_unlock(&s->inference_mu);
+    server_log(DS4_LOG_DEFAULT, "ds4-server: TEST main state hash around %s job: %016llx -> %016llx %s",
+               job_kind, (unsigned long long)h0, (unsigned long long)h1, h0 == h1 ? "equal" : "CHANGED");
 }
 
 static void *worker_main(void *arg) {
@@ -16732,24 +16791,23 @@ static void *worker_main(void *arg) {
         if (!j) break;
         server_slot *slot = job_slot_single(s, j);
         const bool on_demand = slot == s->helper && s->helper_on_demand;
-        if (helper_live(s)) {   /* a main job ends the live helper before it runs */
-            const helper_end_reason_t why = helper_end_reason(
-                true, g_app_left_gen != g_helper_app_gen, helper_per_job(), false,
-                slot == s->helper ? 1 : 0, 0.0, helper_idle_timeout_s());
-            if (why != HELPER_KEEP) helper_end_logged(s, why);
-        }
+        helper_before_job(s, j, slot);
         debug_job_boundary("before");
-        /* DS4_QWEN_IOS_TEST_HASH_MAIN=1: hash the main session around every helper job */
+        /* DS4_QWEN_IOS_TEST_HASH_MAIN=1: hash the main session around every
+         * "ds4_slot": 1 job, also one that is refused or falls back to main */
         static int hash_main = -1;
         if (hash_main < 0) { const char *e = getenv("DS4_QWEN_IOS_TEST_HASH_MAIN"); hash_main = e && !strcmp(e, "1"); }
         uint64_t main_hash0 = 0;
-        if (hash_main && slot == s->helper && s->slots[0].session) {
+        if (hash_main && j->req.ds4_slot_set && j->req.ds4_slot == 1 && s->slots[0].session) {
             pthread_mutex_lock(&s->inference_mu);
             main_hash0 = ds4_session_qwen_ios_state_hash(s->slots[0].session);
             pthread_mutex_unlock(&s->inference_mu);
         }
         slot = helper_job_slot(s, j, slot, on_demand);
-        if (!slot) continue;   /* answered 503 "app in background" */
+        if (!slot) {   /* answered 503 (helper_job_slot); j is gone */
+            test_log_main_hash(s, main_hash0, "refused");
+            continue;
+        }
         g_resp_extra_header = !j->req.ds4_slot_set || j->req.ds4_slot != 1 ? NULL :
                               s->helper && slot == s->helper ? "X-Ds4-Helper: helper\r\n"
                                                              : "X-Ds4-Helper: fallback\r\n";
@@ -16772,16 +16830,7 @@ static void *worker_main(void *arg) {
          * tiers read the slot's rendered-text cache and activity stamp. */
         slot_refresh_live_text(s, slot);
         slot->last_used = time(NULL);
-        if (on_demand && slot == s->helper) {
-            g_helper_last_used = now_sec();
-            /* after a helper job (the worker still holds the engine): per-job
-             * known-bad, or the app went to the background while it ran (the
-             * app's own end in ds4_server_app_state may have timed out) */
-            const helper_end_reason_t why = helper_end_reason(
-                helper_live(s), g_app_left_gen != g_helper_app_gen, helper_per_job(), true, -1, 0.0,
-                helper_idle_timeout_s());
-            if (why != HELPER_KEEP) helper_end_logged(s, why);
-        }
+        helper_after_job(s);
         if (slot == s->helper) {
             /* known-bad control: the main session's state changes under its
              * checkpoint (what a helper writing into it would do); main's next
@@ -16795,16 +16844,10 @@ static void *worker_main(void *arg) {
                            changed ? "zeroed (all linear layers)" : "unchanged (no Qwen graph)");
             }
         }
-        if (main_hash0 && slot != s->helper) {
+        const bool on_helper = s->helper && slot == s->helper;
+        if (main_hash0 && !on_helper)   /* the line qwen-ios device_session.py counts */
             server_log(DS4_LOG_DEFAULT, "ds4-server: TEST main state hash: not compared (the job fell back to the main session)");
-        } else if (main_hash0) {
-            pthread_mutex_lock(&s->inference_mu);
-            const uint64_t main_hash1 = ds4_session_qwen_ios_state_hash(s->slots[0].session);
-            pthread_mutex_unlock(&s->inference_mu);
-            server_log(DS4_LOG_DEFAULT, "ds4-server: TEST main state hash around helper job: %016llx -> %016llx %s",
-                       (unsigned long long)main_hash0, (unsigned long long)main_hash1,
-                       main_hash0 == main_hash1 ? "equal" : "CHANGED");
-        }
+        test_log_main_hash(s, main_hash0, on_helper ? "helper" : "fallback");
         worker_release();
     }
     return NULL;
@@ -19418,6 +19461,9 @@ static void test_qwen_ios_helper_end_reason(void) {
     TEST_ASSERT(helper_end_reason(true, false, false, true, -1, 0, T) == HELPER_KEEP);
     /* a main job ends it before running */
     TEST_ASSERT(helper_end_reason(true, false, false, false, 0, 0, T) == HELPER_END_MAIN_JOB);
+    /* ... unless it carries "ds4_keep_helper"; the app leaving still ends it */
+    TEST_ASSERT(helper_end_reason(true, false, false, false, 2, 99, T) == HELPER_KEEP);
+    TEST_ASSERT(helper_end_reason(true, true, false, false, 2, 0, T) == HELPER_END_APP);
     /* idle: only with nothing queued, at / after the timeout, never right after a job */
     TEST_ASSERT(helper_end_reason(true, false, false, false, -1, 19.9, T) == HELPER_KEEP);
     TEST_ASSERT(helper_end_reason(true, false, false, false, -1, 20.0, T) == HELPER_END_IDLE);
@@ -19432,6 +19478,74 @@ static void test_qwen_ios_helper_end_reason(void) {
     TEST_ASSERT(helper_end_reason(true, false, true, true, -1, 0, T) == HELPER_END_PER_JOB);
     TEST_ASSERT(helper_end_reason(true, false, true, false, 1, 0, T) == HELPER_KEEP);
     TEST_ASSERT(helper_end_reason(true, false, helper_per_job(), true, -1, 0, T) == HELPER_KEEP);   /* env off */
+}
+
+/* "ds4_keep_helper" / "ds4_slot_strict": JSON booleans, off when absent, each its own field. */
+static void test_qwen_ios_keep_strict_parse(void) {
+    static const char *const keys[] = {"ds4_keep_helper", "ds4_slot_strict"};
+    for (int k = 0; k < 2; k++) {
+        request r;
+        request_init(&r, REQ_CHAT, 1);
+        TEST_ASSERT(!r.ds4_keep_helper && !r.ds4_slot_strict);
+        const char *p = "true";
+        TEST_ASSERT(is_helper_flag(keys[k]) && parse_helper_flag(keys[k], &p, &r));
+        TEST_ASSERT(r.ds4_keep_helper == (k == 0) && r.ds4_slot_strict == (k == 1));
+        p = "false";
+        TEST_ASSERT(parse_helper_flag(keys[k], &p, &r) && !r.ds4_keep_helper && !r.ds4_slot_strict);
+        request_free(&r);
+        /* the whole request: a bad value is a 400; a good one is read on to ds4_slot 7, which stops it (no engine here) */
+        static const struct { const char *v; bool ok; } vals[] = {{"true", true}, {"false", true}, {"1", false}, {"\"true\"", false}};
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            char body[256], err[160] = {0};
+            snprintf(body, sizeof(body), "{\"%s\":%s,\"ds4_slot\":7,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", keys[k], vals[i].v);
+            TEST_ASSERT(!parse_chat_request(NULL, NULL, body, 1, 100, &r, err, sizeof(err)));
+            TEST_ASSERT(!strcmp(err, vals[i].ok ? "ds4_slot must be 0 or 1" : "invalid JSON request"));
+        }
+    }
+}
+
+/* A live helper around a job of another session: a main job ends it before it
+ * runs unless it carries "ds4_keep_helper"; idle time then counts from the end
+ * of the main job; the app leaving the foreground ends it either way. */
+static void test_qwen_ios_keep_helper(void) {
+    server s = {0};
+    server_slot main_slot = {0}, helper = {0};
+    s.slots = &main_slot;
+    s.slot_count = 1;
+    s.helper = &helper;
+    s.helper_on_demand = true;
+    helper.id = 1;
+    pthread_mutex_init(&s.inference_mu, NULL);
+    const uint64_t gen0 = g_app_left_gen, app_gen0 = g_helper_app_gen;
+    const double used0 = g_helper_last_used;
+    static const struct { bool keep, to_helper, left_before, left_during, live_run, live_after; } c[] = {
+        {false, false, false, false, false, false},   /* a plain main job (router, chat) ends it */
+        {true, false, false, false, true, true},      /* kept */
+        {false, true, false, false, true, true},      /* its own job */
+        {true, false, true, false, false, false},     /* the app left before the job */
+        {true, false, false, true, true, false},      /* ... while the main job ran */
+        {false, true, false, true, true, false},
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        job j = {0};
+        j.req.ds4_keep_helper = c[i].keep;
+        g_helper_live_flag = 1;
+        g_helper_app_gen = g_app_left_gen;
+        g_helper_last_used = now_sec() - 1000.0;   /* idle for long: only the end of a job resets it */
+        if (c[i].left_before) g_app_left_gen++;
+        helper_before_job(&s, &j, c[i].to_helper ? &helper : &main_slot);
+        TEST_ASSERT(helper_live(&s) == c[i].live_run);
+        if (c[i].left_during) g_app_left_gen++;
+        helper_after_job(&s);
+        TEST_ASSERT(helper_live(&s) == c[i].live_after);
+        if (c[i].live_after)   /* what dequeue asks next, with nothing queued */
+            TEST_ASSERT(helper_end_reason(true, false, false, false, -1, now_sec() - g_helper_last_used, 20.0) == HELPER_KEEP);
+    }
+    g_helper_live_flag = 0;
+    g_app_left_gen = gen0;
+    g_helper_app_gen = app_gen0;
+    g_helper_last_used = used0;
+    pthread_mutex_destroy(&s.inference_mu);
 }
 
 /* qwen_ios dual2: ending a helper is idempotent (a second end, e.g. the app's
@@ -19508,13 +19622,18 @@ static void test_qwen_ios_helper_background_503(void) {
     const int busy0 = g_worker_busy;
     pthread_mutex_unlock(&g_app_mu);
 
-    for (int c = 0; c < 5; c++) {
+    for (int c = 0; c < 9; c++) {
         /* 0: background, no live helper, helper job -> 503, no begin attempted
          * 1: background, live helper -> keeps the helper slot
          * 2: background, main job -> keeps main (not a helper job)
          * 3: foreground, live helper -> keeps the helper slot
-         * 4: foreground, no live helper, helper job -> begin (fails) -> main */
-        const bool bg = c < 3, live = c == 1 || c == 3, on_demand = c != 2;
+         * 4: foreground, no live helper, helper job -> begin (fails) -> main
+         * with "ds4_slot_strict":
+         * 5: as 4 -> 503, main is not used
+         * 6: as 3 -> keeps the helper slot
+         * 7: no helper configured -> 503
+         * 8: a main job: the field means nothing -> keeps main */
+        const bool bg = c < 3, live = c == 1 || c == 3 || c == 6, on_demand = c != 2 && c < 7;
         server_slot *in = on_demand ? &helper : &main_slot;
         job j = {0};
         pthread_mutex_init(&j.mu, NULL);
@@ -19527,6 +19646,10 @@ static void test_qwen_ios_helper_background_503(void) {
             continue;
         }
         j.fd = sv[0];
+        j.req.ds4_slot_set = c != 2;
+        j.req.ds4_slot = c == 8 ? 0 : 1;
+        j.req.ds4_slot_strict = c >= 5;
+        s.helper = c == 7 ? NULL : &helper;
         g_app_state = bg ? 2 : 0;
         g_helper_live_flag = live ? 1 : 0;
         pthread_mutex_lock(&g_app_mu);
@@ -19546,6 +19669,13 @@ static void test_qwen_ios_helper_background_503(void) {
             TEST_ASSERT(j.done);
             TEST_ASSERT(busy == 0);   /* the engine is released */
             TEST_ASSERT(g_helper_fallbacks == fallbacks0 && g_helper_runs == runs0);   /* no begin attempted */
+        } else if (c == 5 || c == 7) {
+            TEST_ASSERT(out == NULL);
+            TEST_ASSERT(text && strstr(text, "HTTP/1.1 503") != NULL);
+            TEST_ASSERT(text && strstr(text, "{\"error\":{\"message\":\"helper session unavailable\"") != NULL);
+            TEST_ASSERT(j.done);
+            TEST_ASSERT(busy == 0);
+            TEST_ASSERT(g_helper_fallbacks == fallbacks0 + (c == 5) && g_helper_runs == runs0);
         } else if (c == 4) {
             TEST_ASSERT(out == &s.slots[0]);   /* fallback to main */
             TEST_ASSERT(g_helper_fallbacks == fallbacks0 + 1);   /* the begin was attempted */
@@ -26926,6 +27056,8 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_helper_session();
     test_qwen_ios_helper_decisions();
     test_qwen_ios_helper_end_reason();
+    test_qwen_ios_keep_strict_parse();
+    test_qwen_ios_keep_helper();
     test_qwen_ios_helper_end_idempotent();
     test_qwen_ios_helper_background_503();
     test_qwen_ios_bg_gate_metal();
