@@ -62903,6 +62903,18 @@ static bool qwen4_test_route_dump(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t 
         if (fg && fclose(fg) != 0) ok = false;
         free(lg);
     }
+    /* probe: DS4_TEST_QWEN4_DUMP_ROUTE_LOGITS=<file>: f32 logits[n_expert] per
+     * row, parallel to the route file. */
+    const char *lpath = getenv("DS4_TEST_QWEN4_DUMP_ROUTE_LOGITS");
+    if (ok && qwen4_test_case_path(lpath, buf, sizeof(buf))) {
+        const size_t n = (size_t)T * NE;
+        float *lg = xmalloc(n * sizeof(float));
+        ok = ds4_gpu_tensor_read(g->router, 0, lg, n * sizeof(float));
+        FILE *fl = ok ? fopen(buf, "ab") : NULL;
+        ok = fl && fwrite(lg, sizeof(float), n, fl) == n;
+        if (fl && fclose(fl) != 0) ok = false;
+        free(lg);
+    }
     free(sel);
     return ok && qwen4_test_resume();
 }
