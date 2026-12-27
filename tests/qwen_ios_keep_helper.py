@@ -114,8 +114,7 @@ def send(srv, messages, cut=None, on_cut=None, **body):
             "completion": usage.get("completion_tokens"), "first_s": first, "total_s": time.time() - t0, "error": error,
             "was_cut": state["cut"] is not None, "freed_s": freed, "pieces": pieces,
             "lh": re.findall(r"^LH \d+ \d+ ([0-9a-f]{16})$", log, re.M),
-            "ending": re.findall(r"helper on demand: ending \((.*?)\)", log), "created": log.count("helper on demand: created"),
-            "hash": re.findall(r"TEST main state hash around (.*?): ([0-9a-f]+) -> ([0-9a-f]+) (\w+)", log), "log": log[-6000:]}
+            "ending": re.findall(r"helper on demand: ending \((.*?)\)", log), "created": log.count("helper on demand: created")}
 
 
 def sub(srv, seed, cut=None, **body):
@@ -222,6 +221,8 @@ def part_strict(a):
             r["main0"] = main_turn(srv, chat, 0)
             r["sub"] = sub(srv, 1, **strict)
             r["main1"] = main_turn(srv, chat, 1)
+        # written after the answer was sent: read from the whole log, not the job's window
+        r["sub"]["hash"] = re.findall(r"TEST main state hash around (.*?): ([0-9a-f]+) -> ([0-9a-f]+) (\w+)", (a.out / f"{name}.log").read_text(errors="ignore"))
         for k, v in r.items():
             show(f"{name} {k}", v)
         print(name, "main hash:", r["sub"]["hash"], flush=True)
