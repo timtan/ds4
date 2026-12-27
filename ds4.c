@@ -61076,7 +61076,14 @@ typedef struct ds4_qwen4_gpu_graph {
     uint32_t *kv_mark;         /* [n_block_cap] group stamps */
     uint32_t *kv_list;         /* [kv_pool + 8] block list */
     uint32_t kv_group;
+    /* qwen_ios EODD step trace (ds4_step_trace.inc): the router outputs of the last forward */
+    ds4_gpu_tensor *st_route;
+    uint8_t *st_host;
+    uint32_t st_pos0, st_n, st_rows;   /* first row kept, rows asked for, rows read back */
+    bool st_on;
 } ds4_qwen4_gpu_graph;
+
+#include "ds4_step_trace.inc"
 
 static bool qwen4_graph_dense_ok(const ds4_tensor *t) {
     return t && (t->type == DS4_TENSOR_Q8_0 || t->type == DS4_TENSOR_F16 || t->type == DS4_TENSOR_F32 ||
@@ -61225,6 +61232,7 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
 }
 
 static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
+    step_trace_graph_free(g);
     if (!g) return;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     /* Replays retain the addresses of the session's recurrent state. */
@@ -63026,6 +63034,7 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                                DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED) &&
               qwen4_test_moe_route(g, il, T) &&
               qwen4_test_route_dump(g, il, T) &&
+              step_trace_route_copy(g, il, T) &&
               qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
     /* test hooks: rows per token in mid/part, -1 = layout not dumpable */
     int test_n_out = -1;
@@ -63488,6 +63497,7 @@ static bool qwen4_graph_forward_tokens_body(ds4_qwen4_gpu_graph *g,
     if (!inputs_staged && (!qwen4_graph_stage_embeddings(g, m, w, tokens, T) ||
         (!ple_overlap && !qwen4_graph_stage_ple(g, m, tokens, T, NULL)))) return false;
     const double t1 = timing ? now_sec() : 0.0;
+    step_trace_forward_begin(g, T);
     if (!glm_graph_begin_commands_if_needed()) return false;
     bool ok = true;
     /* DS4_QWEN4_TIMING=2 on prefill batches: sync after each stage group and
@@ -63507,7 +63517,7 @@ static bool qwen4_graph_forward_tokens_body(ds4_qwen4_gpu_graph *g,
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     const bool capture_recurrent = T == 1 && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
         !inputs_staged && !g->mtp_R && !g->ssd_streaming && !g->dump_prompt_rows && !g->steer_dirs &&
-        !g->snap_after_first && !g->snap_after_second && !timing && ds4_gpu_decode_graphs_supported();
+        !g->snap_after_first && !g->snap_after_second && !timing && !g->st_on && ds4_gpu_decode_graphs_supported();
 #endif
     for (uint32_t il = 0; il < n_trunk && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
@@ -63637,6 +63647,7 @@ qwen_layer_done:
     const double t2 = timing ? now_sec() : 0.0;
     if (!ds4_gpu_end_commands()) ok = false;
     const double t3 = timing ? now_sec() : 0.0;
+    step_trace_forward_end(g, ok);
     if (ok && logits_out) {
         const uint64_t rows = all_rows ? T : 1u;
         ok = ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * DS4_N_VOCAB * sizeof(float)) != 0;
@@ -65278,6 +65289,8 @@ struct ds4_session {
     float *sample_probs;
     float presence_penalty;
     float *presence_bias, *penalized_logits;
+    uint32_t st_sid, st_req;       /* qwen_ios EODD step trace: ids in the file, the last rejected draft */
+    int st_draft, st_draft_pos;
     float *mtp_logits;
     int greedy_splitkv_anchor_len;
 #ifndef DS4_NO_GPU
@@ -80053,8 +80066,11 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #endif
 }
 
+static void step_trace_begin(ds4_session *s);
+
 void ds4_session_begin_sampling(ds4_session *s, float presence_penalty) {
     s->presence_penalty = presence_penalty;
+    step_trace_begin(s);
     if (presence_penalty == 0.0f) return;
     const size_t bytes = DS4_N_VOCAB * sizeof(float);
     if (!s->presence_bias) {
@@ -80082,6 +80098,11 @@ static const float *session_sampling_logits(ds4_session *s, const float *raw,
     }
     return out;
 }
+
+#ifndef DS4_STEP_TRACE_INC_1
+#include "ds4_step_trace.inc"
+#endif
+#include "ds4_step_trace.inc"
 
 void ds4_session_free(ds4_session *s) {
     if (!s) return;
@@ -81081,6 +81102,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
                                     : (sample_argmax(second, V) == d2 || qwen4_spec_force_accept()));
     }
     int replacement = -1, next_parent = -1;
+    const uint64_t rng0 = rng ? *rng : 0;
     if (match_sample) {
         /* Sample exactly as the caller would after first_token. Commit the
          * RNG advance only with the token. On a miss the caller still owns
@@ -81108,6 +81130,10 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
             }
         }
     }
+    if (accept || replacement >= 0)
+        step_trace_step(s, rows, toks, 1, accept ? d : replacement, (int)pos + 1, temperature, top_k, top_p, min_p, rng0, accept);
+    else step_trace_rejected(s, d, (int)pos + 1);
+    if (accept2) step_trace_step(s, rows + V, toks, 2, d2, (int)pos + 2, temperature, top_k, top_p, min_p, rng0, 1);
     qwen4_spec_note_first_draft(s, accept);
     if (deep) {
         if (accept2) s->qwen4_reject2_streak = 0u;
@@ -83769,9 +83795,15 @@ int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
 
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
-    return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
-                              DS4_N_VOCAB, temperature, top_k,
-                              top_p, min_p, rng, s->sample_probs);
+#if defined(DS4_KNOWN_BAD_STEP_TRACE) && DS4_KNOWN_BAD_STEP_TRACE == 2
+    if (!getenv("DS4_STEP_TRACE") && rng) (void)sample_rng_f32(rng);
+#endif
+    const uint64_t rng0 = rng ? *rng : 0;
+    const int token = sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
+                                         DS4_N_VOCAB, temperature, top_k,
+                                         top_p, min_p, rng, s->sample_probs);
+    step_trace_step(s, s->logits, NULL, 0, token, s->checkpoint.len, temperature, top_k, top_p, min_p, rng0, 0);
+    return token;
 }
 
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
@@ -86276,6 +86308,7 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
     ds4_qwen4_gpu_graph *rowg = xmalloc((size_t)count * sizeof(*rowg));
     uint32_t *ple_ids = xmalloc((size_t)N * DS4_MAX_PLE_HEADS * sizeof(uint32_t));
     bool ok = true;
+    for (int i = 0; i < count; i++) mem[i].session->qwen4_graph.st_rows = 0;   /* step trace: a batch keeps no routes */
     for (int i = 0; ok && i < count; i++)
         ok = qwen4_graph_mtp_boundary(&mem[i].session->qwen4_graph, m, w, mem[i].tokens[0]);
     if (ok) ok = glm_graph_begin_commands_if_needed() && qwen4_batch_rows_build_ragged(views, mem, count, g);
@@ -87540,6 +87573,8 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
                 s->qwen4_spec_cycles++;
                 const float *target = session_sampling_logits(s, rows, mem[i].tokens, 1);
                 const bool accept = sample_argmax(target, V) == mem[i].tokens[1] || qwen4_spec_force_accept();
+                if (accept) step_trace_step(s, rows, mem[i].tokens, 1, mem[i].tokens[1], (int)pos0[i] + 1, 0.0f, 0, 1.0f, 0.0f, 0, 1);
+                else step_trace_rejected(s, mem[i].tokens[1], (int)pos0[i] + 1);
                 qwen4_spec_note_first_draft(s, accept);
                 n_draft++;
                 n_acc += accept;
