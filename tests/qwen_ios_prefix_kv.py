@@ -251,7 +251,8 @@ def request(srv, messages, tools, fixed=None, max_tokens=48, think=False, stop_a
             "model_mismatch": "reason=model-mismatch" in log,
             "hits": re.findall(r"kv cache hit text tokens=\d+ .*file=.*/(\w+)\.kv", log),
             "misses": re.findall(r"kv cache miss reason=([\w-]+) .*file=.*/(\w+)\.kv", log),
-            "failed": re.findall(r"kv cache load failed.* /.*/(\w+)\.kv: (.*?) load=", log)}
+            "failed": re.findall(r"kv cache load failed.* /.*/(\w+)\.kv: (.*?) load=", log),
+            "replaced": re.findall(r"kv cache replaced incompatible file /.*/(\w+)\.kv", log)}
 
 
 def run_arm(name, binary, kv_dir, out, env, seq, fresh=True, extra=()):
@@ -468,17 +469,21 @@ def kv_split(path):
 
 def part_helper_swap(server, out):
     """KH6: right text, hash and token list (prompt A), KV rows of another prompt (B = the router prompt with build and chat
-    swapped, the same number of tokens); KH6c the same with the hash check off.  KH6n: B's whole file under A's name."""
+    swapped, the same number of tokens); KH6c the same with the hash check off.  KH6n: B's whole file under A's name: its text has
+    another length, so the name does not fit and the lookup passes over it.  KH6t: one bit of the text in A's own file: found,
+    then refused."""
     K = {"B": run_arm("KH6B", server, out / "kv-KH6B", out, {}, [(f"r{i}", router_req(i, change=swap_words)) for i in (0, 1, 3)])}
     entry = lambda d: next(p for p, reason, _ in prefix_files(d) if reason == 7 and struct.unpack("<I", p.read_bytes()[16:20])[0] == 8192)
     b = entry(out / "kv-KH6B")
     (_, b_rows, b_n), b_file = kv_split(b), b.read_bytes()
-    for name in ("KH6_other_rows", "KH6c_other_rows_no_hash", "KH6n_other_file"):
+    for name in ("KH6_other_rows", "KH6c_other_rows_no_hash", "KH6n_other_file", "KH6t_text_bit"):
         d = copy_store(out, "kv-H1", f"kv-{name}")
         a = entry(d)
         a_head, a_rows, a_n = kv_split(a)
         assert (a_n, len(a_rows)) == (b_n, len(b_rows)) and a_rows != b_rows, (a_n, b_n, len(a_rows), len(b_rows))
-        a.write_bytes(b_file if name == "KH6n_other_file" else a_head + b_rows)
+        bit = bytearray(a.read_bytes())
+        bit[68 + 100] ^= 1
+        a.write_bytes(b_file if name == "KH6n_other_file" else bytes(bit) if name == "KH6t_text_bit" else a_head + b_rows)
         K[name] = run_arm(name, server, d, out, NO_HASH if name.startswith("KH6c") else {}, [("r3", router_req(3))], fresh=False)
         K[name]["_file"] = a.stem
     return K
@@ -694,10 +699,12 @@ def judge(out):
         ck("KH5c without the filter it is", hit("KH5c_any_reason") and q("KH5c_any_reason")["cached"] > 0)
     if (k := R["helper-swap"]) and h:
         # a refused file leaves a full prefill, split at the same point: the reference is HREF
-        ref, x, c, y = h["HREF"]["r3"], *(k[n]["r3"] for n in ("KH6_other_rows", "KH6c_other_rows_no_hash", "KH6n_other_file"))
+        ref, x, c, y, t = h["HREF"]["r3"], *(k[n]["r3"] for n in ("KH6_other_rows", "KH6c_other_rows_no_hash", "KH6n_other_file", "KH6t_text_bit"))
         ck("KH6 KV rows of another prompt refused by the hash", ["prefix-hash-mismatch", k["KH6_other_rows"]["_file"]] in x["misses"] and x["cached"] == 0 and same(x, ref))
         ck("KH6c without the hash they are taken and the answer is wrong", k["KH6c_other_rows_no_hash"]["_file"] in c["hits"] and c["cached"] > 0 and not c["token_mismatch"] and c["text"] != ref["text"], f"{ref['text']!r} -> {c['text']!r}")
-        ck("KH6n the file of another prompt under this name refused", [k["KH6n_other_file"]["_file"], "cached text hash mismatch"] in y["failed"] and not y["hits"] and y["cached"] == 0 and same(y, ref), y["failed"])
+# passed over without a line of its own; that it lay there under this name shows when the good file is written over it
+        ck("KH6n the file of another prompt under this name refused", k["KH6n_other_file"]["_file"] in y["replaced"] and not y["hits"] and y["cached"] == 0 and same(y, ref), y["replaced"])
+        ck("KH6t a file with a changed text refused", [k["KH6t_text_bit"]["_file"], "cached text hash mismatch"] in t["failed"] and not t["hits"] and t["cached"] == 0 and same(t, ref), t["failed"])
     if f := R["frame"]:
         pre = {a: {x: [s[0] for s in f[a][x]["stored"] if s[1] == "prefix"] for x in f[a] if x[0] != "_"} for a in f}
         own = f["F"]["router1"]["prompt"] - f["F"]["router1"]["cached"]   # the user's lines and the end of the turn
