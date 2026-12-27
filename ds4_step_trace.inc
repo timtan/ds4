@@ -1,47 +1,81 @@
 /* qwen_ios EODD: per-step sampling record, off unless DS4_STEP_TRACE=<file>.
  * Observation only: it reads logits and router outputs after the fact and
  * never feeds anything back.  <file> must not exist yet (one file per process).
+ * The file holds the whole prompt and answer: public questions on test
+ * machines only.  iOS builds (device and simulator) do not contain it.
  *
- * <file>: one JSON object per line.
- *   {"type":"open", version, vocab, layers, experts, k, eos, routes_record}
- *   {"type":"begin","sid","req","pos","presence"}   a request starts sampling
- *   {"type":"step", ...}                            one selected token
- *     seq    step number in the process; also the key of the route records
- *     pos    position the token takes; the record with the highest seq wins
- *            when a request has two for one pos (a discarded draft)
- *     id, p  the token and its probability in the distribution it was drawn
- *            from (after penalty, temperature and truncation)
- *     n      candidates left after truncation;  h_cut their entropy (nats)
- *     lp, h  log-probability of id and entropy of the raw full-vocabulary
- *            softmax (temperature 1, no penalty)
+ * <file>: one JSON object per line, format version 2.  64-bit numbers (seed,
+ * rng) are strings; floats have at least 9 significant digits.
+ *   {"type":"open", version, backend, mtp (0/1), mtp_draft, vocab, layers,
+ *     experts, k, top_router, eos, routes_record, meta}
+ *     meta = DS4_STEP_TRACE_META, a JSON object given by whoever runs it
+ *     (sha256 of model, vocabulary, chat template, rules; ds4 commit), or null
+ *   {"type":"begin","sid","req","prompt_len","prompt":[ids],"seed","rng","s","max_tokens"}
+ *     req is unique in the file.  seed = as requested ("0": none), rng = the
+ *     generator the request really starts from; seed, rng, s are null when the
+ *     caller did not say (only ds4-server does).  s = [temperature, top_k,
+ *     top_p, min_p, presence]
+ *   {"type":"step", ...}  one token that was drawn, or an MTP draft refused
+ *     seq     step number in the file
+ *     pos     0-based position in the whole context, prompt included
+ *     gen_idx pos - prompt_len: 0 for the first token of the answer.  Tokens
+ *             the server forces (thinking budget) have no step.
+ *     attempt 0, 1, ...: how many earlier steps this request had at this pos
+ *     status  "used", or "draft_rejected": the draft did not match the draw
+ *     src     "draw", "draft" (MTP), "residual" (drawn in place of a draft)
+ *     id, p   the token and its probability in the distribution it was drawn
+ *             from (after penalty, temperature and truncation); hex its bytes
+ *     n       candidates left after truncation;  h_cut their entropy (nats)
+ *     lp, h, lse  log-probability of id, entropy and logsumexp of the raw
+ *             full-vocabulary logits (temperature 1, no penalty)
  *     rank, rank_adj  1-based rank before / after the presence penalty
  *     raw, adj  top 20 [id, logit] before / after the penalty (adj is null
- *            when the penalty is zero: same as raw)
- *     eos    raw logit of the eos token
- *     s      [temperature, top_k, top_p, min_p];  rng  state before the draw
- *     draft  null, or [draft id, accepted 0/1] of the MTP draft for this pos
- *     routes whether <file>.routes has this step's experts
- *   p, n and h_cut are null for top_k <= 0 (full-vocabulary sampling).
- * <file>.routes: little-endian records, one per trunk layer and step:
- *   u32 seq, i32 pos (of the input row), i32 layer, i32 ids[k], f32 w[k],
- *   f32 gap (router logit of the 8th minus the 9th expert).
- *   They belong to the forward pass that produced the step's logits, i.e. the
- *   row of the previous token.  DS4_STEP_TRACE_ROUTES=0 leaves them out.
- * Known-bad builds for the flag-off test: -DDS4_KNOWN_BAD_STEP_TRACE=1 writes
- * although the flag is off, =2 also burns one RNG draw. */
+ *             when the penalty is zero: same as raw)
+ *     eos     raw logit of the eos token
+ *     s       [temperature, top_k, top_p, min_p];  rng  state before the draw
+ *     routes  whether <file>.routes has this step's experts
+ *     p, n and h_cut are null for top_k <= 0 (full-vocabulary sampling).
+ *   {"type":"drop","req","seq","pos","attempt","status":"rewound","why"}
+ *     that earlier "used" step did not stay in the answer after all: the
+ *     server cut the block there ("rewind") or the answer had ended ("stop")
+ *   {"type":"end","req","finish","detail","tokens"}  finish: stop, length,
+ *     tool_calls, cancelled, shutdown, background, error; detail tells the
+ *     stop token from a client stop string, and the limit that was reached
+ * <file>.routes: little-endian records, one per trunk layer and step; the MTP
+ * layer is not recorded.  DS4_STEP_TRACE_ROUTES=0 leaves the file out.
+ *   u32 seq, u32 req, i32 pos, i32 attempt, i32 layer   (the step's own)
+ *   i32 ids[k], f32 w[k]   the experts used, most probable first (ties: lower
+ *                          index); w = softmax over all experts, renormalised
+ *                          over these k, so it sums to 1
+ *   f32 gap                router logit of the k-th minus the next expert
+ *   i32 top[12], f32 logit[12]   the first 12 experts by router logit
+ *   They come from the forward pass that produced the step's logits, i.e.
+ *   the row of the previous token (input position pos - 1).
+ * Known-bad builds: -DDS4_KNOWN_BAD_STEP_TRACE=1 writes although the flag is
+ * off, =2 also burns one RNG draw; -DDS4_KNOWN_BAD_STEP_TRACE_IOS compiles it
+ * into an iOS build. */
 #ifndef DS4_STEP_TRACE_INC_1
 #define DS4_STEP_TRACE_INC_1
 #define STEP_TRACE_TOP 20
+#define STEP_TRACE_ROUTER_TOP 12u
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !defined(DS4_KNOWN_BAD_STEP_TRACE_IOS)
+#define DS4_STEP_TRACE_OFF 1   /* the app: not compiled in, whatever the environment says */
+#endif
 #define STEP_TRACE_ROWS 3u   /* up to a three-row verify; longer batches keep the last row */
 
 static struct {
     int on;                  /* 0 not looked up, 1 on, -1 off or failed */
     bool routes;
     FILE *f, *fr;
-    uint32_t seq, sid;
+    bool head;               /* the "open" line is written */
+    uint32_t seq, sid, req;
     pthread_mutex_t mu;
 } g_step_trace = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
+#ifdef DS4_STEP_TRACE_OFF
+static inline bool step_trace_on(void) { return false; }
+static void step_trace_fail(const char *what) { (void)what; }
+#else
 static void step_trace_fail(const char *what) {
     fprintf(stderr, "ds4: DS4_STEP_TRACE: %s: %s; step trace is off\n", what, strerror(errno));
     __atomic_store_n(&g_step_trace.on, -1, __ATOMIC_RELEASE);
@@ -63,13 +97,7 @@ static bool step_trace_open(void) {
             if (len < 0 || (size_t)len >= sizeof(rp)) { errno = ENAMETOOLONG; step_trace_fail(path); }
             else if (!(g_step_trace.f = fopen(path, "wx"))) step_trace_fail(path);
             else if (g_step_trace.routes && !(g_step_trace.fr = fopen(rp, "wbx"))) step_trace_fail(rp);
-            else {
-                fprintf(g_step_trace.f, "{\"type\":\"open\",\"version\":1,\"vocab\":%u,\"layers\":%u,\"experts\":%u,\"k\":%u,\"routes_record\":%u}\n",
-                        (unsigned)DS4_N_VOCAB, (unsigned)(DS4_N_LAYER - DS4_N_NEXTN_PREDICT), (unsigned)DS4_N_EXPERT,
-                        (unsigned)DS4_N_EXPERT_USED, (unsigned)(4u * (4u + 2u * DS4_N_EXPERT_USED)));
-                fflush(g_step_trace.f);
-                __atomic_store_n(&g_step_trace.on, 1, __ATOMIC_RELEASE);
-            }
+            else __atomic_store_n(&g_step_trace.on, 1, __ATOMIC_RELEASE);
         }
     }
     const bool on = g_step_trace.on > 0;
@@ -81,6 +109,7 @@ static inline bool step_trace_on(void) {
     const int on = __atomic_load_n(&g_step_trace.on, __ATOMIC_ACQUIRE);
     return on > 0 || (on == 0 && step_trace_open());
 }
+#endif
 
 #ifdef DS4_HAS_QWEN4_GPU
 /* One slot per (row, layer): ids[K], weights[K], router[NE]. */
@@ -133,25 +162,32 @@ static void step_trace_graph_free(ds4_qwen4_gpu_graph *g) {
     g->st_rows = 0;
 }
 
-/* The experts of input row `pos`; false when the last forward did not have it. */
-static bool step_trace_write_routes(const ds4_qwen4_gpu_graph *g, uint32_t seq, int64_t pos) {
+/* The experts of the row before step_pos; false when the last forward did not have it. */
+static bool step_trace_write_routes(const ds4_qwen4_gpu_graph *g, uint32_t seq, uint32_t req, int32_t step_pos, int32_t attempt) {
+    const int64_t pos = (int64_t)step_pos - 1;
     if (!g_step_trace.routes || !g->st_rows || pos < (int64_t)g->st_pos0 || pos >= (int64_t)g->st_pos0 + g->st_rows) return false;
     const uint32_t K = DS4_N_EXPERT_USED, NE = DS4_N_EXPERT, L = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     for (uint32_t il = 0; il < L; il++) {
         const uint8_t *at = g->st_host + ((uint64_t)(pos - g->st_pos0) * L + il) * step_trace_slot();
         const float *lg = (const float *)(at + 2ull * K * 4ull);
-        float top[DS4_MAX_EXPERT_USED + 1];
+        enum { CAP = DS4_MAX_EXPERT_USED + 1 + STEP_TRACE_ROUTER_TOP };
+        float top[CAP] = {0};
+        int32_t id[CAP] = {0};
+        const uint32_t cap = K + 1u > STEP_TRACE_ROUTER_TOP ? K + 1u : STEP_TRACE_ROUTER_TOP;
         uint32_t n = 0;
         for (uint32_t e = 0; e < NE; e++) {
-            if (n == K + 1u && lg[e] <= top[K]) continue;
-            uint32_t j = n < K + 1u ? n++ : K;
-            for (; j > 0 && top[j - 1] < lg[e]; j--) top[j] = top[j - 1];
+            if (n == cap && lg[e] <= top[cap - 1u]) continue;
+            uint32_t j = n < cap ? n++ : cap - 1u;
+            for (; j > 0 && top[j - 1] < lg[e]; j--) { top[j] = top[j - 1]; id[j] = id[j - 1]; }
             top[j] = lg[e];
+            id[j] = (int32_t)e;
         }
-        const int32_t hdr[3] = { (int32_t)seq, (int32_t)pos, (int32_t)il };
+        const int32_t hdr[5] = { (int32_t)seq, (int32_t)req, step_pos, attempt, (int32_t)il };
         const float gap = top[K - 1u] - top[K];
-        if (fwrite(hdr, sizeof(hdr), 1, g_step_trace.fr) != 1 || fwrite(at, 4, 2u * K, g_step_trace.fr) != 2u * K ||
-            fwrite(&gap, sizeof(gap), 1, g_step_trace.fr) != 1) return false;
+        FILE *f = g_step_trace.fr;
+        if (fwrite(hdr, sizeof(hdr), 1, f) != 1 || fwrite(at, 4, 2u * K, f) != 2u * K || fwrite(&gap, sizeof(gap), 1, f) != 1 ||
+            fwrite(id, 4, STEP_TRACE_ROUTER_TOP, f) != STEP_TRACE_ROUTER_TOP ||
+            fwrite(top, 4, STEP_TRACE_ROUTER_TOP, f) != STEP_TRACE_ROUTER_TOP) return false;
     }
     return true;
 }
@@ -159,22 +195,92 @@ static bool step_trace_write_routes(const ds4_qwen4_gpu_graph *g, uint32_t seq, 
 
 #else /* second include: after ds4_session and the samplers */
 
+/* With the lock held, before the first line. */
+static void step_trace_head(ds4_session *s) {
+    if (g_step_trace.head) return;
+    g_step_trace.head = true;
+#ifndef DS4_STEP_TRACE_OFF
+    const char *meta = getenv("DS4_STEP_TRACE_META");
+#else
+    const char *meta = NULL;
+#endif
+    const size_t len = meta ? strlen(meta) : 0;
+    if (len < 2 || meta[0] != '{' || meta[len - 1] != '}' || strpbrk(meta, "\r\n")) meta = "null";
+    const int draft = ds4_engine_mtp_draft_tokens(s->engine);
+    fprintf(g_step_trace.f, "{\"type\":\"open\",\"version\":2,\"backend\":\"%s\",\"mtp\":%d,\"mtp_draft\":%d,\"vocab\":%u,\"layers\":%u,\"experts\":%u,\"k\":%u,"
+            "\"top_router\":%u,\"eos\":%d,\"routes_record\":%u,\"meta\":%s}\n",
+            ds4_backend_name(ds4_engine_backend(s->engine)), draft > 1, draft, (unsigned)DS4_N_VOCAB,
+            (unsigned)(DS4_N_LAYER - DS4_N_NEXTN_PREDICT), (unsigned)DS4_N_EXPERT, (unsigned)DS4_N_EXPERT_USED, STEP_TRACE_ROUTER_TOP,
+            ds4_token_eos(s->engine), (unsigned)(4u * (6u + 2u * DS4_N_EXPERT_USED + 2u * STEP_TRACE_ROUTER_TOP)), meta);
+}
+
+/* Said before ds4_session_begin_sampling; printed with its line. */
+void ds4_session_step_trace_request(ds4_session *s, uint64_t seed, uint64_t rng, const ds4_sampling_options *o, int max_tokens) {
+    if (!s || !step_trace_on()) return;
+    s->st_said = true;
+    s->st_seed = seed;
+    s->st_rng = rng;
+    s->st_opt = *o;
+    s->st_max = max_tokens;
+}
+
 static void step_trace_begin(ds4_session *s) {
     if (!step_trace_on()) return;
     pthread_mutex_lock(&g_step_trace.mu);
-    if (!s->st_sid) s->st_sid = ++g_step_trace.sid;
-    s->st_req++;
-    s->st_draft_pos = 0;
-    fprintf(g_step_trace.f, "{\"type\":\"begin\",\"sid\":%u,\"req\":%u,\"pos\":%d,\"presence\":%.9g}\n",
-            s->st_sid, s->st_req, s->checkpoint.len, (double)s->presence_penalty);
+    if (g_step_trace.on > 0) {
+        FILE *f = g_step_trace.f;
+        step_trace_head(s);
+        if (!s->st_sid) s->st_sid = ++g_step_trace.sid;
+        s->st_req = ++g_step_trace.req;
+        s->st_n = 0;
+        s->st_prompt = s->checkpoint.len;
+        fprintf(f, "{\"type\":\"begin\",\"sid\":%u,\"req\":%u,\"prompt_len\":%d,\"prompt\":[", s->st_sid, s->st_req, s->st_prompt);
+        for (int i = 0; i < s->st_prompt; i++) fprintf(f, "%s%d", i ? "," : "", s->checkpoint.v[i]);
+        if (s->st_said)
+            fprintf(f, "],\"seed\":\"%llu\",\"rng\":\"%016llx\",\"s\":[%.9g,%d,%.9g,%.9g,%.9g],\"max_tokens\":%d}\n", (unsigned long long)s->st_seed,
+                    (unsigned long long)s->st_rng, (double)s->st_opt.temperature, s->st_opt.top_k, (double)s->st_opt.top_p,
+                    (double)s->st_opt.min_p, (double)s->presence_penalty, s->st_max);
+        else fputs("],\"seed\":null,\"rng\":null,\"s\":null,\"max_tokens\":null}\n", f);
+        s->st_said = false;
+        if (fflush(f) != 0 || ferror(f)) step_trace_fail("write");
+    }
     pthread_mutex_unlock(&g_step_trace.mu);
 }
 
-/* The draft for `pos` was rejected; the token is drawn again by the caller. */
-static void step_trace_rejected(ds4_session *s, int draft, int pos) {
-    if (!step_trace_on()) return;
-    s->st_draft = draft;
-    s->st_draft_pos = pos;
+static void step_trace_drop_from(ds4_session *s, int pos, const char *why) {
+    const uint32_t have = s->st_n < STEP_TRACE_RECENT ? s->st_n : STEP_TRACE_RECENT;
+    for (uint32_t i = s->st_n - have; i < s->st_n; i++) {
+        ds4_step_trace_ref *r = &s->st_recent[i % STEP_TRACE_RECENT];
+        if (!r->used || r->pos < pos) continue;
+        r->used = false;
+        fprintf(g_step_trace.f, "{\"type\":\"drop\",\"req\":%u,\"seq\":%u,\"pos\":%d,\"attempt\":%d,\"status\":\"rewound\",\"why\":\"%s\"}\n",
+                s->st_req, r->seq, r->pos, r->attempt, why);
+    }
+}
+
+/* The caller keeps only the tokens before `pos`. */
+void ds4_session_step_trace_rewind(ds4_session *s, int pos) {
+    if (!s || !step_trace_on()) return;
+    pthread_mutex_lock(&g_step_trace.mu);
+    if (g_step_trace.on > 0 && s->st_req) step_trace_drop_from(s, pos, "rewind");
+    pthread_mutex_unlock(&g_step_trace.mu);
+}
+
+/* The answer has `tokens` tokens; stop_token was drawn after them, or is -1. */
+void ds4_session_step_trace_end(ds4_session *s, const char *finish, const char *detail, int tokens, int stop_token) {
+    if (!s || !step_trace_on()) return;
+    pthread_mutex_lock(&g_step_trace.mu);
+    if (g_step_trace.on > 0 && s->st_req) {
+        FILE *f = g_step_trace.f;
+        step_trace_drop_from(s, s->st_prompt + tokens + (stop_token >= 0), "stop");
+        fprintf(f, "{\"type\":\"end\",\"req\":%u,\"finish\":\"%s\",\"detail\":", s->st_req, finish);
+        if (detail) fprintf(f, "\"%s\"", detail);
+        else fputs("null", f);
+        fprintf(f, ",\"tokens\":%d}\n", tokens);
+        s->st_req = 0;
+        if (fflush(f) != 0 || ferror(f)) step_trace_fail("write");
+    }
+    pthread_mutex_unlock(&g_step_trace.mu);
 }
 
 static int step_trace_insert(sample_candidate *c, int n, int cap, int id, float v) {
@@ -193,10 +299,9 @@ static void step_trace_print_top(const char *name, const sample_candidate *c, in
 }
 
 /* `token` was selected for position `pos` from `raw` (minus the penalty, with
- * `pending` tokens counted as already written).  accepted: 1 = it is the MTP
- * draft, 0 = a plain draw. */
+ * `pending` tokens counted as already written), or is a draft refused there. */
 static void step_trace_step(ds4_session *s, const float *raw, const int *pending, int n_pending, int token, int pos,
-                            float temperature, int top_k, float top_p, float min_p, uint64_t rng, int accepted) {
+                            float temperature, int top_k, float top_p, float min_p, uint64_t rng, int kind) {
     if (!step_trace_on() || !raw || token < 0 || (uint32_t)token >= DS4_N_VOCAB) return;
     const uint32_t V = DS4_N_VOCAB;
     const bool pen = s->presence_penalty != 0.0f;
@@ -257,27 +362,36 @@ static void step_trace_step(ds4_session *s, const float *raw, const int *pending
     pthread_mutex_lock(&g_step_trace.mu);
     if (g_step_trace.on > 0) {
         FILE *f = g_step_trace.f;
+        static const char *const src[] = { "draw", "draft", "draft", "residual" };
         const uint32_t seq = ++g_step_trace.seq;
+        const uint32_t have = s->st_n < STEP_TRACE_RECENT ? s->st_n : STEP_TRACE_RECENT;
+        int attempt = 0;
+        for (uint32_t i = s->st_n - have; i < s->st_n; i++) attempt += s->st_recent[i % STEP_TRACE_RECENT].pos == pos;
+        s->st_recent[s->st_n++ % STEP_TRACE_RECENT] = (ds4_step_trace_ref){ seq, pos, attempt, kind != STEP_TRACE_REJECTED };
         bool routes = false;
 #ifdef DS4_HAS_QWEN4_GPU
-        if (g_step_trace.routes && ds4_session_is_qwen4(s)) routes = step_trace_write_routes(&s->qwen4_graph, seq, (int64_t)pos - 1);
+        if (g_step_trace.routes && ds4_session_is_qwen4(s)) routes = step_trace_write_routes(&s->qwen4_graph, seq, s->st_req, pos, attempt);
 #endif
+        step_trace_head(s);
         if (!s->st_sid) s->st_sid = ++g_step_trace.sid;
-        fprintf(f, "{\"type\":\"step\",\"sid\":%u,\"req\":%u,\"seq\":%u,\"pos\":%d,\"id\":%d", s->st_sid, s->st_req, seq, pos, token);
+        fprintf(f, "{\"type\":\"step\",\"sid\":%u,\"req\":%u,\"seq\":%u,\"pos\":%d,\"gen_idx\":%d,\"attempt\":%d,\"status\":\"%s\",\"src\":\"%s\",\"id\":%d,\"hex\":\"",
+                s->st_sid, s->st_req, seq, pos, pos - s->st_prompt, attempt, kind == STEP_TRACE_REJECTED ? "draft_rejected" : "used", src[kind], token);
+        size_t len = 0;
+        char *piece = ds4_token_text(s->engine, token, &len);
+        for (size_t i = 0; piece && i < len; i++) fprintf(f, "%02x", (unsigned)(uint8_t)piece[i]);
+        free(piece);
+        fputc('"', f);
         if (full) fputs(",\"p\":null,\"n\":null,\"h_cut\":null", f);
-        else fprintf(f, ",\"p\":%.9g,\"n\":%d,\"h_cut\":%.6g", p, n, hc);
-        fprintf(f, ",\"lp\":%.9g,\"h\":%.6g,\"rank\":%u,\"rank_adj\":%u", (double)tok_raw - mx - log(z), log(z) - e / z, rank, rank_adj);
+        else fprintf(f, ",\"p\":%.9g,\"n\":%d,\"h_cut\":%.9g", p, n, hc);
+        fprintf(f, ",\"lp\":%.9g,\"h\":%.9g,\"lse\":%.12g,\"rank\":%u,\"rank_adj\":%u", (double)tok_raw - mx - log(z), log(z) - e / z, mx + log(z), rank, rank_adj);
         step_trace_print_top("raw", rc, nr);
         if (pen) step_trace_print_top("adj", ac, na < STEP_TRACE_TOP ? na : STEP_TRACE_TOP);
         else fputs(",\"adj\":null", f);
         const int eos = ds4_token_eos(s->engine);
-        fprintf(f, ",\"eos\":%.9g,\"s\":[%.9g,%d,%.9g,%.9g],\"rng\":\"%016llx\"", eos >= 0 && (uint32_t)eos < V ? (double)raw[eos] : 0.0,
-                (double)temperature, top_k, (double)top_p, (double)min_p, (unsigned long long)rng);
-        if (accepted) fprintf(f, ",\"draft\":[%d,1]", token);
-        else if (s->st_draft_pos == pos && pos > 0) fprintf(f, ",\"draft\":[%d,0]", s->st_draft);
-        else fputs(",\"draft\":null", f);
-        fprintf(f, ",\"routes\":%s}\n", routes ? "true" : "false");
-        s->st_draft_pos = 0;
+        if (eos >= 0 && (uint32_t)eos < V && isfinite(raw[eos])) fprintf(f, ",\"eos\":%.9g", (double)raw[eos]);
+        else fputs(",\"eos\":null", f);
+        fprintf(f, ",\"s\":[%.9g,%d,%.9g,%.9g],\"rng\":\"%016llx\",\"routes\":%s}\n",
+                (double)temperature, top_k, (double)top_p, (double)min_p, (unsigned long long)rng, routes ? "true" : "false");
         if (fflush(f) != 0 || ferror(f) || (g_step_trace.fr && (fflush(g_step_trace.fr) != 0 || ferror(g_step_trace.fr))))
             step_trace_fail("write");
     }

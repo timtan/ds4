@@ -65213,6 +65213,10 @@ typedef struct {
     uint8_t fingerprint[32];
 } ds4_vision_identity;
 
+#define STEP_TRACE_RECENT 64u
+enum { STEP_TRACE_DRAW, STEP_TRACE_DRAFT, STEP_TRACE_REJECTED, STEP_TRACE_RESIDUAL };
+typedef struct { uint32_t seq; int pos, attempt; bool used; } ds4_step_trace_ref;
+
 struct ds4_session {
     ds4_engine *engine;
     ds4_dist_session *distributed;
@@ -65289,8 +65293,14 @@ struct ds4_session {
     float *sample_probs;
     float presence_penalty;
     float *presence_bias, *penalized_logits;
-    uint32_t st_sid, st_req;       /* qwen_ios EODD step trace: ids in the file, the last rejected draft */
-    int st_draft, st_draft_pos;
+    /* qwen_ios EODD step trace (ds4_step_trace.inc): ids in the file, the
+     * request as the caller described it, its latest steps */
+    uint32_t st_sid, st_req, st_n;
+    int st_prompt, st_max;
+    bool st_said;
+    uint64_t st_seed, st_rng;
+    ds4_sampling_options st_opt;
+    ds4_step_trace_ref st_recent[STEP_TRACE_RECENT];
     float *mtp_logits;
     int greedy_splitkv_anchor_len;
 #ifndef DS4_NO_GPU
@@ -81130,10 +81140,10 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
             }
         }
     }
-    if (accept || replacement >= 0)
-        step_trace_step(s, rows, toks, 1, accept ? d : replacement, (int)pos + 1, temperature, top_k, top_p, min_p, rng0, accept);
-    else step_trace_rejected(s, d, (int)pos + 1);
-    if (accept2) step_trace_step(s, rows + V, toks, 2, d2, (int)pos + 2, temperature, top_k, top_p, min_p, rng0, 1);
+    step_trace_step(s, rows, toks, 1, d, (int)pos + 1, temperature, top_k, top_p, min_p, rng0, accept ? STEP_TRACE_DRAFT : STEP_TRACE_REJECTED);
+    if (replacement >= 0)
+        step_trace_step(s, rows, toks, 1, replacement, (int)pos + 1, temperature, top_k, top_p, min_p, rng0, STEP_TRACE_RESIDUAL);
+    if (deep) step_trace_step(s, rows + V, toks, 2, d2, (int)pos + 2, temperature, top_k, top_p, min_p, rng0, accept2 ? STEP_TRACE_DRAFT : STEP_TRACE_REJECTED);
     qwen4_spec_note_first_draft(s, accept);
     if (deep) {
         if (accept2) s->qwen4_reject2_streak = 0u;
@@ -83802,7 +83812,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
     const int token = sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
                                          DS4_N_VOCAB, temperature, top_k,
                                          top_p, min_p, rng, s->sample_probs);
-    step_trace_step(s, s->logits, NULL, 0, token, s->checkpoint.len, temperature, top_k, top_p, min_p, rng0, 0);
+    step_trace_step(s, s->logits, NULL, 0, token, s->checkpoint.len, temperature, top_k, top_p, min_p, rng0, STEP_TRACE_DRAW);
     return token;
 }
 
@@ -87573,8 +87583,8 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
                 s->qwen4_spec_cycles++;
                 const float *target = session_sampling_logits(s, rows, mem[i].tokens, 1);
                 const bool accept = sample_argmax(target, V) == mem[i].tokens[1] || qwen4_spec_force_accept();
-                if (accept) step_trace_step(s, rows, mem[i].tokens, 1, mem[i].tokens[1], (int)pos0[i] + 1, 0.0f, 0, 1.0f, 0.0f, 0, 1);
-                else step_trace_rejected(s, mem[i].tokens[1], (int)pos0[i] + 1);
+                step_trace_step(s, rows, mem[i].tokens, 1, mem[i].tokens[1], (int)pos0[i] + 1, 0.0f, 0, 1.0f, 0.0f, 0,
+                                accept ? STEP_TRACE_DRAFT : STEP_TRACE_REJECTED);
                 qwen4_spec_note_first_draft(s, accept);
                 n_draft++;
                 n_acc += accept;

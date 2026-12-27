@@ -15161,6 +15161,7 @@ decode_again:
             (j->req.thinking_budget >= 0 ? j->req.thinking_budget : s->thinking_budget) : 0);
     ds4_tokens tbudget_forced = {0};
     int tbudget_forced_pos = 0;
+    ds4_session_step_trace_request(slot->session, j->req.seed, rng, &j->req.sampling, max_tokens);
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
     int decode_steps = 0;   /* qwen_ios S2-ds4: completion / steps = tokens per step (MTP acceptance) */
@@ -15501,6 +15502,7 @@ decode_again:
         if (kept < ntok && !text_stop && !job_cancelled(j) && strcmp(finish, "error")) {
             int pos = block_start + kept;
             const double rewind_t0 = now_sec();
+            ds4_session_step_trace_rewind(slot->session, stop_token >= 0 ? pos + 1 : pos);
             trace_event(s, trace_id, "speculative boundary rewind: from=%d to=%d",
                         ds4_session_pos(slot->session), pos);
             if (server_generation_rewind(s, slot, &j->req, pos,
@@ -15514,6 +15516,9 @@ decode_again:
         }
         if (stop_decode) break;
     }
+    ds4_session_step_trace_end(slot->session,
+        job_cancelled(j) ? "cancelled" : g_stop_requested ? "shutdown" : app_backgrounded() ? "background" : finish,
+        !strcmp(finish, "stop") || !strcmp(finish, "length") ? stop_detail : NULL, completion, stop_token);
     server_generation_leave(s);
     uint64_t dec_hits1 = 0, dec_miss1 = 0;
     if (ds4_gpu_qwen_ios_cache_counters) ds4_gpu_qwen_ios_cache_counters(&dec_hits1, &dec_miss1);

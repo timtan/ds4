@@ -75,6 +75,11 @@ void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
  * Prompt tokens, cached history and rejected drafts do not count as output. */
 void ds4_session_begin_sampling(ds4_session *s, float presence_penalty);
 void ds4_session_note_output(ds4_session *s, int token);
+/* qwen_ios EODD step trace (ds4_step_trace.inc): no-ops unless DS4_STEP_TRACE
+ * is set, and always in iOS builds.  request: right before begin_sampling. */
+void ds4_session_step_trace_request(ds4_session *s, uint64_t seed, uint64_t rng, const ds4_sampling_options *options, int max_tokens);
+void ds4_session_step_trace_rewind(ds4_session *s, int pos);
+void ds4_session_step_trace_end(ds4_session *s, const char *finish, const char *detail, int tokens, int stop_token);
 
 typedef void (*ds4_session_progress_fn)(void *ud, const char *event, int current, int total);
 typedef bool (*ds4_session_cancel_fn)(void *ud);
