@@ -250,7 +250,8 @@ def request(srv, messages, tools, fixed=None, max_tokens=48, think=False, stop_a
             "load_ms": [(float(a), float(b)) for a, b in re.findall(r"kv cache hit prefix .*load=([\d.]+) ms hash=([\d.]+) ms", log)],
             "model_mismatch": "reason=model-mismatch" in log,
             "hits": re.findall(r"kv cache hit text tokens=\d+ .*file=.*/(\w+)\.kv", log),
-            "misses": re.findall(r"kv cache miss reason=([\w-]+) .*file=.*/(\w+)\.kv", log)}
+            "misses": re.findall(r"kv cache miss reason=([\w-]+) .*file=.*/(\w+)\.kv", log),
+            "failed": re.findall(r"kv cache load failed.* /.*/(\w+)\.kv: (.*?) load=", log)}
 
 
 def run_arm(name, binary, kv_dir, out, env, seq, fresh=True, extra=()):
@@ -696,7 +697,7 @@ def judge(out):
         ref, x, c, y = h["HREF"]["r3"], *(k[n]["r3"] for n in ("KH6_other_rows", "KH6c_other_rows_no_hash", "KH6n_other_file"))
         ck("KH6 KV rows of another prompt refused by the hash", ["prefix-hash-mismatch", k["KH6_other_rows"]["_file"]] in x["misses"] and x["cached"] == 0 and same(x, ref))
         ck("KH6c without the hash they are taken and the answer is wrong", k["KH6c_other_rows_no_hash"]["_file"] in c["hits"] and c["cached"] > 0 and not c["token_mismatch"] and c["text"] != ref["text"], f"{ref['text']!r} -> {c['text']!r}")
-        ck("KH6n the file of another prompt under this name refused", not y["hits"] and y["cached"] == 0 and same(y, ref), f"cached {y['cached']}")
+        ck("KH6n the file of another prompt under this name refused", [k["KH6n_other_file"]["_file"], "cached text hash mismatch"] in y["failed"] and not y["hits"] and y["cached"] == 0 and same(y, ref), y["failed"])
     if f := R["frame"]:
         pre = {a: {x: [s[0] for s in f[a][x]["stored"] if s[1] == "prefix"] for x in f[a] if x[0] != "_"} for a in f}
         own = f["F"]["router1"]["prompt"] - f["F"]["router1"]["cached"]   # the user's lines and the end of the turn
