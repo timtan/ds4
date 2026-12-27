@@ -1,7 +1,7 @@
 """qwen_ios "ds4_keep_helper" / "ds4_slot_strict" gates on a real model (Mac).  Every part is its own GPU-lock hold:
 
   gpulock.py python3 tests/qwen_ios_keep_helper.py --server ds4-server --model M --out D --part facts   (also runs on a server without the two fields)
-  ... --part keep | strict | cut
+  ... --part keep | strict | cut | stops
   shasum -a 256 M > D/model.sha256   # once, before the parts
   python3 tests/qwen_ios_keep_helper.py --out D --judge     # no GPU; exit 0 = every check passed, a missing part or number fails
 
@@ -12,12 +12,16 @@ cut:    the main conversation cut while it reads (max_tokens 0, its system promp
         request, and in a second conversation the next turn at once (the user interrupts): against runs that were never cut.
         OLD, known-bad: nothing is kept (DS4_QWEN_IOS_BG_CHUNK_SAVE=0) | NOSTOP,
         known-bad: the resumed read skips the stop of the cold checkpoint (other chunks) | PERTURB, known-bad: what is kept is not what was read.
+stops:  the same for every other place a first read can be cut, SCUT against SWHOLE: in the last chunk before a stop (prefix, second
+        prefix, cold checkpoint), in the last chunk of all, with another conversation or a killed app before the request comes
+        again, and a cut second turn.  Each must also store the entries the uncut run stores.  Known-bad: run it on a server before
+        this was fixed (ds4 9ad2475), the judge must fail: at_prefix, at_cold, evicted, killed, short.
 keep:   KEEP main turns carry ds4_keep_helper | NOKEEP they do not (known-bad for the re-read) | ALONE the same main turns
         with no sub-agent | POLLUTE known-bad for "main is not changed".
 strict: no helper can be made (DS4_QWEN_IOS_HELPER_NO_CAP=1): STRICT is answered 503 and main's state hash stays | LOOSE,
         known-bad, runs on main and changes it.
 """
-import argparse, hashlib, http.client, json, re, shutil, sys, threading, time
+import argparse, hashlib, http.client, json, re, shutil, signal, sys, threading, time
 from pathlib import Path
 
 import qwen_ios_prefix_kv as pk
@@ -59,7 +63,7 @@ def sub_messages(seed, rows=75):
 
 
 def send(srv, messages, cut=None, slot=1, **body):
-    """cut: None | ("read", n) hang up once n prompt chunks are done | ("write", n) after n text pieces"""
+    """cut: None | ("read", n) hang up once n prompt chunks are done | ("log", text) once the server logs it | ("write", n) after n text pieces"""
     raw = json.dumps({"model": "qwen4-35b-a3b", "messages": messages, "stream": True, "stream_options": {"include_usage": True},
                       "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "top_k": 1, "top_p": 1, "min_p": 0,
                       "presence_penalty": 0, **body}, ensure_ascii=False).encode()
@@ -74,11 +78,12 @@ def send(srv, messages, cut=None, slot=1, **body):
 
     def watch_read():   # the server logs a progress line per finished chunk
         while state["cut"] is None and time.time() - t0 < 120:
-            if len(re.findall(r"prefill chunk [1-9]\d*/", srv.log_since(off))) >= cut[1]:
+            log = srv.log_since(off)
+            if cut[1] in log if cut[0] == "log" else len(re.findall(r"prefill chunk [1-9]\d*/", log)) >= cut[1]:
                 return hang_up()
             time.sleep(0.01)
 
-    if cut and cut[0] == "read":
+    if cut and cut[0] in ("read", "log"):
         threading.Thread(target=watch_read, daemon=True).start()
     status, route, text, usage, first, pieces, error = None, None, "", {}, None, 0, ""
     try:
@@ -117,6 +122,8 @@ def send(srv, messages, cut=None, slot=1, **body):
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     return {"status": status, "route": route, "text": text, "prompt": usage.get("prompt_tokens"), "cached": cached,
             "completion": usage.get("completion_tokens"), "first_s": first, "total_s": time.time() - t0, "error": error,
+            "stored": re.findall(r"kv cache stored tokens=(\d+) trimmed=\d+ reason=(\w+)", log), "kept": re.findall(r"session kept at (\d+) tokens", log),
+            "chunks": [int(x) for x in re.findall(r"prefill chunk ([1-9]\d*)/", log)], "start": re.findall(r"ctx=(\d+)\.\.\d+:\d+ prompt start", log),
             "was_cut": state["cut"] is not None, "freed_s": freed, "pieces": pieces,
             "lh": re.findall(r"^LH \d+ \d+ ([0-9a-f]{16})$", log, re.M),
             "ending": re.findall(r"helper on demand: ending \((.*?)\)", log), "created": log.count("helper on demand: created")}
@@ -249,6 +256,64 @@ def part_cut(a):
             "PERTURB": cut_arm(a, "PERTURB", True, {"DS4_QWEN_IOS_TEST_PERTURB_KEPT": "1"})}
 
 
+def stops_arm(a, name, cut):
+    R = {}
+
+    def go(key, r):
+        R[key] = r
+        show(f"{name} {key}", r)
+        print("   ", {k: r[k] for k in ("start", "chunks", "kept", "stored")}, flush=True)
+    sys_ = lambda tag: {"role": "system", "content": f"[{tag}] " + SYSTEM}   # its own prefix entry
+    user = lambda seed, rows=75, head="": {"role": "user", "content": head + bill(seed, rows) + "\nTotal per shop?"}
+    other = [sys_("other"), user(11)]
+
+    def case(srv, key, msgs, where, between=None, **body):
+        if cut:
+            go(f"{key}_cut", send(srv, msgs, where, slot=0, **{"max_tokens": 0, **body}))
+        if between:
+            go(f"{key}_between", send(srv, between, max_tokens=0))
+        go(key, send(srv, msgs, max_tokens=64, **body))
+    with Arm(a, name) as srv:
+        # the chunk that ends at the prefix entry is running: the stop is seen at the cold checkpoint's sync
+        case(srv, "at_prefix", [sys_("a"), user(21)], ("log", "kv cache prefix points"))
+        # the same with a second prefix entry behind it (the text the client names)
+        fixed = "\n".join(f"Shop note {i}: {s} closes at {9 + i} and refunds within {i + 3} days." for i, s in enumerate(SHOPS * 4)) + "\n"
+        case(srv, "at_prefix2", [sys_("b"), user(22, 60, fixed)], ("log", "kv cache prefix points"), ds4_fixed_prefix=fixed)
+        # loaded from the prefix entry; the chunk that ends at the cold checkpoint is running
+        case(srv, "at_cold", [sys_("a"), user(23)], ("read", 3))
+        # another conversation takes the session before the request comes again
+        case(srv, "evicted", [sys_("a"), user(24)], ("read", 2), other)
+        # a prompt whose cold checkpoint is the whole prompt; its last chunk is running
+        case(srv, "short", [sys_("a"), user(25, 25)], ("read", 1))
+        # a second turn, cut and sent again: not a first turn, no stops of one
+        chat = [sys_("a"), user(26, 20)]
+        r = send(srv, chat, max_tokens=24)
+        go("turn1", r)
+        case(srv, "turn2", chat + [{"role": "assistant", "content": r["text"]}, user(27)], ("read", 2))
+    # cut, then the app goes to the background (the session is saved) and is killed; a new process, the same store
+    arm = Arm(a, name + "-app", {"DS4_TEST_APP_BG": "sig,60000"})
+    msgs = [sys_("a"), user(28)]
+    go("killed_warm", send(arm.srv, [sys_("a"), user(29)], max_tokens=0))
+    if cut:
+        go("killed_cut", send(arm.srv, msgs, ("read", 2), max_tokens=0, slot=0))
+        arm.srv.proc.send_signal(signal.SIGUSR1)
+        for _ in range(200):
+            if "app background kv save: " in arm.srv.log_since(0):
+                break
+            time.sleep(0.1)
+    arm.srv.proc.kill()
+    arm.srv.proc.wait()
+    srv = pk.Server(a.server, a.out / f"kv-{name}-app", a.out / f"{name}-app2.log", {})
+    go("killed", send(srv, msgs, max_tokens=64))
+    srv.stop()
+    R["discarded"] = sum((a.out / f"{name}{x}.log").read_text(errors="ignore").count("discarded reason=prefill-failed") for x in ("", "-app", "-app2"))
+    return R
+
+
+def part_stops(a):
+    return {"SCUT": stops_arm(a, "SCUT", True), "SWHOLE": stops_arm(a, "SWHOLE", False)}
+
+
 def part_strict(a):
     R = {}
     for name, strict in (("STRICT", {"ds4_slot_strict": True}), ("LOOSE", {})):
@@ -276,7 +341,7 @@ def judge(out):
         if not ok:
             bad.append(name)
     parts = {}
-    for p in ("facts", "keep", "strict", "cut"):
+    for p in ("facts", "keep", "strict", "cut", "stops"):
         f = out / f"{p}.json"
         if not f.exists():
             check(f"part {p} was run", False)
@@ -337,15 +402,29 @@ def judge(out):
             check(f"cut {key}: known-bad: nothing kept, all read again", O[key]["cached"] in (0, base) and O[f"{key}_cut"]["was_cut"], O[key]["cached"])
             check(f"cut {key}: known-bad: a changed kept session is seen", resumes(P[key], base) and P[key]["text"] != W[key]["text"], P[key]["cached"])
         check("cut: no prefix file was dropped; known-bad drops them", C["discarded"] == 0 and O["discarded"] > 0 and P["perturbed"] == 3, (C["discarded"], O["discarded"], P["perturbed"]))
+    if "stops" in parts:
+        C, W = parts["stops"]["runs"]["SCUT"], parts["stops"]["runs"]["SWHOLE"]
+        entries = lambda *rs: sorted(x for r in rs for x in map(tuple, r["stored"]) if x[1] in ("prefix", "cold"))
+        for key in ("at_prefix", "at_prefix2", "at_cold", "evicted", "short", "turn2", "killed"):
+            c, r, w = C[f"{key}_cut"], C[key], W[key]
+            check(f"stops {key}: cut while reading", c["was_cut"] and c["pieces"] == 0 and c["completion"] is None, (c["start"], c["chunks"]))
+            read = r["prompt"] if key == "short" else int((c["kept"] or [0])[-1])
+            check(f"stops {key}: goes on where it was cut", read > (w["cached"] or 0) and r["cached"] == read, (read, r["cached"], w["cached"]))
+            check(f"stops {key}: every token as in the run that was not cut", same(r, w) and r["completion"] == w["completion"])
+            check(f"stops {key}: the same prefix and cold entries", entries(c, r) == entries(w) and (key == "turn2" or any(x[1] == "cold" for x in entries(w))),
+                  (entries(c, r), entries(w)))
+        check("stops at_prefix: kept at the prefix stop itself", C["at_prefix_cut"]["kept"][-1:] == [x[0] for x in W["at_prefix"]["stored"] if x[1] == "prefix"][:1], C["at_prefix_cut"]["kept"])
+        check("stops at_cold: kept at the cold stop itself", C["at_cold_cut"]["kept"][-1:] == [x[0] for x in W["at_cold"]["stored"] if x[1] == "cold"][:1], C["at_cold_cut"]["kept"])
+        check("stops: no entry was dropped", C["discarded"] == 0, C["discarded"])
     print(f"{n - len(bad)}/{n} checks passed" + (f"; FAIL: {bad}" if bad else ""))
-    return 1 if bad or len(parts) < 4 else 0
+    return 1 if bad or len(parts) < 5 else 0
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--server"); ap.add_argument("--model")
-    ap.add_argument("--part", choices=("facts", "keep", "strict", "cut"))
+    ap.add_argument("--part", choices=("facts", "keep", "strict", "cut", "stops"))
     ap.add_argument("--judge", action="store_true")
     a = ap.parse_args()
     if a.judge:
@@ -354,7 +433,7 @@ def main():
         ap.error("--server, --model and --part, or --judge")
     a.out.mkdir(parents=True, exist_ok=True)
     pk.MODEL = a.model
-    runs = {"facts": part_facts, "keep": part_keep, "strict": part_strict, "cut": part_cut}[a.part](a)
+    runs = {"facts": part_facts, "keep": part_keep, "strict": part_strict, "cut": part_cut, "stops": part_stops}[a.part](a)
     side = a.out / "model.sha256"   # hashed for this run (shasum -a 256), else the file beside the model
     side = side if side.exists() else Path(a.model + ".sha256")
     (a.out / f"{a.part}.json").write_text(json.dumps({

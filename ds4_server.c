@@ -10241,6 +10241,9 @@ struct server_slot {
     /* qwen_ios: the prefill of a conversation's first request was stopped and
      * kept at this many tokens (prefill_stopped); 0 = none.  See resumes_first_turn. */
     int first_turn_kept_at;
+    /* qwen_ios: where this job's last completed sync (or the state it started
+     * from) left the session, 0 = this job has no state there yet (prefill_boundary) */
+    int synced_at;
     /* Wall time of the last completed job on this slot, stamped by the slot
      * worker; drives the staleness tiers in job_slot_score(). */
     time_t last_used;
@@ -10808,12 +10811,13 @@ struct job {
     bool done;
     bool cancelled;
     uint64_t lifecycle0;   /* qwen_ios: ds4_gpu_qwen_ios_lifecycle_failures() when the job started */
-    /* qwen_ios background chunk save: the prefill stopped by the app lifecycle
+    /* qwen_ios: the prefill stopped by the app lifecycle or a client that hung up
      * left the session at this many tokens (0 = none), with the gate's refused
      * total at that moment (see prefill_stopped) */
-    int bg_kept_tokens;
-    uint64_t bg_kept_refused;
+    int kept_tokens;
+    uint64_t kept_refused;
     bool first_turn;   /* qwen_ios: the prefill starts a conversation (nothing cached, a prefix entry, or resumes_first_turn) */
+    int kept_before;   /* qwen_ios: slot->first_turn_kept_at when this job came */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
@@ -10917,6 +10921,7 @@ static void worker_release(void) {
  * background, as iOS refuses it before didEnterBackground): its failure is
  * answered as a background stop, not as an error. */
 static bool job_lifecycle_failed(const job *j);
+static int prefill_boundary(const server *s, const server_slot *slot, int rc);
 static int prefill_stopped(server *s, server_slot *slot, job *j, uint64_t lc_sync0, int rc, const char *disk_path);
 
 /* Prefill polls this: a background stop interrupts it like a client cancel. */
@@ -11518,6 +11523,7 @@ static void apply_anthropic_stream_tool_ids(tool_calls *calls,
 #define KV_EXT_TOOL_MAP DS4_KVSTORE_EXT_TOOL_MAP
 #define KV_EXT_RESPONSES_VISIBLE DS4_KVSTORE_EXT_RESPONSES_VISIBLE
 #define KV_EXT_THINKING_VISIBLE DS4_KVSTORE_EXT_THINKING_VISIBLE
+#define KV_EXT_FIRST_TURN_PART DS4_KVSTORE_EXT_FIRST_TURN_PART
 #define KV_TOOL_MAP_MAGIC0 'K'
 #define KV_TOOL_MAP_MAGIC1 'T'
 #define KV_TOOL_MAP_MAGIC2 'M'
@@ -11919,12 +11925,17 @@ static int kv_cache_cold_len(const kv_disk_cache *kc, const ds4_tokens *prompt,
 }
 
 
-/* The live tokens this request continues from are a conversation's first prefill
- * that was stopped and kept.  It then stops at the same points as if it had never
- * been stopped (prefix entries, cold checkpoint): the same chunks, so the same
- * answer, and the next turns find their checkpoint. */
-static bool resumes_first_turn(const server_slot *slot, int cached, int disk_cached) {
-    return slot->first_turn_kept_at > 0 && cached == slot->first_turn_kept_at && disk_cached == 0;
+/* The state this request continues from is a conversation's first prefill that was
+ * stopped and kept: live, or stored meanwhile (another conversation took the
+ * session, or the app went to the background) and loaded again.  It then stops at
+ * the same points as if it had never been stopped (prefix entries, cold
+ * checkpoint): the same chunks, so the same answer, and the next turns find their
+ * checkpoint.  Any request that starts with all of those tokens counts, also the
+ * conversation's next turn (the user interrupts): sent alone it would be read as a
+ * first turn too. */
+static bool resumes_first_turn(int kept_at, int cached, int disk_cached, uint8_t disk_ext) {
+    if (disk_cached > 0) return (disk_ext & KV_EXT_FIRST_TURN_PART) != 0;
+    return kept_at > 0 && cached == kept_at;
 }
 
 static int kv_cache_continued_store_target(const kv_disk_cache *kc, int live_tokens) {
@@ -12185,7 +12196,10 @@ static bool kv_cache_store_current(server *s, server_slot *slot,
                                              visible_text, visible_ext, visible_key);
         free(visible_text);
     } else {
-        ok = kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
+        /* half of a first prefill: the entry says so (resumes_first_turn) */
+        const bool part = slot->first_turn_kept_at > 0 && tokens->len == slot->first_turn_kept_at;
+        ok = kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
+                                             NULL, part ? KV_EXT_FIRST_TURN_PART : 0, NULL);
     }
     return ok;
 }
@@ -12231,6 +12245,15 @@ static void kv_cache_slot_restore_suppressed(server_slot *slot,
         slot->continued_last_store_tokens == suppressed_tokens) {
         slot->continued_last_store_tokens = old_tokens;
     }
+}
+
+/* The cold checkpoint of a prompt that is stored whole, once all of it was read. */
+static void kv_cache_store_whole_cold(server *s, server_slot *slot, const ds4_tokens *prompt,
+                                      int suppressed_continued_last) {
+    if (kv_cache_store_live_prefix(s, slot, prompt, prompt->len, "cold"))
+        kv_cache_slot_note_store(slot, prompt->len);
+    else
+        kv_cache_slot_restore_suppressed(slot, suppressed_continued_last, prompt->len);
 }
 
 static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
@@ -12513,11 +12536,23 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
      * or tokenizer change behind the same bytes) is a miss and the entry is
      * dropped so the next request stores a correct one.
      * DS4_TEST_KV_PREFIX_NO_TOKEN_CHECK=1 skips the check (known-bad). */
+    const ds4_tokens *lt = loaded > 0 ? ds4_session_tokens(slot->session) : NULL;
+    const bool same = canonical_prompt && lt && lt->len == loaded &&
+                      canonical_prompt->len >= loaded &&
+                      !memcmp(lt->v, canonical_prompt->v, (size_t)loaded * sizeof(lt->v[0]));
+    if (loaded > 0 && (lr.ext_flags & KV_EXT_FIRST_TURN_PART)) {
+        /* half of a first prefill may end inside a word: it goes on as that
+         * prefill only on the request's own tokens, else as any other entry */
+        if (!same) {
+            lr.ext_flags &= (uint8_t)~KV_EXT_FIRST_TURN_PART;
+        } else if (effective_prompt) {
+            ds4_tokens_free(effective_prompt);
+            ds4_tokens_copy(effective_prompt, canonical_prompt);
+        }
+        server_log(DS4_LOG_KVCACHE, "ds4-server: kv cache hit first turn stopped at %d tokens: token-check=%s",
+                   loaded, same ? "ok" : "differs");
+    }
     if (loaded > 0 && lr.reason == DS4_KVSTORE_REASON_PREFIX) {
-        const ds4_tokens *lt = ds4_session_tokens(slot->session);
-        const bool same = canonical_prompt && lt && lt->len == loaded &&
-                          canonical_prompt->len >= loaded &&
-                          !memcmp(lt->v, canonical_prompt->v, (size_t)loaded * sizeof(lt->v[0]));
         if (!same && !qwen_ios_test_env_on("DS4_TEST_KV_PREFIX_NO_TOKEN_CHECK")) {
             int at = 0;
             while (lt && canonical_prompt && at < loaded && at < lt->len &&
@@ -13539,6 +13574,7 @@ static int server_session_sync(server *s, server_slot *slot,
     if (!s->batched_mode) {
         if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
         int rc = ds4_session_sync(slot->session, prompt, err, errlen);
+        if (rc == 0) slot->synced_at = ds4_session_pos(slot->session);
         server_prefill_leave(s);
         return rc;
     }
@@ -13561,7 +13597,7 @@ static int server_session_sync(server *s, server_slot *slot,
         prefix.len = target;
         if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
         int rc = ds4_session_sync(slot->session, &prefix, err, errlen);
-        if (rc == 0) done = ds4_session_pos(slot->session);
+        if (rc == 0) slot->synced_at = done = ds4_session_pos(slot->session);
         server_prefill_leave(s);
         called = true;
         if (rc != 0) return rc;
@@ -14890,9 +14926,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     int prefix_pts[2] = {0, 0};
     int n_prefix = 0;
     const bool from_prefix = disk_cached > 0 && disk_cache_reason == DS4_KVSTORE_REASON_PREFIX;
-    const bool resumed = !multimodal && resumes_first_turn(slot, cached, disk_cached);
+    const bool resumed = !multimodal &&
+        resumes_first_turn(slot->first_turn_kept_at, cached, disk_cached, disk_cache_ext_flags);
     j->first_turn = !multimodal && (cached == 0 || from_prefix || resumed);
+    j->kept_before = slot->first_turn_kept_at;
     slot->first_turn_kept_at = 0;
+    slot->synced_at = multimodal ? 0 : cached;
     if (j->first_turn &&
         slot_prefix_kv(s, slot) && qwen_ios_prefix_kv_on(s) &&
         prompt_for_sync->len == j->req.prompt.len &&
@@ -14933,7 +14972,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
             return;
         }
-        kv_cache_store_live_prefix(s, slot, prompt_for_sync, pt, "prefix");
+        /* the same stop, but no prefix entry out of a file without a content hash */
+        if (!resumed || disk_cached == 0) kv_cache_store_live_prefix(s, slot, prompt_for_sync, pt, "prefix");
         ds4_tokens_free(&prefix);
         prefix_pos = pt;
     }
@@ -15044,6 +15084,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (job_cancelled(j)) {
         ds4_session_set_progress(slot->session, NULL, NULL);
         ds4_session_set_display_progress(slot->session, NULL, NULL);
+        /* all of it was read: a short prompt's cold checkpoint is due as if the
+         * client were still there (the same request again only goes on from memory) */
+        if (!multimodal && cold_store_len == prompt_for_sync->len)
+            kv_cache_store_whole_cold(s, slot, prompt_for_sync, suppressed_continued_last);
         request_live_state_clear(s, slot);
         trace_event(s, trace_id, "cancelled after prefill");
         ds4_tokens_free(&effective_prompt);
@@ -15064,16 +15108,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                req_flags[0] ? " " : "",
                req_flags,
                now_sec() - t0);
-    if (cold_store_len == prompt_for_sync->len) {
-        if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
-                                       cold_store_len, "cold")) {
-            kv_cache_slot_note_store(slot, cold_store_len);
-            suppressed_continued_last = -1;
-        } else {
-            kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
-                                             cold_store_len);
-        }
-    }
+    if (cold_store_len == prompt_for_sync->len)
+        kv_cache_store_whole_cold(s, slot, prompt_for_sync, suppressed_continued_last);
     char id[96];
     responses_random_id(id, sizeof(id),
                         j->req.kind == REQ_CHAT ? "chatcmpl-" : "cmpl-");
@@ -16105,9 +16141,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         /* background chunk save: the refusals all came before the prefill
          * stopped, and the session still is the boundary it was rolled back
          * to (prefill_stopped) */
-        const bool keep = j->bg_kept_tokens > 0 &&
-                          ds4_gpu_qwen_ios_bg_refused_total() == j->bg_kept_refused &&
-                          ds4_session_interrupted_at(slot->session) == j->bg_kept_tokens;
+        const bool keep = j->kept_tokens > 0 &&
+                          ds4_gpu_qwen_ios_bg_refused_total() == j->kept_refused &&
+                          prefill_boundary(s, slot, DS4_SESSION_SYNC_INTERRUPTED) == j->kept_tokens;
         if (!keep) ds4_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
         request_live_state_clear(s, slot);
@@ -16151,9 +16187,8 @@ static bool job_lifecycle_failed(const job *j) {
  *  - it was stopped, not broken: the client hung up (rc says interrupted), or the
  *    app lifecycle stopped it (background, or GPU work refused / failed while not
  *    active; the background KV save can then store the session);
- *  - the engine left the session at a completed prefill chunk (`at`, from
- *    ds4_session_interrupted_at: rolled back if a chunk's work was refused or
- *    failed), and the job saw no lifecycle failure before this sync (lc_sync0).
+ *  - the session is at a completed prefill chunk (`at`, prefill_boundary), and the
+ *    job saw no lifecycle failure before this sync (lc_sync0).
  * The same prompt sent again goes on from there.  Returns the kept token count, 0 = drop. */
 static int prefill_keep_at(job *j, uint64_t lc_sync0, int rc, int at) {
     if (!j || at <= 0 || lc_sync0 != j->lifecycle0) return 0;
@@ -16161,22 +16196,45 @@ static int prefill_keep_at(job *j, uint64_t lc_sync0, int rc, int at) {
     return app_backgrounded() || job_lifecycle_failed(j) ? at : 0;
 }
 
+/* The completed chunk a stopped prefill left the session at, 0 = none.  Either the
+ * engine stopped between two chunks of a sync (ds4_session_interrupted_at: rolled
+ * back if a chunk's work was refused or failed), or the stop was only seen between
+ * two syncs (a prefix / cold stop's last chunk was running or its entry was being
+ * written, a batched quantum ended, nothing was read yet): the next sync then
+ * returns before it touches the session, which still is where the last one, or
+ * the load, left it.  The second kind for Qwen4 only; other models drop as before.
+ * Caller holds inference_mu. */
+static int prefill_boundary(const server *s, const server_slot *slot, int rc) {
+    const int at = ds4_session_interrupted_at(slot->session);
+    if (at > 0) return at;
+    if (rc != DS4_SESSION_SYNC_INTERRUPTED || (s->engine && !ds4_engine_is_qwen4(s->engine))) return 0;
+    return slot->synced_at > 0 && ds4_session_checkpoint_valid(slot->session) &&
+           ds4_session_pos(slot->session) == slot->synced_at ? slot->synced_at : 0;
+}
+
 /* The one place that decides it, for every sync of generate_job_inner: keep
  * (prefill_keep_at), or drop the session together with the disk entry it came
- * from.  After the app went to the background the client still gets 503 "app in
- * background".  DS4_QWEN_IOS_BG_CHUNK_SAVE=0 (ds4.c) never reports a boundary: drops. */
+ * from (no entry: the session stays as it is, only not known as a stopped first
+ * turn).  After the app went to the background the client still gets 503 "app in
+ * background".  DS4_QWEN_IOS_BG_CHUNK_SAVE=0 (ds4.c) reports no boundary inside a
+ * sync: only a stop between two syncs is then kept. */
 static int prefill_stopped(server *s, server_slot *slot, job *j, uint64_t lc_sync0, int rc, const char *disk_path) {
     pthread_mutex_lock(&s->inference_mu);
-    const int at = ds4_session_interrupted_at(slot->session);
+    const int at = prefill_boundary(s, slot, rc);
+    /* stopped before it read or loaded anything: the session still is the one before this job */
+    const bool untouched = !disk_path && slot->synced_at == 0 && rc == DS4_SESSION_SYNC_INTERRUPTED &&
+                           ds4_session_checkpoint_valid(slot->session) &&
+                           ds4_session_pos(slot->session) == j->kept_before;
     pthread_mutex_unlock(&s->inference_mu);
     const int kept = prefill_keep_at(j, lc_sync0, rc, at);
     if (!kept) {
+        if (untouched) slot->first_turn_kept_at = j->kept_before;
         kv_cache_discard_failed_disk_entry(s, slot, disk_path);
         return 0;
     }
-    j->bg_kept_tokens = kept;
+    j->kept_tokens = kept;
     slot->first_turn_kept_at = j->first_turn ? kept : 0;
-    j->bg_kept_refused = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
+    j->kept_refused = ds4_gpu_qwen_ios_bg_refused_total ? ds4_gpu_qwen_ios_bg_refused_total() : 0;
     if (job_cancelled(j)) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: client hung up during prefill; session kept at %d tokens (last completed prefill chunk)", kept);
         /* known-bad: what is kept is not what was read; the answer to the same request must then differ */
@@ -19613,12 +19671,13 @@ static void test_qwen_ios_prefill_stopped(void) {
         g_app_state = state0;
         pthread_mutex_destroy(&j.mu);
     }
-    /* the next request goes on as that first turn only from exactly the kept live tokens */
-    server_slot k = {0};
-    TEST_ASSERT(!resumes_first_turn(&k, 0, 0));
-    k.first_turn_kept_at = 877;
-    TEST_ASSERT(resumes_first_turn(&k, 877, 0));
-    TEST_ASSERT(!resumes_first_turn(&k, 365, 0) && !resumes_first_turn(&k, 877, 877));
+    /* the next request goes on as that first turn only from exactly the kept live
+     * tokens, or from an entry that says it is one */
+    TEST_ASSERT(!resumes_first_turn(0, 0, 0, 0));
+    TEST_ASSERT(resumes_first_turn(877, 877, 0, 0));
+    TEST_ASSERT(!resumes_first_turn(877, 365, 0, 0) && !resumes_first_turn(877, 877, 877, 0));
+    TEST_ASSERT(resumes_first_turn(0, 877, 877, KV_EXT_FIRST_TURN_PART));
+    TEST_ASSERT(!resumes_first_turn(0, 877, 877, KV_EXT_TOOL_MAP | KV_EXT_THINKING_VISIBLE));
     /* dropped: the file and the session, whatever the reason (this session reports no boundary) */
     for (int rc = 1; rc <= 2; rc++) {
         char path[] = "/tmp/ds4-stopped-test.XXXXXX";
@@ -19643,6 +19702,135 @@ static void test_qwen_ios_prefill_stopped(void) {
         pthread_mutex_destroy(&s.kv_mu);
         pthread_mutex_destroy(&s.inference_mu);
     }
+    /* the stop was only seen between two syncs: kept where the last one left the session, with its file */
+    static const struct { int rc, synced, len, kept; } b[] = {
+        {2, 3, 3, 3},
+        {1, 3, 3, 0},   /* the next sync really failed */
+        {2, 0, 3, 0},   /* nothing of this job is in the session */
+        {2, 2, 3, 0},   /* it moved on since, and no boundary was reported */
+        {2, 3, 0, 0},   /* it was reset */
+    };
+    for (size_t i = 0; i < sizeof(b) / sizeof(b[0]); i++) {
+        char path[] = "/tmp/ds4-stopped-test.XXXXXX";
+        const int fd = mkstemp(path), tok[] = {1, 2, 3};
+        TEST_ASSERT(fd >= 0 && IN == 2);
+        if (fd < 0) continue;
+        close(fd);
+        server s = {0};
+        server_slot slot = {.synced_at = b[i].synced};
+        job j = {0};
+        pthread_mutex_init(&s.inference_mu, NULL);
+        pthread_mutex_init(&s.kv_mu, NULL);
+        pthread_mutex_init(&j.mu, NULL);
+        j.cancelled = j.first_turn = true;
+        j.lifecycle0 = lc;
+        slot.session = ds4_session_new_test_checkpoint(tok, b[i].len);
+        TEST_ASSERT(prefill_boundary(&s, &slot, b[i].rc) == b[i].kept);   /* also what a stop by the background asks */
+        TEST_ASSERT(prefill_stopped(&s, &slot, &j, lc, b[i].rc, path) == b[i].kept);
+        TEST_ASSERT(slot.first_turn_kept_at == b[i].kept && j.kept_tokens == b[i].kept);
+        TEST_ASSERT((access(path, F_OK) == 0) == (b[i].kept > 0) && ds4_session_checkpoint_valid(slot.session) == (b[i].kept > 0));
+        unlink(path);
+        ds4_session_free(slot.session);
+        pthread_mutex_destroy(&j.mu);
+        pthread_mutex_destroy(&s.kv_mu);
+        pthread_mutex_destroy(&s.inference_mu);
+    }
+}
+
+/* generate_job_inner around a client that is gone before the first sync (no
+ * engine, no kv-disk): what the slot then knows about a stopped first turn. */
+static void test_qwen_ios_first_turn_flag(void) {
+    static const int tok[] = {1, 2, 3, 4, 5, 6}, other[] = {9, 8, 7, 6, 5, 4};
+    static const struct { bool same; int kept_before, want_kept, want_flag; } c[] = {
+        {true, 4, 4, 4},    /* goes on from the kept first turn: still one */
+        {true, 0, 4, 0},    /* a later turn: kept, but no first turn */
+        {true, 3, 4, 0},    /* the flag is of other tokens */
+        {false, 4, 0, 4},   /* another conversation that read nothing: the kept first turn is still there */
+        {false, 3, 0, 0},   /* ... but a flag that does not fit the session goes */
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        server s = {0};
+        server_slot slot = {.first_turn_kept_at = c[i].kept_before, .synced_at = 99};
+        job j = {0};
+        pthread_mutex_init(&s.inference_mu, NULL);
+        pthread_mutex_init(&s.kv_mu, NULL);
+        pthread_mutex_init(&s.tool_mu, NULL);
+        pthread_mutex_init(&s.model_mu, NULL);
+        pthread_mutex_init(&j.mu, NULL);
+        s.slots = &slot;
+        s.slot_count = 1;
+        request_init(&j.req, REQ_CHAT, 1);
+        for (int k = 0; k < 6; k++) ds4_tokens_push(&j.req.prompt, (c[i].same ? tok : other)[k]);
+        j.fd = -1;
+        j.cancelled = true;
+        j.lifecycle0 = lifecycle_failures_now();
+        slot.running = &j;
+        slot.session = ds4_session_new_test_checkpoint(tok, 4);
+        generate_job_inner(&s, &slot, &j);
+        TEST_ASSERT(j.kept_tokens == c[i].want_kept);
+        TEST_ASSERT(slot.first_turn_kept_at == c[i].want_flag);
+        TEST_ASSERT(ds4_session_checkpoint_valid(slot.session) && ds4_session_pos(slot.session) == 4);
+        ds4_session_free(slot.session);
+        request_free(&j.req);
+        pthread_mutex_destroy(&j.mu);
+        pthread_mutex_destroy(&s.model_mu);
+        pthread_mutex_destroy(&s.tool_mu);
+        pthread_mutex_destroy(&s.kv_mu);
+        pthread_mutex_destroy(&s.inference_mu);
+    }
+}
+
+/* worker_main itself around a live helper: a plain main job ends it, one with
+ * "ds4_keep_helper" does not and its end restarts the idle time.  The client is
+ * gone, so no job reaches the engine. */
+static void test_qwen_ios_keep_helper_worker(void) {
+    const uint64_t app_gen0 = g_helper_app_gen;
+    const double used0 = g_helper_last_used;
+    for (int keep = 0; keep < 2; keep++) {
+        server s = {0};
+        server_slot main_slot = {0}, helper = {.id = 1};
+        s.slots = &main_slot;
+        s.slot_count = 1;
+        s.helper = &helper;
+        s.helper_on_demand = true;
+        pthread_mutex_init(&s.inference_mu, NULL);
+        pthread_mutex_init(&s.model_mu, NULL);
+        pthread_cond_init(&s.model_cv, NULL);
+        pthread_mutex_init(&s.mu, NULL);
+        pthread_cond_init(&s.cv, NULL);
+        main_slot.session = ds4_session_new_test_checkpoint(NULL, 0);
+        job j = {.fd = -1, .cancelled = true};
+        pthread_mutex_init(&j.mu, NULL);
+        pthread_cond_init(&j.cv, NULL);
+        j.req.ds4_keep_helper = keep;
+        g_helper_live_flag = 1;
+        g_helper_app_gen = g_app_left_gen;
+        g_helper_last_used = now_sec() - 10.0;   /* inside the 20 s limit */
+        s.head = s.tail = &j;
+        pthread_t th;
+        TEST_ASSERT(pthread_create(&th, NULL, worker_main, &s) == 0);
+        pthread_mutex_lock(&j.mu);
+        while (!j.done) pthread_cond_wait(&j.cv, &j.mu);
+        pthread_mutex_unlock(&j.mu);
+        pthread_mutex_lock(&s.mu);
+        s.stopping = true;
+        pthread_cond_broadcast(&s.cv);
+        pthread_mutex_unlock(&s.mu);
+        pthread_join(th, NULL);
+        TEST_ASSERT(helper_live(&s) == (keep == 1));
+        if (keep) TEST_ASSERT(now_sec() - g_helper_last_used < 5.0);
+        g_helper_live_flag = 0;
+        ds4_session_free(main_slot.session);
+        pthread_cond_destroy(&j.cv);
+        pthread_mutex_destroy(&j.mu);
+        pthread_cond_destroy(&s.cv);
+        pthread_mutex_destroy(&s.mu);
+        pthread_cond_destroy(&s.model_cv);
+        pthread_mutex_destroy(&s.model_mu);
+        pthread_mutex_destroy(&s.inference_mu);
+    }
+    g_helper_app_gen = app_gen0;
+    g_helper_last_used = used0;
 }
 
 /* qwen_ios dual2: ending a helper is idempotent (a second end, e.g. the app's
@@ -27156,6 +27344,8 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_ios_keep_strict_parse();
     test_qwen_ios_keep_helper();
     test_qwen_ios_prefill_stopped();
+    test_qwen_ios_first_turn_flag();
+    test_qwen_ios_keep_helper_worker();
     test_qwen_ios_helper_end_idempotent();
     test_qwen_ios_helper_background_503();
     test_qwen_ios_bg_gate_metal();

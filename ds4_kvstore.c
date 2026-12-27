@@ -1568,7 +1568,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     const uint64_t now = (uint64_t)time(NULL);
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
     uint8_t ext_flags = trailer_est_bytes > 0 && hooks ? hooks->ext_flag : 0;
-    if (text_override) ext_flags |= cache_text_ext;
+    ext_flags |= text_override ? cache_text_ext : cache_text_ext & DS4_KVSTORE_EXT_FIRST_TURN_PART;
     ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits, kc->model_fp,
                             reason_code, ext_flags,
                             (uint32_t)store_tokens.len, 0,
