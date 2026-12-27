@@ -2,7 +2,8 @@
  * usage: dual_probe MODEL CTX CHUNK HELPER(0/1) N MODE[,MODE...]
  * modes: main, help (one session alone, MTP), mainp (alone, no MTP), mains (alone, t0.7),
  *        ilv / ilvs / ilvp (turns, MTP greedy / t0.7 / no MTP), bat (one forward, 2 rows),
- *        batm (one forward, MTP, 4 rows), mixC (main decodes, helper reads C tokens per turn)
+ *        batm (one forward, MTP, 4 rows), mixC (main decodes, helper reads C tokens per turn),
+ *        priK (main takes K MTP steps per helper step), mixCkK (K main steps between reads of C)
  * PROBE_READ=<n>: mix reads only the first n tokens. One "RESULT {json}" line per mode; the memory
  * numbers in it are the worst 50 ms sample inside the timed part, load_* since process start. */
 #include "ds4.h"
@@ -109,6 +110,7 @@ int main(int ac, char **av) {
     for (char *m = strtok(modes, ","); m; m = strtok(NULL, ",")) {
         memset(d, 0, sizeof d);
         const int mix = !strncmp(m, "mix", 3) ? atoi(m + 3) : 0;
+        const int pri = !strncmp(m, "pri", 3) ? atoi(m + 3) : mix && strchr(m, 'k') ? atoi(strchr(m, 'k') + 1) : 1;
         const int solo = !strncmp(m, "main", 4) ? 0 : !strcmp(m, "help") ? 1 : -1;
         for (int i = 0; i < 1 + helper; i++) {
             if (ds4_session_create(&d[i].s, E, i ? 8192 : ctx)) die("create");
@@ -122,14 +124,15 @@ int main(int ac, char **av) {
             const int want = phase ? 48 + N : 48;
             if (phase) { n0[0] = d[0].n; n0[1] = d[1].n; ds4_gpu_qwen_ios_cache_counters(&h0, &m0); steps = 0; nb = ds4_qwen_ios_native_batches(); mem_window(); t0 = now(); }
             for (;;) {
-                if (solo >= 0 ? d[solo].n >= want : mix ? (phase ? fed >= lng.len : d[0].n >= want) : (d[0].n >= want && d[1].n >= want)) break;
+                if (solo >= 0 ? d[solo].n >= want : mix ? (phase ? fed >= lng.len : d[0].n >= want) : (d[0].n >= want && (d[1].n >= want || !strncmp(m, "pri", 3)))) break;
                 const double a = now();
                 if (solo >= 0) step1(&d[solo], kind);
                 else if (mix) {
-                    step1(&d[0], 1);
+                    for (int k = 0; k < pri; k++) step1(&d[0], 1);
                     if (phase) { fed = fed + mix < lng.len ? fed + mix : lng.len; ds4_tokens t = lng; t.len = fed;
                                  if (ds4_session_sync(d[1].s, &t, err, sizeof err)) die("mix sync"); }
-                } else if (!strncmp(m, "ilv", 3)) { step1(&d[0], kind); step1(&d[1], kind); }
+                } else if (!strncmp(m, "pri", 3)) { for (int k = 0; k < pri; k++) step1(&d[0], 1); step1(&d[1], 1); }
+                else if (!strncmp(m, "ilv", 3)) { step1(&d[0], kind); step1(&d[1], kind); }
                 else step2(d, !strcmp(m, "batm"));
                 steps++;
                 const double el = now() - a;
