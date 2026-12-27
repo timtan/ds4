@@ -11879,7 +11879,9 @@ static int kv_cache_chat_anchor_pos(const kv_disk_cache *kc,
  * cached == 0 request does.  The next turn needs the checkpoint, also when it
  * ends in this request's own text: after a thinking or a stopped answer the
  * live session does not match the history the client sends, and after an engine
- * restart there is no live session.  prefix_pos: the session is already there. */
+ * restart there is no live session.  prefix_pos: the session is already there;
+ * a checkpoint a few tokens past a prefix entry is still stored (Qwen4 has no
+ * anchor, so a prompt under align + trim tokens is stored whole). */
 static int kv_cache_cold_len(const kv_disk_cache *kc, const ds4_tokens *prompt,
                              int cached, bool from_prefix, int prefix_pos,
                              int user_token, int assistant_token) {
@@ -25222,7 +25224,18 @@ static void test_kv_cache_cold_len_after_prefix(void) {
     TEST_ASSERT(kv_cache_cold_len(&kc, &p, 0, false, 203, user, assistant) == 2048);
     TEST_ASSERT(kv_cache_cold_len(&kc, &p, 203, true, 203, user, assistant) == 2048);
     TEST_ASSERT(kv_cache_cold_len(&kc, &p, 2048, true, 2048, user, assistant) == 0);  /* already past it */
-    p.v[1534] = user;                                                               /* agent: the anchor is the prefix entry */
+    /* What the qwen_ios model does: it has no user / assistant token, so never an anchor.  An agent's first request
+     * (1534 tokens in the prefix entry, 1550 in all) stores all 1550 as well, as it does without prefix KV. */
+    p.len = 1550;
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 0, false, 1534, -1, -1) == 1550);
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 1534, true, 1534, -1, -1) == 1550);
+    p.len = 1535;                                                                   /* one token past the entry */
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 1534, true, 1534, -1, -1) == 1535);
+    p.len = 1534;                                                                   /* nothing past it */
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 1534, true, 1534, -1, -1) == 0);
+    p.len = 2678;
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 1534, true, 1534, -1, -1) == 2048);
+    p.v[1534] = user;                                                               /* a model with those tokens: anchor == entry */
     TEST_ASSERT(kv_cache_cold_len(&kc, &p, 0, false, 0, user, assistant) == 1534);
     TEST_ASSERT(kv_cache_cold_len(&kc, &p, 1534, true, 1534, user, assistant) == 0);
     p.len = 511;

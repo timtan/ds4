@@ -1,14 +1,17 @@
 """qwen_ios prefix KV gates on a real model (Mac).  Every part is its own GPU-lock hold:
 
   gpulock.py python3 tests/qwen_ios_prefix_kv.py --server ds4-server --model M --qwen-ios <checkout>/qwen_ios --out D --part main
-  ... --part known | helper | helper-known | helper-swap | frame | holdout
+  ... --part next | known | helper | helper-known | helper-swap | frame | holdout
   python3 tests/qwen_ios_prefix_kv.py --out D --judge          # no GPU; exit 0 = every check passed, a missing part fails
 
 The requests are the app's (system prompt, quick tasks, agent, intent router), greedy, think off, app server args.
 main:   P0 prefix KV off | P1 on | REF on, entries never loaded (same split, no disk) | P2 new process on P1's store
 helper: the same three for "intent router on the helper, then the chat on main", plus HA (instructions in a system
         message), HF (no helper: the job runs on main and loads the helper's entry), HOFF (helper switch off)
-known, helper-known, helper-swap: known-bads on copies of those stores.  Lossless = P1 / P2 / H1 / H2 bit-identical to REF.
+next:   the next turn after a thinking answer, a stopped answer and a dead engine reads back as much as without prefix KV (the
+        cold checkpoint of the first turn); known-bad DS4_TEST_KV_PREFIX_NO_COLD.  Only this part sees the call site.
+known, helper-known, helper-swap: known-bads on copies of those stores, prefix files only: a request sent before would
+        load its own cold checkpoint instead.  Each one also shows that it reached the changed file.  Lossless = P1 / P2 / H1 / H2 bit-identical to REF.
 frame:  what may become a prefix file: only the system prompt and the text the client names (ds4_fixed_prefix).  F = the user's
         own words in every way that fooled the token comparison (the probes of review r2 among them); FREF = named texts that
         are not the start of the message; FBAD = a client that names the user's words (known-bad).
@@ -82,7 +85,7 @@ def qt_messages(i, summarize_text=None, preamble_override=None, system=None):
     mid = IDS[i % 3]
     rep = {"{PREAMBLE}": preamble_override or c["preamble"], "{RULES}": rules, "{REMINDER}": rem,
            "{TEXT_OPEN}": c["marker_open"].replace("{ID}", mid), "{TEXT_CLOSE}": c["marker_close"].replace("{ID}", mid),
-           "{TEXT}": summarize_text or TEXTS[i % 3]}
+           "{TEXT}": summarize_text or (TEXTS[i] if i < 3 else " ".join(TEXTS[i % 3].split(". ")[::-1]))}   # never sent before: no cold checkpoint
     s = cf["user_template"]
     out, rest = "", s
     while True:   # one-pass substitution, like QwenQuickTaskCore.subst
@@ -245,7 +248,9 @@ def request(srv, messages, tools, fixed=None, max_tokens=48, think=False, stop_a
             "refused": "fixed prefix refused" in log,
             "hash_mismatch": "reason=prefix-hash-mismatch" in log,
             "load_ms": [(float(a), float(b)) for a, b in re.findall(r"kv cache hit prefix .*load=([\d.]+) ms hash=([\d.]+) ms", log)],
-            "model_mismatch": "reason=model-mismatch" in log}
+            "model_mismatch": "reason=model-mismatch" in log,
+            "hits": re.findall(r"kv cache hit text tokens=\d+ .*file=.*/(\w+)\.kv", log),
+            "misses": re.findall(r"kv cache miss reason=([\w-]+) .*file=.*/(\w+)\.kv", log)}
 
 
 def run_arm(name, binary, kv_dir, out, env, seq, fresh=True, extra=()):
@@ -319,16 +324,20 @@ def part_main(server, out):
 
 
 def copy_store(out, src, name):
+    """prefix files only: the cold checkpoint of a request sent again is longer and would be loaded instead"""
     d = out / name
     shutil.rmtree(d, ignore_errors=True)
-    shutil.copytree(out / src, d)
+    d.mkdir(parents=True)
+    for p, reason, _ in prefix_files(out / src):
+        if reason == 7:
+            shutil.copy2(p, d)
     return d
 
 
 def part_known(server, out):
     K = {}
     a = argparse.Namespace(server=server)
-    full = json.loads((out / "main.json").read_text())["P1"]["qt4"]["cached"]   # the frame entry
+    frame = json.loads((out / "main.json").read_text())["P1"]["qt3"]["hits"][-1]   # the frame entry (a prefix file)
     def kdir(name):
         return copy_store(out, "kv-P1", f"kv-{name}")
     qt3 = [("qt3", SEQ[5][1])]
@@ -338,17 +347,17 @@ def part_known(server, out):
                                        [("qt3", lambda: qt(2, preamble_override=pre))], fresh=False)
     # K2: tampered payload token in the longest prefix entry (bytes key still matches)
     d = kdir("K2")
-    pf = next(p for p in prefix_files(d) if p[1] == 7 and p[2] == full)
+    pf = next(p for p in prefix_files(d) if p[1] == 7 and p[0].stem == frame)
     tamper_token(pf[0], pf[2] - 40)
     K["K2_tampered_payload"] = run_arm("K2", a.server, d, out, NO_HASH, qt3, fresh=False)
     d = kdir("K2c")
-    pf = next(p for p in prefix_files(d) if p[1] == 7 and p[2] == full)
+    pf = next(p for p in prefix_files(d) if p[1] == 7 and p[0].stem == frame)
     tamper_token(pf[0], pf[2] - 40)
     K["K2c_tampered_no_check"] = run_arm("K2c", a.server, d, out,
                                          {**NO_HASH, "DS4_TEST_KV_PREFIX_NO_TOKEN_CHECK": "1"}, qt3, fresh=False)
-    # K7: one bit of the frame entry -> dropped, the next shorter entry (the system prompt) is loaded.  qt4 = qt1 again
+    # K7: one bit of the frame entry -> dropped, the next shorter entry (the system prompt) is loaded
     d = kdir("K7")
-    flip(next(p[0] for p in prefix_files(d) if p[1] == 7 and p[2] == full))
+    flip(d / f"{frame}.kv")
     K["K7_next_shorter"] = run_arm("K7", a.server, d, out, {}, [("qt4", SEQ[6][1])], fresh=False)
     # K3: wrong model fingerprint (all entries) + the ignore-model-id control; numerics tag
     d = kdir("K3")
@@ -417,6 +426,8 @@ def part_helper_known(server, out):
             assert len(f) == 1, f
             change(f[0])
         K[name] = run_arm(name, server, d, out, env, seq, fresh=False, extra=extra)
+        if change:
+            K[name]["_file"] = f[0].stem
     def as_evict(p):
         b = bytearray(p.read_bytes())
         b[5] = 3   # an evict file has no hash
@@ -468,6 +479,7 @@ def part_helper_swap(server, out):
         assert (a_n, len(a_rows)) == (b_n, len(b_rows)) and a_rows != b_rows, (a_n, b_n, len(a_rows), len(b_rows))
         a.write_bytes(b_file if name == "KH6n_other_file" else a_head + b_rows)
         K[name] = run_arm(name, server, d, out, NO_HASH if name.startswith("KH6c") else {}, [("r3", router_req(3))], fresh=False)
+        K[name]["_file"] = a.stem
     return K
 
 
@@ -541,7 +553,7 @@ def part_next(server, out):
                 if died:
                     res[died[0]][1:] = [request(srv, follow(*died[1:]), False, max_tokens=8)]
                 else:
-                    res["prime"] = [request(srv, chat_messages(1), False, max_tokens=8)]   # the prefix file is there from now on
+                    res["prime"] = [request(srv, chat_messages(1), False, max_tokens=8, think=t) for t in (False, True)]   # both heads are on disk from now on
                     for tag, kw in (("think", {"think": True, "max_tokens": 1500}), ("stopped", {"max_tokens": 200, "stop_after": 8})):
                         m = first(tag, 3)
                         a = request(srv, m, False, **kw)
@@ -603,35 +615,38 @@ def judge(out):
     ck("one binary, source tree, model, qwen-ios commit and script for all parts", first and all(v == first for v in stamps.values()),
        json.dumps({k: v for k, v in (first or {}).items() if k != "numerics"}))
     if m := R["main"]:
+        ck("main REF loads nothing", all(m["REF"][k]["cached"] == 0 for k, _ in SEQ))
         for k, _ in SEQ:
             ck(f"main {k} loaded == not loaded", same(m["P1"][k], m["REF"][k]), f"cached {m['P0'][k]['cached']} -> {m['P1'][k]['cached']}/{m['P1'][k]['prompt']}, "
                f"first {m['P0'][k]['first_s']:.2f} -> {m['P1'][k]['first_s']:.2f} s, same as unsplit {same(m['P1'][k], m['P0'][k])}")
         for k in ("chat2", "chat3", "qt2", "qt3", "qt4", "ag2", "ag3"):
-            ck(f"main {k} hits", m["P1"][k]["cached"] > 0)
+            ck(f"main {k} hits a prefix file", m["P1"][k]["cached"] > 0 and len(m["P1"][k]["load_ms"]) == 1)
         ck("main the second quick task hits the frame entry", m["P1"]["qt2"]["cached"] > m["P1"]["qt1"]["cached"] + 64, f"{m['P1']['qt1']['cached']} -> {m['P1']['qt2']['cached']}")
         for k in ("chat3", "qt3", "ag3"):
-            ck(f"main {k} new process", m["P2"][k]["cached"] > 0 and same(m["P2"][k], m["REF"][k]), m["P2"][k]["cached"])
+            ck(f"main {k} new process", m["P2"][k]["hits"] == m["P1"][k]["hits"] != [] and len(m["P2"][k]["load_ms"]) == 1 and same(m["P2"][k], m["REF"][k]), m["P2"][k]["cached"])
     if n := R["next"]:
-        head = n["on"]["died_short"][0]["cached"]
+        heads = [max([t for t, why, _ in y["stored"] if why == "prefix"], default=0) for y in n["on"]["prime"]]   # think off, on
         for x in ("think", "stopped", "died_short", "died_long"):
+            head, first_turn = heads[x == "think"], n["on"][x][0]
             off, on, bad = (n[a][x][1]["cached"] for a in ("off", "on", "bad"))
             ck(f"next turn {x}: reads back as much as without prefix KV", on >= off > head > 0, f"{off} -> {on} of {n['on'][x][1]['prompt']}")
-            ck(f"next turn {x} known-bad: no cold checkpoint is seen", bad == head, f"{bad}")
-        ck("next turn: the first turns hit the prefix file", all(n["on"][x][0]["cached"] == head for x in ("died_short", "died_long")))
+            ck(f"next turn {x} known-bad: no cold checkpoint is seen", bad == head > 0, f"{bad}")
+            ck(f"next turn {x}: the first turn loaded the prefix file and stored the cold checkpoint", len(first_turn["load_ms"]) == 1 and [y[1] for y in first_turn["stored"] if y[1] != "evict"] == ["cold"], first_turn["stored"])
     if (k := R["known"]) and m:
-        full = m["P1"]["qt4"]["cached"]
+        full, frame = m["P1"]["qt3"]["cached"], m["P1"]["qt3"]["hits"][-1]   # the frame entry: the file that is changed
         q = lambda n: k[n]["qt3"]
-        ck("K1 one word of the frame", q("K1_one_token_prefix")["cached"] < full)
-        ck("K2 tampered token refused", q("K2_tampered_payload")["token_mismatch"] and q("K2_tampered_payload")["cached"] == 0)
+        hit, miss = lambda x: frame in x["hits"], lambda x, why: [f"prefix-{why}-mismatch" if why != "model" else "model-mismatch", frame] in x["misses"]
+        ck("K1 one word of the frame", 0 < q("K1_one_token_prefix")["cached"] < full and not hit(q("K1_one_token_prefix")))
+        ck("K2 tampered token refused", miss(q("K2_tampered_payload"), "token") and q("K2_tampered_payload")["cached"] == 0)
         # Only the token list is tampered, not the KV rows, so the answer may well stay right: K2c shows that the check is
         # what refuses the file. That a wrong split gives wrong numbers is K5 below. (Judged by the answer until 2026-12-27.)
-        ck("K2c without the check it loads", q("K2c_tampered_no_check")["cached"] == full and not q("K2c_tampered_no_check")["token_mismatch"])
+        ck("K2c without the check it loads", hit(q("K2c_tampered_no_check")) and q("K2c_tampered_no_check")["cached"] == full and not q("K2c_tampered_no_check")["token_mismatch"])
         x = k["K7_next_shorter"]["qt4"]
-        ck("K7 bad frame entry: the next shorter one is loaded", x["hash_mismatch"] and x["cached"] == m["P1"]["qt1"]["cached"] and same(x, m["REF"]["qt4"]), x["cached"])
+        ck("K7 bad frame entry: the next shorter one is loaded", miss(x, "hash") and not hit(x) and x["cached"] == m["P1"]["qt1"]["cached"] and same(x, m["REF"]["qt4"]), x["cached"])
         for n in ("K3_wrong_fp", "K3n_numerics_tag"):
-            ck(f"{n} refused by the identity", q(n)["model_mismatch"] and not q(n)["hash_mismatch"] and q(n)["cached"] == 0)
-        ck("K3c without identity and hash it loads", q("K3c_ignore_model_id")["cached"] == full)
-        ck("K3m another tag, only the identity check off: it loads", q("K3m_tag_ignore_model_id")["cached"] == full and not q("K3m_tag_ignore_model_id")["hash_mismatch"])
+            ck(f"{n} refused by the identity", miss(q(n), "model") and not q(n)["hash_mismatch"] and q(n)["cached"] == 0)
+        ck("K3c without identity and hash it loads", hit(q("K3c_ignore_model_id")) and q("K3c_ignore_model_id")["cached"] == full)
+        ck("K3m another tag, only the identity check off: it loads", hit(q("K3m_tag_ignore_model_id")) and q("K3m_tag_ignore_model_id")["cached"] == full and not q("K3m_tag_ignore_model_id")["hash_mismatch"])
         ck("K4 one system character", k["K4_system_1char"]["qt3"]["cached"] == 0)   # chat3 then hits the entry qt3 stored
         ref = k["K5_ref_no_load"]["w3"]
         ck("K5 back-off on: hit, no mismatch", k["K5_backoff_on"]["w3"]["cached"] > 0 and not k["K5_backoff_on"]["w3"]["token_mismatch"])
@@ -648,6 +663,7 @@ def judge(out):
         ck("HA r1 hits", h["HA"]["r1"]["cached"] > 0)
         ck("H1 ran on the helper", all(h["H1"][f"r{i}"]["route"] == "helper" for i in range(4)))
         ck("H1 main state unchanged by the helper", len(h["H1"]["_main_hash"]) >= 3 and all(l.endswith("equal") for l in h["H1"]["_main_hash"]), h["H1"]["_main_hash"][-1:])
+        ck("HREF / HAREF load nothing", all(v["cached"] == 0 for a in ("HREF", "HAREF") for x, v in h[a].items() if x[0] != "_"))
         ck("HP a changed main state is seen", any(l.endswith("CHANGED") for l in h["HP"]["_main_hash"]), h["HP"]["_main_hash"][-1:])
         ck("H2 new process", h["H2"]["r3"]["cached"] > 0 and same(h["H2"]["r3"], h["HREF"]["r3"]), h["H2"]["r3"]["cached"])
         ck("HF on the main session", h["HF"]["r3"]["route"] == "fallback" and h["HF"]["r3"]["cached"] > 0 and same(h["HF"]["r3"], h["HREF"]["r3"]))
@@ -660,24 +676,27 @@ def judge(out):
             print(f"     {a} store: {h[a]['_dir_mib']:.1f} MiB, {len(h[a]['_files'])} files")
     if (k := R["helper-known"]) and h:
         q = lambda n: k[n]["r3"]
-        ck("KH2 tampered token refused", q("KH2_tampered")["token_mismatch"] and q("KH2_tampered")["cached"] == 0)
-        ck("KH2c without the check it loads", q("KH2c_no_check")["cached"] == h["H2"]["r3"]["cached"] > 0 and not q("KH2c_no_check")["token_mismatch"])   # like K2c
+        name = h["H2"]["r3"]["hits"][-1]
+        ck("KH the changed file is the one a good run loads", all(v["_file"] == name for v in k.values() if "_file" in v), name)
+        hit, miss = lambda n: name in q(n)["hits"], lambda n, why: [why, name] in q(n)["misses"]
+        ck("KH2 tampered token refused", miss("KH2_tampered", "prefix-token-mismatch") and q("KH2_tampered")["cached"] == 0)
+        ck("KH2c without the check it loads", hit("KH2c_no_check") and q("KH2c_no_check")["cached"] == h["H2"]["r3"]["cached"] > 0 and not q("KH2c_no_check")["token_mismatch"])   # like K2c
         for n in ("KH2h_tampered", "KH7_one_bit", "KH7_torn"):
-            ck(f"{n} refused by the hash", q(n)["hash_mismatch"] and q(n)["cached"] == 0 and same(q(n), h["HREF"]["r3"]))
+            ck(f"{n} refused by the hash", miss(n, "prefix-hash-mismatch") and q(n)["cached"] == 0 and same(q(n), h["HREF"]["r3"]))
         ck("KH7 the bad file is dropped and written again, then hit", any(x[1] == "prefix" for x in k["KH7_one_bit"]["r3"]["stored"])
            and all(k["KH7_one_bit"][x]["cached"] > 0 and same(k["KH7_one_bit"][x], h["HREF"][x]) for x in ("r0", "r1", "r2")))
         for n in ("KH3_numerics_tag", "KH3_wrong_fp"):
-            ck(f"{n} refused by the identity", q(n)["model_mismatch"] and not q(n)["hash_mismatch"] and q(n)["cached"] == 0)
-        ck("KH3m another tag, only the identity check off: it loads", q("KH3m_tag_ignore_model_id")["cached"] == h["H2"]["r3"]["cached"] and not q("KH3m_tag_ignore_model_id")["hash_mismatch"])
+            ck(f"{n} refused by the identity", miss(n, "model-mismatch") and not q(n)["hash_mismatch"] and q(n)["cached"] == 0)
+        ck("KH3m another tag, only the identity check off: it loads", hit("KH3m_tag_ignore_model_id") and q("KH3m_tag_ignore_model_id")["cached"] == h["H2"]["r3"]["cached"] and not q("KH3m_tag_ignore_model_id")["hash_mismatch"])
         ck("KH4 one character", q("KH4_one_char")["cached"] == 0)
-        ck("KH5 a non-prefix entry is not read", q("KH5_evict_entry")["cached"] == 0)
-        ck("KH5c without the filter it is", q("KH5c_any_reason")["cached"] > 0)
+        ck("KH5 a non-prefix entry is not read", q("KH5_evict_entry")["cached"] == 0 and not hit("KH5_evict_entry"))
+        ck("KH5c without the filter it is", hit("KH5c_any_reason") and q("KH5c_any_reason")["cached"] > 0)
     if (k := R["helper-swap"]) and h:
         # a refused file leaves a full prefill, split at the same point: the reference is HREF
         ref, x, c, y = h["HREF"]["r3"], *(k[n]["r3"] for n in ("KH6_other_rows", "KH6c_other_rows_no_hash", "KH6n_other_file"))
-        ck("KH6 KV rows of another prompt refused by the hash", x["hash_mismatch"] and x["cached"] == 0 and same(x, ref))
-        ck("KH6c without the hash they are taken and the answer is wrong", c["cached"] > 0 and not c["token_mismatch"] and c["text"] != ref["text"], f"{ref['text']!r} -> {c['text']!r}")
-        ck("KH6n the file of another prompt under this name refused", y["cached"] == 0 and same(y, ref), f"cached {y['cached']}")
+        ck("KH6 KV rows of another prompt refused by the hash", ["prefix-hash-mismatch", k["KH6_other_rows"]["_file"]] in x["misses"] and x["cached"] == 0 and same(x, ref))
+        ck("KH6c without the hash they are taken and the answer is wrong", k["KH6c_other_rows_no_hash"]["_file"] in c["hits"] and c["cached"] > 0 and not c["token_mismatch"] and c["text"] != ref["text"], f"{ref['text']!r} -> {c['text']!r}")
+        ck("KH6n the file of another prompt under this name refused", not y["hits"] and y["cached"] == 0 and same(y, ref), f"cached {y['cached']}")
     if f := R["frame"]:
         pre = {a: {x: [s[0] for s in f[a][x]["stored"] if s[1] == "prefix"] for x in f[a] if x[0] != "_"} for a in f}
         own = f["F"]["router1"]["prompt"] - f["F"]["router1"]["cached"]   # the user's lines and the end of the turn
