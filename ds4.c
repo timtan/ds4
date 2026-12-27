@@ -87444,6 +87444,10 @@ static bool qwen4_batch_spec_next(const ds4_engine *e) {
 }
 #endif
 
+/* probe: native speculative batch steps, so a silent fallback to turns shows */
+static uint64_t g_qwen_ios_native_batches;
+uint64_t ds4_qwen_ios_native_batches(void) { return g_qwen_ios_native_batches; }
+
 int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count,
                                                int (*accepted)[2], int *n_accepted,
                                                char *err, size_t errlen) {
@@ -87641,6 +87645,7 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
                     (double)e->qwen4_batch_ms[0], (double)e->qwen4_batch_ms[1], room ? "drafts" : "plain");
         }
         e->qwen4_batch_cycles++;
+        g_qwen_ios_native_batches++;
         return 0;
     }
 #endif
