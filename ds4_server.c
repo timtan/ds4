@@ -11874,6 +11874,23 @@ static int kv_cache_chat_anchor_pos(const kv_disk_cache *kc,
     return ds4_kvstore_chat_anchor_pos(kc, prompt, user_token_id, assistant_token_id);
 }
 
+/* The cold checkpoint of a request that starts a conversation; 0 = none.  A
+ * request that continues from a prefix entry (qwen_ios) starts one just as a
+ * cached == 0 request does.  The next turn needs the checkpoint, also when it
+ * ends in this request's own text: after a thinking or a stopped answer the
+ * live session does not match the history the client sends, and after an engine
+ * restart there is no live session.  prefix_pos: the session is already there. */
+static int kv_cache_cold_len(const kv_disk_cache *kc, const ds4_tokens *prompt,
+                             int cached, bool from_prefix, int prefix_pos,
+                             int user_token, int assistant_token) {
+    if ((cached != 0 && !from_prefix) || prompt->len < kc->opt.min_tokens ||
+        kc->opt.cold_max_tokens <= 0 || prompt->len > kc->opt.cold_max_tokens)
+        return 0;
+    const int anchor = kv_cache_chat_anchor_pos(kc, prompt, user_token, assistant_token);
+    const int len = anchor >= kc->opt.min_tokens ? anchor : kv_cache_store_len(kc, prompt->len);
+    return len > prefix_pos ? len : 0;
+}
+
 
 static int kv_cache_continued_store_target(const kv_disk_cache *kc, int live_tokens) {
     return ds4_kvstore_continued_store_target(kc, live_tokens);
@@ -14847,7 +14864,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         n_prefix = qwen_ios_prefix_points(s, &j->req, prefix_pts);
     }
     int prefix_pos = cached;
-    int prefix_on_disk = from_prefix ? cached : 0;   /* the longest one there is a file for */
     for (int k = 0; k < n_prefix; k++) {
         const int pt = prefix_pts[k];
         if (pt <= prefix_pos || pt >= prompt_for_sync->len) continue;
@@ -14878,41 +14894,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
             return;
         }
-        if (kv_cache_store_live_prefix(s, slot, prompt_for_sync, pt, "prefix"))
-            prefix_on_disk = pt;
+        kv_cache_store_live_prefix(s, slot, prompt_for_sync, pt, "prefix");
         ds4_tokens_free(&prefix);
         prefix_pos = pt;
     }
 
-    int cold_store_len = 0;
-    if (!multimodal && cached == 0 &&
-        slot_kv_disk(s, slot) &&
-        prompt_for_sync->len >= s->kv.opt.min_tokens &&
-        s->kv.opt.cold_max_tokens > 0 &&
-        prompt_for_sync->len <= s->kv.opt.cold_max_tokens)
-    {
-        const int anchor = kv_cache_chat_anchor_pos(&s->kv, prompt_for_sync,
-                                                    ds4_token_user(s->engine),
-                                                    ds4_token_assistant(s->engine));
-        cold_store_len = anchor >= s->kv.opt.min_tokens ?
-                         anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
-        /* qwen_ios prefix KV: the whole-prompt cold copy (a prompt under
-         * align + trim tokens) ends in this request's own text, so no other
-         * request can load it; with a prefix entry on disk for this prompt it
-         * is only disk churn (~75-115 MiB per quick task).  A cold point at
-         * or before that entry is the same kind of copy.
-         * DS4_TEST_KV_PREFIX_KEEP_COLD=1 keeps the old copy (bytes A/B). */
-        if (prefix_on_disk > 0 && (cold_store_len == prompt_for_sync->len ||
-                                   cold_store_len <= prefix_on_disk) &&
-            !qwen_ios_test_env_on("DS4_TEST_KV_PREFIX_KEEP_COLD")) {
-            server_log(DS4_LOG_KVCACHE,
-                       "ds4-server: kv cache cold store dropped tokens=%d: prefix entry at %d supersedes it",
-                       cold_store_len, prefix_on_disk);
-            cold_store_len = 0;
-        } else if (cold_store_len <= prefix_pos) {
-            cold_store_len = 0;   /* the session is already past it */
-        }
-    }
+    /* DS4_TEST_KV_PREFIX_NO_COLD=1 (known-bad): no cold checkpoint where prefix KV applies */
+    const int cold_store_len = multimodal || !slot_kv_disk(s, slot) ||
+        ((from_prefix || n_prefix > 0) && qwen_ios_test_env_on("DS4_TEST_KV_PREFIX_NO_COLD")) ? 0 :
+        kv_cache_cold_len(&s->kv, prompt_for_sync, cached, from_prefix, prefix_pos,
+                          ds4_token_user(s->engine), ds4_token_assistant(s->engine));
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {
         /* A cold checkpoint can land exactly on the continued-checkpoint
@@ -25214,6 +25205,34 @@ static void test_kv_cache_chat_anchor_ignores_multiturn_tail(void) {
     ds4_tokens_free(&prompt);
 }
 
+/* qwen_ios: a request that continues from a prefix entry gets the same cold
+ * checkpoint as one that starts from nothing (the next turn may need it). */
+static void test_kv_cache_cold_len_after_prefix(void) {
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.opt = kv_cache_default_options();
+    ds4_tokens p = {0};
+    const int user = 1, assistant = 2;
+    for (int i = 0; i < 630; i++) ds4_tokens_push(&p, i == 203 ? user : 7);
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 0, false, 0, user, assistant) == 630);     /* no prefix KV */
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 0, false, 203, user, assistant) == 630);   /* the prefix file is written now */
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 203, true, 203, user, assistant) == 630);  /* and loaded */
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 203, false, 203, user, assistant) == 0);   /* a later turn: any other hit */
+    while (p.len < 2678) ds4_tokens_push(&p, 7);
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 0, false, 203, user, assistant) == 2048);
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 203, true, 203, user, assistant) == 2048);
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 2048, true, 2048, user, assistant) == 0);  /* already past it */
+    p.v[1534] = user;                                                               /* agent: the anchor is the prefix entry */
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 0, false, 0, user, assistant) == 1534);
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 1534, true, 1534, user, assistant) == 0);
+    p.len = 511;
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 203, true, 203, user, assistant) == 0);
+    p.len = 2678;
+    kc.opt.cold_max_tokens = 2677;
+    TEST_ASSERT(kv_cache_cold_len(&kc, &p, 203, true, 203, user, assistant) == 0);
+    ds4_tokens_free(&p);
+}
+
 static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     kv_disk_cache kc = {0};
     kc.enabled = true;
@@ -27050,6 +27069,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_chat_anchor_uses_last_user_before_assistant();
     test_kv_cache_chat_anchor_ignores_multiturn_tail();
     test_kv_cache_continued_uses_aligned_frontiers();
+    test_kv_cache_cold_len_after_prefix();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
     test_sha1_bytes_hex_matches_known_vector();

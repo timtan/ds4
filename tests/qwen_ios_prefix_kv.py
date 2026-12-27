@@ -190,10 +190,10 @@ class Server:
         self.log.close()
 
 
-def request(srv, messages, tools, fixed=None, max_tokens=48):
+def request(srv, messages, tools, fixed=None, max_tokens=48, think=False, stop_after=None):
     body = {"model": "qwen4-35b-a3b", "messages": messages, "stream": True,
             "stream_options": {"include_usage": True}, "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "top_k": 1}
+            "chat_template_kwargs": {"enable_thinking": think}, "temperature": 0, "top_k": 1}
     if tools == "router":   # SkillChatRouter.requestExtra
         body.update(ds4_slot=1, top_p=1, stop=["\n"], max_tokens=24)
         del body["top_k"]
@@ -207,7 +207,7 @@ def request(srv, messages, tools, fixed=None, max_tokens=48):
     t0 = time.time()
     req = urllib.request.Request(srv.url + "/v1/chat/completions", data=raw.encode(),
                                  headers={"Content-Type": "application/json"})
-    first, text, usage = None, "", None
+    first, text, usage, pieces = None, "", None, 0
     with urllib.request.urlopen(req, timeout=900) as r:
         route = r.headers.get("X-Ds4-Helper")
         for line in r:
@@ -225,19 +225,22 @@ def request(srv, messages, tools, fixed=None, max_tokens=48):
                 if piece:
                     if first is None:
                         first = time.time() - t0
-                    text += piece
+                    text += piece if not think else delta.get("content") or ""
+                    pieces += 1
+            if stop_after and pieces >= stop_after:   # the user's Stop: the client hangs up
+                break
     total = time.time() - t0
-    time.sleep(0.1)
+    time.sleep(1.5 if stop_after else 0.1)
     log = srv.log_since(off)
     lh = re.findall(r"^LH \d+ \d+ ([0-9a-f]{16})$", log, re.M)
     stored = [(int(m.group(1)), m.group(2), float(m.group(3))) for m in
               re.finditer(r"kv cache stored tokens=(\d+) .*?reason=(\w+) .*?size=([\d.]+) MiB", log)]
+    usage = usage or {}   # none after a Stop
     det = usage.get("prompt_tokens_details") or {}
     return {"prompt": usage.get("prompt_tokens"), "cached": det.get("cached_tokens"), "first_s": first,
             "total_s": total, "route": route, "text": text, "lh": lh, "stored": stored,
             "stored_mib": sum(s[2] for s in stored),
             "token_mismatch": "prefix-token-mismatch" in log,
-            "cold_dropped": "cold store dropped" in log,
             "points": re.findall(r"prefix points n=(\d+) first=(\d+) last=(\d+)", log),
             "refused": "fixed prefix refused" in log,
             "hash_mismatch": "reason=prefix-hash-mismatch" in log,
@@ -520,7 +523,42 @@ def part_holdout(server, out):
     return R
 
 
-PARTS = {"main": part_main, "known": part_known, "helper": part_helper, "helper-known": part_helper_known,
+def part_next(server, out):
+    """the next turn of a chat whose live session cannot be extended: the history has no thinking text, the answer was
+    stopped, or the engine died.  off = no prefix KV: what the next turn has to read back.  bad = no cold checkpoint."""
+    def first(tag, n):
+        return [{"role": "system", "content": SYS}, {"role": "user", "content": f"({tag}) " + "\n\n".join(f"[{i}] {TEXTS[i % 3]}" for i in range(n)) + "\n\nOne short sentence: what is this about?"}]
+    def follow(m, a):
+        return m + [{"role": "assistant", "content": a["text"]}, {"role": "user", "content": "Say it in French."}]
+    R = {}
+    for arm, env in (("off", {"DS4_QWEN_IOS_PREFIX_KV": "0"}), ("on", {}), ("bad", {"DS4_TEST_KV_PREFIX_NO_COLD": "1"})):
+        kv, res, died = out / f"kv-next-{arm}", {}, None
+        shutil.rmtree(kv, ignore_errors=True)
+        kv.mkdir(parents=True)
+        for i, kill in enumerate(("died_short", "died_long", None)):
+            srv = Server(server, kv, out / f"next-{arm}-{i}.log", env)
+            try:
+                if died:
+                    res[died[0]][1:] = [request(srv, follow(*died[1:]), False, max_tokens=8)]
+                else:
+                    res["prime"] = [request(srv, chat_messages(1), False, max_tokens=8)]   # the prefix file is there from now on
+                    for tag, kw in (("think", {"think": True, "max_tokens": 1500}), ("stopped", {"max_tokens": 200, "stop_after": 8})):
+                        m = first(tag, 3)
+                        a = request(srv, m, False, **kw)
+                        res[tag] = [a, request(srv, follow(m, a), False, max_tokens=8, think=tag == "think")]
+                if kill:
+                    m = first(kill, 18 if kill == "died_long" else 3)
+                    a = request(srv, m, False, max_tokens=24)
+                    res[kill], died = [a], (kill, m, a)
+                    srv.proc.kill()   # no evict or shutdown save
+            finally:
+                srv.stop()
+        R[arm] = res
+        print(arm, {k: [(x["prompt"], x["cached"]) for x in v] for k, v in res.items()}, flush=True)
+    return R
+
+
+PARTS = {"main": part_main, "next": part_next, "known": part_known, "helper": part_helper, "helper-known": part_helper_known,
          "helper-swap": part_helper_swap, "frame": part_frame, "holdout": part_holdout}
 
 
@@ -573,6 +611,13 @@ def judge(out):
         ck("main the second quick task hits the frame entry", m["P1"]["qt2"]["cached"] > m["P1"]["qt1"]["cached"] + 64, f"{m['P1']['qt1']['cached']} -> {m['P1']['qt2']['cached']}")
         for k in ("chat3", "qt3", "ag3"):
             ck(f"main {k} new process", m["P2"][k]["cached"] > 0 and same(m["P2"][k], m["REF"][k]), m["P2"][k]["cached"])
+    if n := R["next"]:
+        head = n["on"]["died_short"][0]["cached"]
+        for x in ("think", "stopped", "died_short", "died_long"):
+            off, on, bad = (n[a][x][1]["cached"] for a in ("off", "on", "bad"))
+            ck(f"next turn {x}: reads back as much as without prefix KV", on >= off > head > 0, f"{off} -> {on} of {n['on'][x][1]['prompt']}")
+            ck(f"next turn {x} known-bad: no cold checkpoint is seen", bad == head, f"{bad}")
+        ck("next turn: the first turns hit the prefix file", all(n["on"][x][0]["cached"] == head for x in ("died_short", "died_long")))
     if (k := R["known"]) and m:
         full = m["P1"]["qt4"]["cached"]
         q = lambda n: k[n]["qt3"]
