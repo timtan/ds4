@@ -1,12 +1,16 @@
 """qwen_ios "ds4_keep_helper" / "ds4_slot_strict" gates on a real model (Mac).  Every part is its own GPU-lock hold:
 
   gpulock.py python3 tests/qwen_ios_keep_helper.py --server ds4-server --model M --out D --part facts   (also runs on a server without the two fields)
-  ... --part keep | strict
+  ... --part keep | strict | cut
+  shasum -a 256 M > D/model.sha256   # once, before the parts
   python3 tests/qwen_ios_keep_helper.py --out D --judge     # no GPU; exit 0 = every check passed, a missing part or number fails
 
 A sub-agent job ("ds4_slot": 1) is cut by its client while it reads or writes, a main turn runs, the job is sent again.
 facts:  what a cut costs without the new fields: where a cut read resumes, what a cut write re-reads, how soon the worker
         is free, whether max_tokens 0 only reads, whether the fixed text comes back from its prefix file.
+cut:    the main conversation cut while it reads (max_tokens 0, its system prompt loaded from the prefix file), then the same
+        request, and in a second conversation the next turn at once (the user interrupts): against runs that were never cut.
+        OLD, known-bad: nothing is kept (DS4_QWEN_IOS_BG_CHUNK_SAVE=0) | PERTURB, known-bad: what is kept is not what was read.
 keep:   KEEP main turns carry ds4_keep_helper | NOKEEP they do not (known-bad for the re-read) | ALONE the same main turns
         with no sub-agent | POLLUTE known-bad for "main is not changed".
 strict: no helper can be made (DS4_QWEN_IOS_HELPER_NO_CAP=1): STRICT is answered 503 and main's state hash stays | LOOSE,
@@ -53,7 +57,7 @@ def sub_messages(seed, rows=75):
             {"role": "user", "content": bill(seed, rows) + "\n\nWhat is the total per shop, and the grand total?"}]
 
 
-def send(srv, messages, cut=None, on_cut=None, **body):
+def send(srv, messages, cut=None, slot=1, **body):
     """cut: None | ("read", n) hang up once n prompt chunks are done | ("write", n) after n text pieces"""
     raw = json.dumps({"model": "qwen4-35b-a3b", "messages": messages, "stream": True, "stream_options": {"include_usage": True},
                       "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "top_k": 1, "top_p": 1, "min_p": 0,
@@ -102,7 +106,7 @@ def send(srv, messages, cut=None, on_cut=None, **body):
     freed = None
     if state["cut"]:
         while time.time() - state["cut"] < 60:
-            if "job done slot=1" in srv.log_since(off):
+            if f"job done slot={slot}" in srv.log_since(off):
                 freed = time.time() - state["cut"]
                 break
             time.sleep(0.005)
@@ -213,6 +217,36 @@ def part_keep(a):
     return R
 
 
+def cut_arm(a, name, cut, env=None):
+    """warm (writes the prefix file) | [cut] A again | [cut] B, the user interrupts: B's next turn | the sub-agent [cut] again"""
+    R, C = {}, ("read", 2) if cut else None
+
+    def go(key, r):
+        R[key] = r
+        show(f"{name} {key}", r)
+    chat = lambda seed: [{"role": "system", "content": SYSTEM}, {"role": "user", "content": bill(seed, 75) + "\nTotal per shop?"}]
+    turn = lambda seed: chat(seed) + [{"role": "assistant", "content": "好。"}, {"role": "user", "content": "First explain in two sentences what a refund is."}]
+    with Arm(a, name, env) as srv:
+        go("warm", send(srv, chat(7), max_tokens=0))
+        for key, msgs, first in (("same", chat(8), chat(8)), ("next", turn(9), chat(9))):
+            if cut:
+                go(f"{key}_cut", send(srv, first, C, max_tokens=0, slot=0))
+            go(key, send(srv, msgs, max_tokens=96))
+        go("sub_warm", sub(srv, 2)); time.sleep(6.5)
+        if cut:
+            go("sub_cut", sub(srv, 1, C))
+        go("sub", sub(srv, 1))
+    log = (a.out / f"{name}.log").read_text(errors="ignore")
+    R["discarded"], R["perturbed"] = log.count("discarded reason=prefill-failed"), log.count("kept session perturbed")
+    return R
+
+
+def part_cut(a):
+    return {"CUT": cut_arm(a, "CUT", True), "WHOLE": cut_arm(a, "WHOLE", False),
+            "OLD": cut_arm(a, "OLD", True, {"DS4_QWEN_IOS_BG_CHUNK_SAVE": "0"}),
+            "PERTURB": cut_arm(a, "PERTURB", True, {"DS4_QWEN_IOS_TEST_PERTURB_KEPT": "1"})}
+
+
 def part_strict(a):
     R = {}
     for name, strict in (("STRICT", {"ds4_slot_strict": True}), ("LOOSE", {})):
@@ -240,7 +274,7 @@ def judge(out):
         if not ok:
             bad.append(name)
     parts = {}
-    for p in ("facts", "keep", "strict"):
+    for p in ("facts", "keep", "strict", "cut"):
         f = out / f"{p}.json"
         if not f.exists():
             check(f"part {p} was run", False)
@@ -290,15 +324,26 @@ def judge(out):
         check("strict: known-bad without the field changes main", L["sub"]["status"] == 200 and L["sub"]["route"] == "fallback" and
               [h[3] for h in L["sub"]["hash"]] == ["CHANGED"], L["sub"]["hash"])
         check("strict: known-bad: main then reads again", L["main1"]["cached"] < L["main0"]["prompt"], L["main1"]["cached"])
+    if "cut" in parts:
+        C, W, O, P = (parts["cut"]["runs"][k] for k in ("CUT", "WHOLE", "OLD", "PERTURB"))
+        for key in ("same", "next", "sub"):
+            base = W[key]["cached"] or 0
+            check(f"cut {key}: cut while reading; the uncut run loaded the prefix file", C[f"{key}_cut"]["was_cut"] and C[f"{key}_cut"]["pieces"] == 0 and base > 256, base)
+            check(f"cut {key}: goes on at a chunk boundary", resumes(C[key], base), C[key]["cached"])
+            check(f"cut {key}: every token as in the run that was not cut", C[key]["text"] == W[key]["text"] != "" and C[key]["completion"] == W[key]["completion"],
+                  "last logits " + ("equal" if C[key]["lh"][-1:] == W[key]["lh"][-1:] else "differ"))
+            check(f"cut {key}: known-bad: nothing kept, all read again", O[key]["cached"] in (0, base) and O[f"{key}_cut"]["was_cut"], O[key]["cached"])
+            check(f"cut {key}: known-bad: a changed kept session is seen", resumes(P[key], base) and P[key]["text"] != W[key]["text"], P[key]["cached"])
+        check("cut: no prefix file was dropped; known-bad drops them", C["discarded"] == 0 and O["discarded"] > 0 and P["perturbed"] == 3, (C["discarded"], O["discarded"], P["perturbed"]))
     print(f"{n - len(bad)}/{n} checks passed" + (f"; FAIL: {bad}" if bad else ""))
-    return 1 if bad or len(parts) < 3 else 0
+    return 1 if bad or len(parts) < 4 else 0
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--server"); ap.add_argument("--model")
-    ap.add_argument("--part", choices=("facts", "keep", "strict"))
+    ap.add_argument("--part", choices=("facts", "keep", "strict", "cut"))
     ap.add_argument("--judge", action="store_true")
     a = ap.parse_args()
     if a.judge:
@@ -307,8 +352,9 @@ def main():
         ap.error("--server, --model and --part, or --judge")
     a.out.mkdir(parents=True, exist_ok=True)
     pk.MODEL = a.model
-    runs = {"facts": part_facts, "keep": part_keep, "strict": part_strict}[a.part](a)
-    side = Path(a.model + ".sha256")   # not hashed again here
+    runs = {"facts": part_facts, "keep": part_keep, "strict": part_strict, "cut": part_cut}[a.part](a)
+    side = a.out / "model.sha256"   # hashed for this run (shasum -a 256), else the file beside the model
+    side = side if side.exists() else Path(a.model + ".sha256")
     (a.out / f"{a.part}.json").write_text(json.dumps({
         "model": Path(a.model).name, "model_sha256": side.read_text().split()[0] if side.exists() else None, "model_bytes": Path(a.model).stat().st_size,
         "server_sha256": hashlib.sha256(Path(a.server).read_bytes()).hexdigest(), "runs": runs}, ensure_ascii=False, indent=1))
