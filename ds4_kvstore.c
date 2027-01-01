@@ -528,7 +528,8 @@ static void kv_fp_hex(const uint8_t fp[DS4_MODEL_FP_BYTES], char out[2 * DS4_MOD
 /* routed-expert quantizations whose checkpoints the store keys on */
 bool ds4_kvstore_quant_bits_supported(int quant_bits) {
     return quant_bits == 2 || quant_bits == 4 || quant_bits == 5 ||
-           quant_bits == 6 || quant_bits == 8;
+           quant_bits == 6 || quant_bits == 8 || quant_bits == 16 ||
+           quant_bits == 32;
 }
 
 bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
@@ -964,6 +965,22 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
            (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
 }
 
+/* Match the complete visible turn, including its closing delimiter, so an
+ * edited answer that just starts the same cannot hit. Decoding stops BEFORE
+ * evaluating EOS, however. In that case the next sync must evaluate it.
+ * Qwen's visible key may also include the newline following <|im_end|>. */
+size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,
+                                         const char *text, size_t matched) {
+    const int eos = ds4_token_eos(engine);
+    if (eos < 0 || (kv->len && kv->v[kv->len - 1] == eos)) return matched;
+    size_t n = matched, len = 0;
+    if (n && text[n-1] == '\n') n--;
+    char *end = ds4_token_text(engine, eos, &len);
+    if (len && n >= len && !memcmp(text + n - len, end, len)) matched = n - len;
+    free(end);
+    return matched;
+}
+
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     dst->len = 0;
     if (!src) return;
@@ -1141,11 +1158,11 @@ static bool kv_cache_file_text_matches(const char *path, const char sha[41],
     return ok;
 }
 
-static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
-                                         const char sha[41],
-                                         const char *text, size_t text_len,
-                                         int model_id, int quant_bits, int ctx_size,
-                                         int prefix_tokens) {
+bool ds4_kvstore_existing_compatible(ds4_kvstore *kc, const char *path,
+                                     const char sha[41],
+                                     const char *text, size_t text_len,
+                                     int model_id, int quant_bits, int ctx_size,
+                                     int prefix_tokens) {
     if (access(path, F_OK) != 0) return false;
     ds4_kvstore_entry e = {0};
     if (!ds4_kvstore_read_entry_file(path, sha, &e)) return false;
@@ -1159,6 +1176,10 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                        * says so) would never be loaded as one */
                       (prefix_tokens == 0 || (e.reason == DS4_KVSTORE_REASON_PREFIX &&
                                               e.tokens == (uint32_t)prefix_tokens)) &&
+                      /* a prefix file the lookup skips (too short, or prefix KV
+                       * off) is not a stored checkpoint */
+                      (e.reason != DS4_KVSTORE_REASON_PREFIX ||
+                       (int)e.tokens >= ds4_kvstore_min_tokens_for_reason(kc, e.reason)) &&
                       kv_cache_file_text_matches(path, sha, text, text_len);
     ds4_kvstore_entry_free(&e);
     if (!compatible) {
@@ -1423,10 +1444,10 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
     char *path = ds4_kvstore_path_for_sha(kc, sha);
 
-    if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
-                                     model_id,
-                                     quant_bits, ds4_session_ctx(session),
-                                     reason_code == DS4_KVSTORE_REASON_PREFIX ? store_tokens.len : 0)) {
+    if (ds4_kvstore_existing_compatible(kc, path, sha, text, text_len,
+                                        model_id,
+                                        quant_bits, ds4_session_ctx(session),
+                                        reason_code == DS4_KVSTORE_REASON_PREFIX ? store_tokens.len : 0)) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
         memcpy(kc->protect_sha, sha, sizeof(kc->protect_sha));
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -1838,9 +1859,14 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text
                  * suffix after the byte prefix. */
+                size_t offset = text_bytes;
+                if (hdr.ext_flags & (DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+                                     DS4_KVSTORE_EXT_THINKING_VISIBLE)) {
+                    offset = ds4_kvstore_visible_suffix_offset(
+                        engine, loaded_tokens, prompt_text, offset);
+                }
                 ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
-                    engine, loaded_tokens, prompt_text + text_bytes,
-                    effective_prompt);
+                    engine, loaded_tokens, prompt_text + offset, effective_prompt);
             }
             if (hooks && hooks->load && (hdr.ext_flags & hooks->ext_flag)) {
                 hooks->load(hooks->ud, fp, hooks->load_wanted);

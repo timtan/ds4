@@ -1,19 +1,21 @@
 {
  "tag": 1,
- "identical": [],
+ "identical": [
+  "upstream antirez/ds4 18495dcc merged: H3 (668f7d16) logits bit-identical to 257cf1d6 and 905049c on the 6 S1 paths, the app settings and MTP (M4 Max, 2027-01-01, qwen_ios/results/ds4_upstream_0101/g1_bitwise.py; known-bad caught)"
+ ],
  "files": {
-  "ds4.c": "c6cd6adbbd39624bff6feaef14d5acdf9ab2e90c5a0eb541da58d23766039fb0",
-  "ds4_metal.m": "ee45dc2af919dbbeb97e5aea4be1a281ee60c45532d1fb8428a15e3e16fef327",
+  "ds4.c": "3d98e770d17c9042998a3c0cf8b8282a97c5044f7b77b9d9cceec45fa9b70278",
+  "ds4_metal.m": "cbcf24a8a7e444417a295b8665a213e0d5629e20c764d6307bf9e806afe393ac",
   "ds4_qwen4_kvpage.inc": "8631eb69d1de3ad4b6ef0a3af1e4e44632a609775baed662b6cf55d801985b99",
   "ds4_qwen_ios_lora.inc": "3130aada5c0114cd6d577df56ba527824c424963a8ecd38c3492d093e8dc9e67",
   "ds4_iq_grids.inc": "b8b86ced1ba26da1744d64f3116aa606a107dceebce37a0096112184224a8e25",
-  "ds4_gpu.h": "032a44e008fa0061da8b7806629b5fb84020773750df79fc4cf1e460dc6e05bd",
-  "Makefile": "1357ae31cb31335d0fe4a8fce97f56d9adce3706fb327466eed508cfb52216c4",
+  "ds4_gpu.h": "06f474fbadbf2861c8bcf47b6adf7b313c345747a5af11302750b9fb9f18edc8",
+  "Makefile": "5437b5cd99dcb34a228b2321ab070b840f6183d3b291369293222a8a094529a9",
   "metal/argsort.metal": "e9e8ae37c37ce2a10a42b450a2e25476e04c35a81f262e9a1038768c88216123",
   "metal/bin.metal": "4b537679fe874fa4dea079bbb10634b3feeb2cce9b737bdb602fe6926fbb175a",
   "metal/concat.metal": "04fb0fc2a3b51015444e330290b979a56e4cac82aee523afa2b42e361ab23da7",
   "metal/cpy.metal": "bcb5a19a794d0cc9631802fcc26f9cde9c373e5e6318788cb0a26c4483d87a39",
-  "metal/deepseek4_vision.metal": "e0908e53ab5b33903408e5723434a59b28fb90a998123a32a794570fdf5a27ea",
+  "metal/deepseek4_vision.metal": "69a9532bf6f5adac1029b2a11469d539b8da56ea3ae681c349dd3b7d3b5ede8d",
   "metal/dense.metal": "f530b90fc8318654334dd2f33dbf512f567ae555337f59ae8d8ca14e8a05f27c",
   "metal/dsv41.metal": "070e2eb4c8494a28d6d172790977a24ce58fb54faddf3e404985894643e2b473",
   "metal/dsv4_hc.metal": "d29693d5a7ec30c5fa014bfeb8d1e1e2761423a5127d176297988adcd820a39c",
@@ -26,7 +28,8 @@
   "metal/glm53_kda.metal": "a695c313e36b76fa260164c6f5a2f3203748cbcff9becc6707e71aa703ed0818",
   "metal/glm53_vision.metal": "d20bdf039f9bd9d7b0cab8c6a4fc10bcb3097571a81246dbde1c278e0e9bec7b",
   "metal/glu.metal": "59281e30a27cc2eb618800b6e53a57e234f65f1a1e680d6267d9139e1a06b627",
-  "metal/moe.metal": "f13022d063a63f89435464234efbe6aa32632fb5ef3865a4b74a37f7494b98fe",
+  "metal/mistral5.metal": "a53fcc8056c33a463039da3478603bf776ac5595367ecb96acb230baee09031b",
+  "metal/moe.metal": "51f75c830877e21f969c875bd082089694e0c249bdec6e2a93219384d1ab3360",
   "metal/norm.metal": "5eb901f77830400b40149be8a86eb4937ec18cea3c692ef7a714f936b0b2a8cb",
   "metal/qwen4.metal": "7139882efe11ccd361937b0b251be2e84c37b8c0f77c7306809bef4395e95a64",
   "metal/qwen4_vision.metal": "b37c7fc2c66131bf5817621920a6b5b30271af21160e7da33edc71e2d5c7fb4b",
@@ -34,6 +37,7 @@
   "metal/set_rows.metal": "25f597bf5f5fb5a3791efc68e3182539727609f09c45750ef9376ed430d7a029",
   "metal/softmax.metal": "6eaa6ce78c4b221b3c7fe45647d6eb42f165201992a243d77d04cf2668fb7664",
   "metal/sum_rows.metal": "7e1f3ad3f945b1f6f59aa2d8ee5bf464052d989a632c33ea95ce50d3c4fbf0fc",
+  "metal/trellis.h": "137525c0080d37de98f71f7d7acd7dde1c809aef510ada3e6e3e85eb7b22b09f",
   "metal/unary.metal": "4607dbea21501230a193f8a333b1bd543d566f405568a094d6faf2c17cb0c5cf"
  }
 }

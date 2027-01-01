@@ -331,6 +331,14 @@ int ds4_engine_vision_encode_memory(ds4_engine *e,
                                     char *error,
                                     size_t error_cap);
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding);
+/* V4.1 can match the live conversation before running the vision tower.
+ * A cached natural embedding may supply its geometry and pixel fingerprint
+ * instead of decoding the same bytes again. No output row data is allocated. */
+int ds4_prompt_plan_deepseek41_image(ds4_engine *e, ds4_tokens *tokens,
+                                    ds4_vision_span *span,
+                                    const uint8_t *encoded, size_t len,
+                                    const ds4_vision_embedding *cached,
+                                    char *err, size_t errlen);
 int ds4_prompt_append_vision(ds4_engine *e,
                              ds4_tokens *tokens,
                              ds4_vision_span *span,
@@ -389,7 +397,10 @@ bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
 bool ds4_engine_is_qwen4_35b(ds4_engine *e);
+bool ds4_engine_is_mistral5(ds4_engine *e);
+const char *ds4_engine_mistral5_model_id(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
+const char *ds4_mistral5_settings(ds4_think_mode mode);
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);
 bool ds4_think_mode_enabled(ds4_think_mode mode);
@@ -520,6 +531,8 @@ typedef enum {
  * state is refilled from scratch. */
 #define DS4_SESSION_SYNC_INTERRUPTED 2
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen);
+/* V4.1 spans fully covered by a verified live prefix may omit data.
+ * Both ranks reject missing rows if any part of the prefix has changed. */
 int ds4_session_sync_multimodal(ds4_session *s,
                                 const ds4_tokens *prompt,
                                 const ds4_vision_span *images,
@@ -626,6 +639,8 @@ int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
  * used by the TP worker right after session create (no-op on CPU/GLM). */
 void ds4_session_gpu_warmup(ds4_session *s);
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen);
+bool ds4_session_can_eval_argmax(const ds4_session *s);
+int ds4_session_eval_argmax(ds4_session *s, int token, char *err, size_t errlen);
 
 typedef struct {
     ds4_session *session;
