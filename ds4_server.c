@@ -12417,7 +12417,8 @@ static bool qwen_ios_test_env_on(const char *name) {
  *      the same for every prompt that shares those bytes.
  *      Kept only when it is QWEN_IOS_PREFIX_MIN_GAIN tokens past boundary 1.
  * Both are at least --kv-cache-prefix-min-tokens (default 128; 0 = off).
- * DS4_QWEN_IOS_PREFIX_KV=0 turns it off.
+ * DS4_QWEN_IOS_PREFIX_KV=0 turns it off, the same as a minimum of 0: no
+ * split, no store, and prefix files already in the directory are not loaded.
  * DS4_TEST_KV_PREFIX_NO_BACKOFF=1 splits after the last token wholly inside
  * the fixed text (known-bad: the token check must reject the entry). */
 #define QWEN_IOS_PREFIX_MIN_GAIN 64
@@ -12541,13 +12542,15 @@ static char *prefix_tok_text_engine(void *ud, int token, size_t *len) {
     return ds4_token_text(((prefix_tok_ctx *)ud)->engine, token, len);
 }
 
+/* Applied once, before the store opens: the lookup already skips prefix files
+ * when the minimum is 0. */
+static void qwen_ios_prefix_kv_switch(kv_cache_options *opt) {
+    const char *v = getenv("DS4_QWEN_IOS_PREFIX_KV");
+    if (v && !strcmp(v, "0")) opt->prefix_min_tokens = 0;
+}
+
 static bool qwen_ios_prefix_kv_on(const server *s) {
-    static int env = -1;
-    if (env < 0) {
-        const char *v = getenv("DS4_QWEN_IOS_PREFIX_KV");
-        env = !(v && !strcmp(v, "0"));
-    }
-    return env && s && s->kv.enabled && s->kv.opt.prefix_min_tokens > 0 &&
+    return s && s->kv.enabled && s->kv.opt.prefix_min_tokens > 0 &&
            s->engine && ds4_engine_is_qwen4(s->engine);
 }
 
@@ -18614,6 +18617,7 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios vision on demand off (the engine kept the encoder in the plan)");
 
     if (cfg.kv_disk_dir) {
+        qwen_ios_prefix_kv_switch(&cfg.kv_cache);
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
         /* qwen_ios: checkpoints are keyed to this model file, not only to
@@ -25120,6 +25124,22 @@ static void test_qwen_ios_helper_prefix_kv(void) {
     kc.prefix_only = true;
     at = kv_cache_find_text_prefix(&kc, "fixed text and more here", 2, 8192);
     TEST_ASSERT(at >= 0 && kc.entry[at].reason == DS4_KVSTORE_REASON_PREFIX);
+    /* DS4_QWEN_IOS_PREFIX_KV=0: the prefix file is there and matches, and is not used */
+    kc.prefix_only = false;
+    TEST_ASSERT(kv_cache_find_text_prefix(&kc, "fixed text", 2, 8192) >= 0);
+    const char *was = getenv("DS4_QWEN_IOS_PREFIX_KV");
+    char *keep = was ? xstrdup(was) : NULL;
+    setenv("DS4_QWEN_IOS_PREFIX_KV", "1", 1);
+    qwen_ios_prefix_kv_switch(&kc.opt);
+    TEST_ASSERT(kc.opt.prefix_min_tokens == 128);
+    setenv("DS4_QWEN_IOS_PREFIX_KV", "0", 1);
+    qwen_ios_prefix_kv_switch(&kc.opt);
+    TEST_ASSERT(kv_cache_find_text_prefix(&kc, "fixed text", 2, 8192) < 0);
+    at = kv_cache_find_text_prefix(&kc, "fixed text and more here", 2, 8192);
+    TEST_ASSERT(at >= 0 && kc.entry[at].reason == DS4_KVSTORE_REASON_EVICT);
+    if (keep) setenv("DS4_QWEN_IOS_PREFIX_KV", keep, 1);
+    else unsetenv("DS4_QWEN_IOS_PREFIX_KV");
+    free(keep);
     for (int i = 0; i < 2; i++) { unlink(paths[i]); free(paths[i]); }
     kv_cache_close(&kc);
     rmdir(dir);
