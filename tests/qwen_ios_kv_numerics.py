@@ -15,7 +15,7 @@ RECORD = Path(__file__).with_suffix(".json")
 def state(root):
     files = [root / n for n in ("ds4.c", "ds4_metal.m", "ds4_qwen4_kvpage.inc", "ds4_qwen_ios_lora.inc", "ds4_iq_grids.inc",
                                 "ds4_gpu.h", "Makefile")]
-    files += sorted((root / "metal").glob("*.metal"))
+    files += sorted(f for f in (root / "metal").iterdir() if f.suffix in (".metal", ".h"))
     tag = int(re.search(r"#define DS4_KVSTORE_NUMERICS_TAG (\d+)", (root / "ds4_kvstore.h").read_text()).group(1))
     return tag, {str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
 
