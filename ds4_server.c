@@ -12542,8 +12542,10 @@ static char *prefix_tok_text_engine(void *ud, int token, size_t *len) {
     return ds4_token_text(((prefix_tok_ctx *)ud)->engine, token, len);
 }
 
-/* Applied once, before the store opens: the lookup already skips prefix files
- * when the minimum is 0. */
+/* Applied once, before the store opens.  A minimum of 0 means "skip prefix
+ * files", not "accept any length": ds4_kvstore_min_tokens_for_reason turns it
+ * into INT_MAX, so no prefix file is long enough to be stored or loaded.  The
+ * smallest minimum that accepts files is 1. */
 static void qwen_ios_prefix_kv_switch(kv_cache_options *opt) {
     const char *v = getenv("DS4_QWEN_IOS_PREFIX_KV");
     if (v && !strcmp(v, "0")) opt->prefix_min_tokens = 0;
@@ -25137,6 +25139,11 @@ static void test_qwen_ios_helper_prefix_kv(void) {
     TEST_ASSERT(kv_cache_find_text_prefix(&kc, "fixed text", 2, 8192) < 0);
     at = kv_cache_find_text_prefix(&kc, "fixed text and more here", 2, 8192);
     TEST_ASSERT(at >= 0 && kc.entry[at].reason == DS4_KVSTORE_REASON_EVICT);
+    /* 0 is "skip", not "any length": the same file is used with a minimum of 1 */
+    kc.opt.prefix_min_tokens = 1;
+    TEST_ASSERT(kv_cache_find_text_prefix(&kc, "fixed text", 2, 8192) >= 0);
+    kc.opt.prefix_min_tokens = 0;
+    TEST_ASSERT(kv_cache_find_text_prefix(&kc, "fixed text", 2, 8192) < 0);
     if (keep) setenv("DS4_QWEN_IOS_PREFIX_KV", keep, 1);
     else unsetenv("DS4_QWEN_IOS_PREFIX_KV");
     free(keep);
