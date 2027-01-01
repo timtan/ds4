@@ -1158,11 +1158,11 @@ static bool kv_cache_file_text_matches(const char *path, const char sha[41],
     return ok;
 }
 
-static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
-                                         const char sha[41],
-                                         const char *text, size_t text_len,
-                                         int model_id, int quant_bits, int ctx_size,
-                                         int prefix_tokens) {
+bool ds4_kvstore_existing_compatible(ds4_kvstore *kc, const char *path,
+                                     const char sha[41],
+                                     const char *text, size_t text_len,
+                                     int model_id, int quant_bits, int ctx_size,
+                                     int prefix_tokens) {
     if (access(path, F_OK) != 0) return false;
     ds4_kvstore_entry e = {0};
     if (!ds4_kvstore_read_entry_file(path, sha, &e)) return false;
@@ -1176,6 +1176,10 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                        * says so) would never be loaded as one */
                       (prefix_tokens == 0 || (e.reason == DS4_KVSTORE_REASON_PREFIX &&
                                               e.tokens == (uint32_t)prefix_tokens)) &&
+                      /* a prefix file the lookup skips (too short, or prefix KV
+                       * off) is not a stored checkpoint */
+                      (e.reason != DS4_KVSTORE_REASON_PREFIX ||
+                       (int)e.tokens >= ds4_kvstore_min_tokens_for_reason(kc, e.reason)) &&
                       kv_cache_file_text_matches(path, sha, text, text_len);
     ds4_kvstore_entry_free(&e);
     if (!compatible) {
@@ -1440,10 +1444,10 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
     char *path = ds4_kvstore_path_for_sha(kc, sha);
 
-    if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
-                                     model_id,
-                                     quant_bits, ds4_session_ctx(session),
-                                     reason_code == DS4_KVSTORE_REASON_PREFIX ? store_tokens.len : 0)) {
+    if (ds4_kvstore_existing_compatible(kc, path, sha, text, text_len,
+                                        model_id,
+                                        quant_bits, ds4_session_ctx(session),
+                                        reason_code == DS4_KVSTORE_REASON_PREFIX ? store_tokens.len : 0)) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
         memcpy(kc->protect_sha, sha, sizeof(kc->protect_sha));
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,

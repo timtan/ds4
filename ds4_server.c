@@ -11975,8 +11975,18 @@ static void kv_cache_log_cb(void *ud, ds4_kvstore_log_type type, const char *msg
     server_log(stype, "%s", msg);
 }
 
+/* Applied by kv_cache_open, so a store cannot open without it.  A minimum of 0 means "skip prefix
+ * files", not "accept any length": ds4_kvstore_min_tokens_for_reason turns it
+ * into INT_MAX, so no prefix file is long enough to be stored or loaded.  The
+ * smallest minimum that accepts files is 1. */
+static void qwen_ios_prefix_kv_switch(kv_cache_options *opt) {
+    const char *v = getenv("DS4_QWEN_IOS_PREFIX_KV");
+    if (v && !strcmp(v, "0")) opt->prefix_min_tokens = 0;
+}
+
 static bool kv_cache_open(kv_disk_cache *kc, const char *dir, uint64_t budget_mb,
                           bool reject_different_quant, kv_cache_options opt) {
+    qwen_ios_prefix_kv_switch(&opt);
     return ds4_kvstore_open(kc, dir, budget_mb, reject_different_quant, opt,
                             "ds4-server", kv_cache_log_cb, NULL);
 }
@@ -12540,15 +12550,6 @@ static bool prefix_tok_class_engine(void *ud, int token, prefix_tok_class *out) 
 
 static char *prefix_tok_text_engine(void *ud, int token, size_t *len) {
     return ds4_token_text(((prefix_tok_ctx *)ud)->engine, token, len);
-}
-
-/* Applied once, before the store opens.  A minimum of 0 means "skip prefix
- * files", not "accept any length": ds4_kvstore_min_tokens_for_reason turns it
- * into INT_MAX, so no prefix file is long enough to be stored or loaded.  The
- * smallest minimum that accepts files is 1. */
-static void qwen_ios_prefix_kv_switch(kv_cache_options *opt) {
-    const char *v = getenv("DS4_QWEN_IOS_PREFIX_KV");
-    if (v && !strcmp(v, "0")) opt->prefix_min_tokens = 0;
 }
 
 static bool qwen_ios_prefix_kv_on(const server *s) {
@@ -18619,7 +18620,6 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: qwen_ios vision on demand off (the engine kept the encoder in the plan)");
 
     if (cfg.kv_disk_dir) {
-        qwen_ios_prefix_kv_switch(&cfg.kv_cache);
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
         /* qwen_ios: checkpoints are keyed to this model file, not only to
@@ -25144,6 +25144,25 @@ static void test_qwen_ios_helper_prefix_kv(void) {
     TEST_ASSERT(kv_cache_find_text_prefix(&kc, "fixed text", 2, 8192) >= 0);
     kc.opt.prefix_min_tokens = 0;
     TEST_ASSERT(kv_cache_find_text_prefix(&kc, "fixed text", 2, 8192) < 0);
+    /* a prefix file the lookup skips does not count as "already stored" for a
+     * normal checkpoint of the same text; one it can load does */
+    char fsha[41];
+    ds4_kvstore_sha1_bytes_hex(text[0], strlen(text[0]), fsha);
+    kc.opt.prefix_min_tokens = 1;
+    TEST_ASSERT(ds4_kvstore_existing_compatible(&kc, paths[0], fsha, text[0], strlen(text[0]), 0, 2, 8192, 0));
+    TEST_ASSERT(access(paths[0], F_OK) == 0);
+    /* the switch reaches the store through kv_cache_open, the call main() makes */
+    kv_disk_cache sw = {0};
+    TEST_ASSERT(kv_cache_open(&sw, dir, 64, false, kv_cache_default_options()));
+    TEST_ASSERT(sw.opt.prefix_min_tokens == 0);
+    TEST_ASSERT(kv_cache_find_text_prefix(&sw, "fixed text", 2, 8192) < 0);
+    TEST_ASSERT(!ds4_kvstore_existing_compatible(&sw, paths[0], fsha, text[0], strlen(text[0]), 0, 2, 8192, 0));
+    TEST_ASSERT(access(paths[0], F_OK) != 0);       /* removed, so the checkpoint is written */
+    kv_cache_close(&sw);
+    setenv("DS4_QWEN_IOS_PREFIX_KV", "1", 1);
+    TEST_ASSERT(kv_cache_open(&sw, dir, 64, false, kv_cache_default_options()));
+    TEST_ASSERT(sw.opt.prefix_min_tokens == 128);
+    kv_cache_close(&sw);
     if (keep) setenv("DS4_QWEN_IOS_PREFIX_KV", keep, 1);
     else unsetenv("DS4_QWEN_IOS_PREFIX_KV");
     free(keep);
